@@ -298,9 +298,28 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
 
     enum class DpChoice : uint8_t { skip_a, skip_b, match_11, match_21, match_12 };
     const size_t stride = n + 1;
-    std::vector<DpCell> dp(3 * stride);
-    std::vector<DpChoice> choice(m * n, DpChoice::skip_a);
-    const auto dp_row = [&](size_t i) noexcept -> DpCell * { return dp.data() + (i % 3u) * stride; };
+    constexpr size_t kStackStride = 64;
+    constexpr size_t kStackChoices = 1024;
+    std::array<DpCell, 3 * kStackStride> dp_stack{};
+    std::vector<DpCell> dp_heap;
+    DpCell *const dp_base = [&]() -> DpCell * {
+        if (stride <= kStackStride)
+            return dp_stack.data();
+        dp_heap.assign(3 * stride, DpCell{});
+        return dp_heap.data();
+    }();
+    const size_t mn = (n == 0 || m <= std::numeric_limits<size_t>::max() / n)
+                          ? (m * n)
+                          : throw std::length_error("merge_overlap_words: choice table overflow");
+    std::array<DpChoice, kStackChoices> choice_stack{};
+    std::vector<DpChoice> choice_heap;
+    DpChoice *const choice = [&]() -> DpChoice * {
+        if (mn <= kStackChoices)
+            return choice_stack.data();
+        choice_heap.assign(mn, DpChoice::skip_a);
+        return choice_heap.data();
+    }();
+    const auto dp_row = [&](size_t i) noexcept -> DpCell * { return dp_base + (i % 3u) * stride; };
     for (size_t i = m; i-- > 0;) {
         DpCell *cur = dp_row(i);
         const DpCell *nxt1 = dp_row(i + 1);
@@ -357,15 +376,24 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
     // nothing at all: after the last word of the earlier piece, before the first word of the later one.
     const size_t a_heard_to = m ? tail_a[m - 1].end_sample : 0;
     const size_t b_heard_from = n ? head_b[0].start_sample : SIZE_MAX;
+    constexpr size_t kStackKeep = 64;
+    std::array<size_t, kStackKeep> a_keep_stack{};
+    std::array<size_t, kStackKeep> b_keep_stack{};
+    std::vector<size_t> a_keep_heap;
+    std::vector<size_t> b_keep_heap;
+    size_t *const a_keep = m <= kStackKeep ? a_keep_stack.data() : (a_keep_heap.resize(m), a_keep_heap.data());
+    size_t *const b_keep = n <= kStackKeep ? b_keep_stack.data() : (b_keep_heap.resize(n), b_keep_heap.data());
     const auto take_unmatched = [&](size_t i1, size_t j1) {
-        std::vector<size_t> a_keep, b_keep;
+        size_t a_len = 0;
+        size_t b_head = 0;
+        size_t b_tail = 0;
         for (size_t k = i0; k < i1; ++k)
             if (midpoint(tail_a[k]) <= seam || tail_a[k].end_sample <= b_heard_from)
-                a_keep.push_back(k);
+                a_keep[a_len++] = k;
         for (size_t l = j0; l < j1; ++l)
             if (midpoint(head_b[l]) > seam || head_b[l].start_sample >= a_heard_to)
-                b_keep.push_back(l);
-        if (a_keep.empty() && b_keep.empty() && i0 < i1 && j0 < j1) {
+                b_keep[b_tail++] = l;
+        if (a_len == 0 && b_head == b_tail && i0 < i1 && j0 < j1) {
             const size_t a_lo = tail_a[i0].start_sample, a_hi = tail_a[i1 - 1].end_sample;
             const size_t b_lo = head_b[j0].start_sample, b_hi = head_b[j1 - 1].end_sample;
             const size_t mid_a = span_midpoint(a_lo, a_hi);
@@ -374,15 +402,16 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             const size_t dist_b = mid_b > seam ? mid_b - seam : seam - mid_b;
             if (dist_a <= dist_b) {
                 for (size_t k = i0; k < i1; ++k)
-                    a_keep.push_back(k);
+                    a_keep[a_len++] = k;
             } else {
                 for (size_t l = j0; l < j1; ++l)
-                    b_keep.push_back(l);
+                    b_keep[b_tail++] = l;
             }
         } else {
-            while (!a_keep.empty() && !b_keep.empty() && competing_overlap(tail_a[a_keep.back()], head_b[b_keep.front()])) {
-                const Word &wa = tail_a[a_keep.back()];
-                const Word &wb = head_b[b_keep.front()];
+            while (a_len > 0 && b_head < b_tail &&
+                   competing_overlap(tail_a[a_keep[a_len - 1]], head_b[b_keep[b_head]])) {
+                const Word &wa = tail_a[a_keep[a_len - 1]];
+                const Word &wb = head_b[b_keep[b_head]];
                 const size_t mid_a = midpoint(wa), mid_b = midpoint(wb);
                 const size_t dist_a = mid_a > seam ? mid_a - seam : seam - mid_a;
                 const size_t dist_b = mid_b > seam ? mid_b - seam : seam - mid_b;
@@ -390,27 +419,27 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
                     dist_a < dist_b || (dist_a == dist_b && (wa.confidence > wb.confidence ||
                                                              (wa.confidence == wb.confidence && wa.margin >= wb.margin)));
                 if (prefer_a)
-                    b_keep.erase(b_keep.begin());
+                    ++b_head;
                 else
-                    a_keep.pop_back();
+                    --a_len;
             }
-            while (!a_keep.empty() && !b_keep.empty()) {
-                const Word &wa = tail_a[a_keep.back()];
-                const Word &wb = head_b[b_keep.front()];
+            while (a_len > 0 && b_head < b_tail) {
+                const Word &wa = tail_a[a_keep[a_len - 1]];
+                const Word &wb = head_b[b_keep[b_head]];
                 if (wb.start_sample > wa.end_sample + max_drift / 2 || wa.start_sample > wb.end_sample + max_drift / 2)
                     break;
                 if (hyphen_compound_subsumes(wb.text, wa.text, /*prefix=*/true))
-                    a_keep.pop_back();
+                    --a_len;
                 else if (hyphen_compound_subsumes(wa.text, wb.text, /*prefix=*/false))
-                    b_keep.erase(b_keep.begin());
+                    ++b_head;
                 else
                     break;
             }
         }
-        for (const size_t k : a_keep)
-            merged.push_back(std::move(tail_a[k]));
-        for (const size_t l : b_keep)
-            merged.push_back(head_b[l]);
+        for (size_t idx = 0; idx < a_len; ++idx)
+            merged.push_back(std::move(tail_a[a_keep[idx]]));
+        for (size_t idx = b_head; idx < b_tail; ++idx)
+            merged.push_back(head_b[b_keep[idx]]);
         i0 = i1;
         j0 = j1;
     };
@@ -591,23 +620,50 @@ bool Transcriber::is_piece_silent_or_bleed(const float *piece, size_t size, doub
     if (!piece || is_silent(piece, size))
         return true;
     constexpr size_t cell = sample_rate / 100; // 10 ms
+    constexpr size_t min_trimmed_cells = 7;
+    constexpr size_t kStackCells = max_piece_samples / cell; // 3,000 cells (30 s = 24 KiB stack)
     constexpr double gate_var = audio::speech_gate_rms * audio::speech_gate_rms;
     const size_t n_cells = size / cell;
+    const bool track_bleed = (running_speech_trimmed > 0.0 && n_cells > 0);
+    std::array<double, kStackCells> stack_vars;
+    std::vector<double> heap_vars;
+    double *vars = nullptr;
+    if (track_bleed) {
+        if (n_cells <= stack_vars.size()) {
+            vars = stack_vars.data();
+        } else {
+            heap_vars.resize(n_cells);
+            vars = heap_vars.data();
+        }
+    }
     double active_var_sum = 0.0;
+    double total_var_sum = 0.0;
     size_t active_cells = 0;
     for (size_t c = 0; c < n_cells; ++c) {
         const double v = cell_variance_10ms(piece + c * cell);
+        total_var_sum += v;
+        if (vars)
+            vars[c] = v;
         if (v >= gate_var) {
             active_var_sum += v;
             ++active_cells;
         }
     }
     const double active_rms = active_cells >= 15 ? std::sqrt(active_var_sum / double(active_cells)) : 0.0;
-    if (running_speech_trimmed > 0.0 && active_rms * 8.0 < running_speech_trimmed) {
-        const double trim_rms = trimmed_ac_level(piece, size);
-        if (trim_rms < audio::ambient_ceiling_rms && trim_rms * 16.0 < running_speech_trimmed &&
-            ac_level(piece, size) * 10.0 < running_speech_trimmed) {
-            return true;
+    if (track_bleed && active_rms * 8.0 < running_speech_trimmed) {
+        const double ac_rms = std::isfinite(total_var_sum) ? std::sqrt(total_var_sum / double(n_cells)) : 0.0;
+        if (ac_rms * 10.0 < running_speech_trimmed) {
+            double trim_rms = ac_rms;
+            if (n_cells >= min_trimmed_cells) {
+                const size_t kept = n_cells - n_cells * 3 / 20;
+                std::nth_element(vars, vars + std::ptrdiff_t(kept), vars + std::ptrdiff_t(n_cells));
+                double trim_total = 0.0;
+                for (size_t c = 0; c < kept; ++c)
+                    trim_total += vars[c];
+                trim_rms = std::sqrt(trim_total / double(kept));
+            }
+            if (trim_rms < audio::ambient_ceiling_rms && trim_rms * 16.0 < running_speech_trimmed)
+                return true;
         }
     }
     if (active_rms >= audio::speech_gate_rms)

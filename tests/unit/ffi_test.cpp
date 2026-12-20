@@ -1821,6 +1821,8 @@ int main() {
                 timing_.decoder_steps = call_idx_ * 2u;
                 timing_.exact_window_hits = (call_idx_ > 1u) ? 1u : 0u;
                 timing_.cross_kv_reuses = (call_idx_ > 1u) ? 1u : 0u;
+                timing_.encoder_ms = 12.5;
+                timing_.decoder_ms = 7.25;
                 timing_.l0_prompt_reuses = 1u;
                 return {{"ok", 0, n, 0.99f, 0.9f}};
             }
@@ -1851,8 +1853,9 @@ int main() {
         check(s_rst.last_draft_offered == 0u && s_rst.last_draft_accepted == 0u &&
                   s_rst.stream_draft_offered == 0u && s_rst.stream_draft_accepted == 0u &&
                   s_rst.stream_generated_tokens == 0u && s_rst.stream_decoder_steps == 0u &&
-                  s_rst.stream_valid_frames == 0u && s_rst.stream_l0_prompt_reuses == 0u,
-              "segment reset zeroes last and stream draft/token/cache telemetry counters");
+                  s_rst.stream_valid_frames == 0u && s_rst.stream_l0_prompt_reuses == 0u &&
+                  s_rst.last_encoder_ms == 0.0 && s_rst.last_decoder_ms == 0.0,
+              "segment reset zeroes last and stream draft/token/cache/timing telemetry counters");
         dictate_poll_snapshot_free(&s_rst);
 
         dictate_engine_push_audio(eng, speech.data(), speech.size(), 0.25f);

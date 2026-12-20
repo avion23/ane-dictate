@@ -455,35 +455,40 @@ struct alignas(128) dictate_engine_c {
                                std::memory_order_relaxed);
     }
 
+    struct SessionMetrics {
+        double last_encoder_ms{0.0};
+        double last_decoder_ms{0.0};
+        size_t last_hotword_offset{0};
+        uint64_t last_hotword_hits{0};
+        uint64_t window_hotword_hits{0};
+        uint64_t banked_hotword_hits{0};
+        uint64_t stop_reconciled_words{0};
+        uint64_t last_draft_offered{0};
+        uint64_t last_draft_accepted{0};
+        uint64_t stream_draft_offered{0};
+        uint64_t stream_draft_accepted{0};
+        uint64_t last_valid_frames{0};
+        uint64_t last_bucket_frames{0};
+        uint64_t stream_valid_frames{0};
+        uint64_t stream_bucket_frames{0};
+        uint64_t last_generated_tokens{0};
+        uint64_t last_decoder_steps{0};
+        uint64_t stream_generated_tokens{0};
+        uint64_t stream_decoder_steps{0};
+        uint64_t last_exact_window_hits{0};
+        uint64_t stream_exact_window_hits{0};
+        uint64_t stream_cross_kv_reuses{0};
+        uint64_t stream_l0_prompt_reuses{0};
+    };
+
     std::unique_ptr<dictate_loaded_model_c> model;
     LiveStream stream;
     SampleWindow audio;
     Language session_language{Language::detect};
     std::string session_committed;
     std::vector<float> session_committed_confs;
-    double last_encoder_ms{0.0};
-    double last_decoder_ms{0.0};
-    size_t last_hotword_offset{0};
-    uint64_t last_hotword_hits{0};
-    uint64_t window_hotword_hits{0};
-    uint64_t banked_hotword_hits{0};
-    uint64_t stop_reconciled_words{0};
-    uint64_t last_draft_offered{0};
-    uint64_t last_draft_accepted{0};
-    uint64_t stream_draft_offered{0};
-    uint64_t stream_draft_accepted{0};
-    uint64_t last_valid_frames{0};
-    uint64_t last_bucket_frames{0};
-    uint64_t stream_valid_frames{0};
-    uint64_t stream_bucket_frames{0};
-    uint64_t last_generated_tokens{0};
-    uint64_t last_decoder_steps{0};
-    uint64_t stream_generated_tokens{0};
-    uint64_t stream_decoder_steps{0};
-    uint64_t last_exact_window_hits{0};
-    uint64_t stream_exact_window_hits{0};
-    uint64_t stream_cross_kv_reuses{0};
-    uint64_t stream_l0_prompt_reuses{0};
+    std::vector<float> tent_confs_scratch;
+    SessionMetrics metrics{};
     std::string vocab_path;
 
     bool is_streaming() const noexcept DICTATE_NONBLOCKING {
@@ -539,31 +544,13 @@ struct alignas(128) dictate_engine_c {
         session_language = Language::detect;
         session_committed.clear();
         session_committed_confs.clear();
+        if (reserve_audio)
+            tent_confs_scratch.clear();
+        else
+            std::vector<float>().swap(tent_confs_scratch);
         telemetry.latest_rms.store(0.f, std::memory_order_relaxed);
         telemetry.stream_dropped_samples.store(0u, std::memory_order_release);
-        last_encoder_ms = 0.0;
-        last_decoder_ms = 0.0;
-        last_hotword_offset = 0;
-        last_hotword_hits = 0;
-        window_hotword_hits = 0;
-        banked_hotword_hits = 0;
-        stop_reconciled_words = 0;
-        last_draft_offered = 0;
-        last_draft_accepted = 0;
-        stream_draft_offered = 0;
-        stream_draft_accepted = 0;
-        last_valid_frames = 0;
-        last_bucket_frames = 0;
-        stream_valid_frames = 0;
-        stream_bucket_frames = 0;
-        last_generated_tokens = 0;
-        last_decoder_steps = 0;
-        stream_generated_tokens = 0;
-        stream_decoder_steps = 0;
-        last_exact_window_hits = 0;
-        stream_exact_window_hits = 0;
-        stream_cross_kv_reuses = 0;
-        stream_l0_prompt_reuses = 0;
+        metrics = {};
         const SegmentResetState st = ctrl.reset_state.load(std::memory_order_acquire);
         active_segment_epoch = st.epoch;
     }
@@ -580,11 +567,14 @@ struct alignas(128) dictate_engine_c {
                 const uint64_t cut = rs.cursor;
                 std::vector<float> preserved;
                 if (static_cast<uint64_t>(ring_r - cut) < (uint64_t(1) << 63) && cut != ring_r) {
-                    // Preserve samples [cut, ring_r) already drained into `audio` before the reset became visible.
+                    // Copy only the right-sized [cut_abs, end) tail before audio.reset() reuses audio.samples_ in
+                    // place, avoiding take_from()'s full-window memmove and 2x SampleWindow peak allocation spike.
                     const uint64_t tail_len = static_cast<uint64_t>(ring_r - cut);
                     const size_t cut_abs =
                         tail_len <= audio.end() ? (audio.end() - static_cast<size_t>(tail_len)) : 0u;
-                    preserved = audio.take_from(cut_abs);
+                    const SampleWindow::AudioView view = audio.view_from(cut_abs);
+                    if (view.size > 0)
+                        preserved.assign(view.data, view.data + view.size);
                 } else {
                     (void)audio_ring.discard_up_to(static_cast<size_t>(cut));
                 }
@@ -600,27 +590,8 @@ struct alignas(128) dictate_engine_c {
                 stream = LiveStream{};
                 session_committed.clear();
                 session_committed_confs.clear();
-                last_hotword_offset = 0;
-                last_hotword_hits = 0;
-                window_hotword_hits = 0;
-                banked_hotword_hits = 0;
-                stop_reconciled_words = 0;
-                last_draft_offered = 0;
-                last_draft_accepted = 0;
-                stream_draft_offered = 0;
-                stream_draft_accepted = 0;
-                last_valid_frames = 0;
-                last_bucket_frames = 0;
-                stream_valid_frames = 0;
-                stream_bucket_frames = 0;
-                last_generated_tokens = 0;
-                last_decoder_steps = 0;
-                stream_generated_tokens = 0;
-                stream_decoder_steps = 0;
-                last_exact_window_hits = 0;
-                stream_exact_window_hits = 0;
-                stream_cross_kv_reuses = 0;
-                stream_l0_prompt_reuses = 0;
+                tent_confs_scratch.clear();
+                metrics = {};
             }
             active_segment_epoch = rs.epoch;
         }
@@ -695,7 +666,7 @@ struct alignas(128) dictate_engine_c {
     }
 
     void fill_snapshot(dictate_poll_snapshot_c &out, bool finished, bool ran_inference, float rms, double audio_sec,
-                       std::string_view err) const {
+                       std::string_view err) {
         SnapshotGuard guard;
         guard->committed_text = dup_cstr(session_committed);
         guard->tentative_text = dup_cstr(finished ? std::string_view{} : std::string_view(stream.hud_pending()));
@@ -703,14 +674,13 @@ struct alignas(128) dictate_engine_c {
         guard->committed_confidence_count = session_committed_confs.size();
 
         if (!finished && !stream.agreement().pending.empty()) {
-            std::vector<float> tent;
-            stream.pending_confidences_into(tent);
-            guard->tentative_confidences = dup_floats(tent);
-            guard->tentative_confidence_count = tent.size();
+            stream.pending_confidences_into(tent_confs_scratch);
+            guard->tentative_confidences = dup_floats(tent_confs_scratch);
+            guard->tentative_confidence_count = tent_confs_scratch.size();
         }
         guard->rms_level = rms;
-        guard->last_encoder_ms = ran_inference ? last_encoder_ms : 0.0;
-        guard->last_decoder_ms = ran_inference ? last_decoder_ms : 0.0;
+        guard->last_encoder_ms = ran_inference ? metrics.last_encoder_ms : 0.0;
+        guard->last_decoder_ms = ran_inference ? metrics.last_decoder_ms : 0.0;
         guard->recorded_audio_sec = audio_sec;
         guard->is_finished = finished;
         guard->did_run_inference = ran_inference;
@@ -720,25 +690,25 @@ struct alignas(128) dictate_engine_c {
         write_str(guard->phase_name, sizeof(guard->phase_name), finished ? "idle" : phase_cstr(ph));
         write_str(guard->error_message, sizeof(guard->error_message), err);
         guard->dropped_samples = telemetry.stream_dropped_samples.load(std::memory_order_acquire);
-        guard->last_hotword_hits = ran_inference ? last_hotword_hits : 0u;
-        guard->stream_hotword_hits = banked_hotword_hits + window_hotword_hits;
-        guard->stop_reconciled_words = finished ? stop_reconciled_words : 0u;
-        guard->last_draft_offered = ran_inference ? last_draft_offered : 0u;
-        guard->last_draft_accepted = ran_inference ? last_draft_accepted : 0u;
-        guard->stream_draft_offered = stream_draft_offered;
-        guard->stream_draft_accepted = stream_draft_accepted;
-        guard->last_valid_frames = ran_inference ? last_valid_frames : 0u;
-        guard->last_bucket_frames = ran_inference ? last_bucket_frames : 0u;
-        guard->stream_valid_frames = stream_valid_frames;
-        guard->stream_bucket_frames = stream_bucket_frames;
-        guard->last_generated_tokens = ran_inference ? last_generated_tokens : 0u;
-        guard->last_decoder_steps = ran_inference ? last_decoder_steps : 0u;
-        guard->stream_generated_tokens = stream_generated_tokens;
-        guard->stream_decoder_steps = stream_decoder_steps;
-        guard->last_exact_window_hits = ran_inference ? last_exact_window_hits : 0u;
-        guard->stream_exact_window_hits = stream_exact_window_hits;
-        guard->stream_cross_kv_reuses = stream_cross_kv_reuses;
-        guard->stream_l0_prompt_reuses = stream_l0_prompt_reuses;
+        guard->last_hotword_hits = ran_inference ? metrics.last_hotword_hits : 0u;
+        guard->stream_hotword_hits = metrics.banked_hotword_hits + metrics.window_hotword_hits;
+        guard->stop_reconciled_words = finished ? metrics.stop_reconciled_words : 0u;
+        guard->last_draft_offered = ran_inference ? metrics.last_draft_offered : 0u;
+        guard->last_draft_accepted = ran_inference ? metrics.last_draft_accepted : 0u;
+        guard->stream_draft_offered = metrics.stream_draft_offered;
+        guard->stream_draft_accepted = metrics.stream_draft_accepted;
+        guard->last_valid_frames = ran_inference ? metrics.last_valid_frames : 0u;
+        guard->last_bucket_frames = ran_inference ? metrics.last_bucket_frames : 0u;
+        guard->stream_valid_frames = metrics.stream_valid_frames;
+        guard->stream_bucket_frames = metrics.stream_bucket_frames;
+        guard->last_generated_tokens = ran_inference ? metrics.last_generated_tokens : 0u;
+        guard->last_decoder_steps = ran_inference ? metrics.last_decoder_steps : 0u;
+        guard->stream_generated_tokens = metrics.stream_generated_tokens;
+        guard->stream_decoder_steps = metrics.stream_decoder_steps;
+        guard->last_exact_window_hits = ran_inference ? metrics.last_exact_window_hits : 0u;
+        guard->stream_exact_window_hits = metrics.stream_exact_window_hits;
+        guard->stream_cross_kv_reuses = metrics.stream_cross_kv_reuses;
+        guard->stream_l0_prompt_reuses = metrics.stream_l0_prompt_reuses;
 
         dictate_poll_snapshot_free(&out);
         out = guard.release();
@@ -752,30 +722,30 @@ struct alignas(128) dictate_engine_c {
         const size_t cur_offset = stream.offset();
         auto words = tr->words(samples, n, session_language);
         const auto &tm = tr->timing();
-        last_encoder_ms = tm.encoder_ms;
-        last_decoder_ms = tm.decoder_ms;
+        metrics.last_encoder_ms = tm.encoder_ms;
+        metrics.last_decoder_ms = tm.decoder_ms;
         const uint64_t pass_hits = uint64_t(tm.hotword_hits);
-        if (cur_offset > last_hotword_offset && window_hotword_hits > pass_hits)
-            banked_hotword_hits += (window_hotword_hits - pass_hits);
-        last_hotword_offset = cur_offset;
-        window_hotword_hits = pass_hits;
-        last_hotword_hits = pass_hits;
-        last_draft_offered = uint64_t(tm.draft_offered);
-        last_draft_accepted = uint64_t(tm.draft_accepted);
-        stream_draft_offered += last_draft_offered;
-        stream_draft_accepted += last_draft_accepted;
-        last_valid_frames = uint64_t(tm.valid_frames);
-        last_bucket_frames = uint64_t(tm.bucket_frames);
-        stream_valid_frames += last_valid_frames;
-        stream_bucket_frames += last_bucket_frames;
-        last_generated_tokens = uint64_t(tm.generated_tokens);
-        last_decoder_steps = uint64_t(tm.decoder_steps);
-        stream_generated_tokens += last_generated_tokens;
-        stream_decoder_steps += last_decoder_steps;
-        last_exact_window_hits = uint64_t(tm.exact_window_hits);
-        stream_exact_window_hits += last_exact_window_hits;
-        stream_cross_kv_reuses += uint64_t(tm.cross_kv_reuses);
-        stream_l0_prompt_reuses += uint64_t(tm.l0_prompt_reuses);
+        if (cur_offset > metrics.last_hotword_offset && metrics.window_hotword_hits > pass_hits)
+            metrics.banked_hotword_hits += (metrics.window_hotword_hits - pass_hits);
+        metrics.last_hotword_offset = cur_offset;
+        metrics.window_hotword_hits = pass_hits;
+        metrics.last_hotword_hits = pass_hits;
+        metrics.last_draft_offered = uint64_t(tm.draft_offered);
+        metrics.last_draft_accepted = uint64_t(tm.draft_accepted);
+        metrics.stream_draft_offered += metrics.last_draft_offered;
+        metrics.stream_draft_accepted += metrics.last_draft_accepted;
+        metrics.last_valid_frames = uint64_t(tm.valid_frames);
+        metrics.last_bucket_frames = uint64_t(tm.bucket_frames);
+        metrics.stream_valid_frames += metrics.last_valid_frames;
+        metrics.stream_bucket_frames += metrics.last_bucket_frames;
+        metrics.last_generated_tokens = uint64_t(tm.generated_tokens);
+        metrics.last_decoder_steps = uint64_t(tm.decoder_steps);
+        metrics.stream_generated_tokens += metrics.last_generated_tokens;
+        metrics.stream_decoder_steps += metrics.last_decoder_steps;
+        metrics.last_exact_window_hits = uint64_t(tm.exact_window_hits);
+        metrics.stream_exact_window_hits += metrics.last_exact_window_hits;
+        metrics.stream_cross_kv_reuses += uint64_t(tm.cross_kv_reuses);
+        metrics.stream_l0_prompt_reuses += uint64_t(tm.l0_prompt_reuses);
         return words;
     }
 
@@ -1176,6 +1146,7 @@ bool dictate_engine_trim_scratch(dictate_engine_c *engine) {
         engine->stream = LiveStream{};
         std::string().swap(engine->session_committed);
         std::vector<float>().swap(engine->session_committed_confs);
+        std::vector<float>().swap(engine->tent_confs_scratch);
         release_malloc_pages();
         return true;
     } catch (...) {
@@ -1504,16 +1475,21 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
         engine->apply_pending_segment_reset(/*allow_while_stopping=*/was_streaming);
         const double audio_sec = double(engine->audio.end()) / double(audio::sample_rate);
         const size_t offset_before = engine->stream.offset();
-        // take_from() transfers the window without re-reserving while idle (start_stream() reserves again).
-        const std::vector<float> tail = engine->audio.take_from(offset_before);
+        // Read directly from view_from(offset_before) during finish_with() to avoid take_from()'s up-to-512 KiB
+        // front-erase memmove on the Mic-stop critical path, then drop SampleWindow backing memory on scope exit.
+        const SampleWindow::AudioView tail_view = engine->audio.view_from(offset_before);
         engine->audio_ring.discard_all();
+        struct ReleaseAudioOnExit {
+            SampleWindow &win;
+            ~ReleaseAudioOnExit() noexcept { win = SampleWindow{}; }
+        } release_audio{engine->audio};
 
         const std::vector<Word> cached_words = engine->stream.last_hypothesis();
         bool ran_final = false;
         std::string err_msg;
         try {
             const auto step = engine->stream.finish_with(
-                tail.data(), tail.size(), [engine, &ran_final](const float *samples, size_t n, LiveStream::Pass) {
+                tail_view.data, tail_view.size, [engine, &ran_final](const float *samples, size_t n, LiveStream::Pass) {
                     return engine->transcribe_pass(samples, n, ran_final);
                 });
             if (!step.words.empty() && step.typed_word_end > step.typed_word_begin) {
@@ -1526,7 +1502,7 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
             // window (offset_before == 0, <= ~8.4 s), the whole-window hypothesis (step.words, or cached_words when no
             // unheard audio arrived after the last live evaluation) saw 100% bidirectional context, upgrading any early
             // partial-context live commit ('principle' -> 'principles,') to full batch accuracy.
-            engine->stop_reconciled_words = 0;
+            engine->metrics.stop_reconciled_words = 0;
             const auto &full_words = !step.words.empty() ? step.words : cached_words;
             if (offset_before == 0 && !full_words.empty() && full_words.front().end_sample > 0 &&
                 full_words.size() + 1 >= engine->session_committed_confs.size()) {
@@ -1541,7 +1517,7 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
                     while (suff < (min_n - pref) &&
                            prev_words[prev_words.size() - 1 - suff] == full_words[full_words.size() - 1 - suff].text)
                         ++suff;
-                    engine->stop_reconciled_words =
+                    engine->metrics.stop_reconciled_words =
                         uint64_t(std::max(prev_words.size() - pref - suff, full_words.size() - pref - suff));
                     engine->session_committed = full_joined;
                 }
@@ -1660,8 +1636,8 @@ int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path
         const double total_ms =
             tm.elapsed_ms > 0.0 ? tm.elapsed_ms : (tm.frontend_ms + tm.encoder_ms + tm.decoder_ms);
         const double rtf = dur_sec > 0.0 ? (total_ms / 1000.0) / dur_sec : 0.0;
-        engine->last_encoder_ms = tm.encoder_ms;
-        engine->last_decoder_ms = tm.decoder_ms;
+        engine->metrics.last_encoder_ms = tm.encoder_ms;
+        engine->metrics.last_decoder_ms = tm.decoder_ms;
 
         if (out_result) {
             std::unique_ptr<char, decltype(&std::free)> owned_text(dup_cstr(text), &std::free);

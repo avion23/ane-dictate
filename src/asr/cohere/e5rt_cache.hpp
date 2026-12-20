@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <filesystem>
@@ -16,7 +17,6 @@
 #include <limits>
 #include <optional>
 #include <pthread.h>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -154,6 +154,15 @@ constexpr bool is_compiler_tmp_bundle_name(std::string_view name) noexcept {
 static_assert(is_compiler_tmp_bundle_name(".tmp.abc.bundle") && is_compiler_tmp_bundle_name("H15.tmp.123.bundle") &&
               !is_compiler_tmp_bundle_name("H15.bundle") && !is_compiler_tmp_bundle_name(".tmp.notbundle"));
 
+// Matches std::filesystem::path(filename).extension() == ext with zero heap/path construction.
+constexpr bool has_nonempty_stem_ext(std::string_view filename, std::string_view ext) noexcept {
+    return !ext.empty() && filename.size() > ext.size() && ends_with(filename, ext);
+}
+
+static_assert(has_nonempty_stem_ext("H15.e5", ".e5") && has_nonempty_stem_ext("H15.bundle", ".bundle") &&
+              has_nonempty_stem_ext("..e5", ".e5") && !has_nonempty_stem_ext(".e5", ".e5") &&
+              !has_nonempty_stem_ext(".bundle", ".bundle") && !has_nonempty_stem_ext("H15.e5.tmp", ".e5"));
+
 inline int64_t path_mtime_ns(const std::filesystem::path &p) noexcept {
     struct stat st {};
     if (::stat(p.c_str(), &st) != 0)
@@ -207,7 +216,7 @@ inline E5SubBundleInspection inspect_e5_sub_bundle(const std::filesystem::path &
             res.has_analytics = true;
         else if (fname == "model.anehash" && sz > 0)
             res.has_anehash = true;
-        else if (it->path().extension() == ".e5" && sz > 0) {
+        else if (has_nonempty_stem_ext(fname, ".e5") && sz > 0) {
             res.has_e5 = true;
             res.newest_e5_mtime_ns = std::max(res.newest_e5_mtime_ns, path_mtime_ns(it->path()));
         }
@@ -244,7 +253,7 @@ inline bool has_complete_e5_sub_bundle(const std::filesystem::path &sub_bundle) 
             const uintmax_t fsz = it->file_size(sz_ec);
             if (!sz_ec && fsz != static_cast<uintmax_t>(-1) && fsz > 0)
                 has_anehash = true;
-        } else if (!has_e5 && it->path().extension() == ".e5") {
+        } else if (!has_e5 && has_nonempty_stem_ext(fname, ".e5")) {
             std::error_code sz_ec;
             const uintmax_t fsz = it->file_size(sz_ec);
             if (!sz_ec && fsz != static_cast<uintmax_t>(-1) && fsz > 0)
@@ -312,10 +321,13 @@ inline E5CacheCounts count_e5_cache_entries(const std::filesystem::path &os_dir)
         std::error_code sub_ec;
         for (fs::directory_iterator sub_it(it->path(), sub_ec), sub_end; !sub_ec && sub_it != sub_end;
              sub_it.increment(sub_ec)) {
-            if (!sub_it->is_directory(sub_ec) || sub_it->path().extension() != ".bundle")
+            if (!sub_it->is_directory(sub_ec))
+                continue;
+            const std::string sname = sub_it->path().filename().string();
+            if (!has_nonempty_stem_ext(sname, ".bundle"))
                 continue;
             saw_sub_bundle = true;
-            if (is_compiler_tmp_bundle_name(sub_it->path().filename().string()))
+            if (is_compiler_tmp_bundle_name(sname))
                 continue;
             if (has_complete_e5_sub_bundle(sub_it->path())) {
                 dir_has_e5 = true;
@@ -381,10 +393,12 @@ inline void sanitize_e5_bundle_cache(const std::filesystem::path &os_dir, bool r
         std::error_code sub_ec;
         for (fs::directory_iterator sub_it(it->path(), sub_ec), sub_end; !sub_ec && sub_it != sub_end;
              sub_it.increment(sub_ec)) {
-            if (!sub_it->is_directory(sub_ec) || sub_it->path().extension() != ".bundle")
+            if (!sub_it->is_directory(sub_ec))
+                continue;
+            const std::string sname = sub_it->path().filename().string();
+            if (!has_nonempty_stem_ext(sname, ".bundle"))
                 continue;
             saw_sub_bundle = true;
-            const std::string sname = sub_it->path().filename().string();
             if (is_compiler_tmp_bundle_name(sname)) {
                 has_tmp_sub = true;
                 any_active_tmp = true;
@@ -612,12 +626,15 @@ inline void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, con
             std::error_code sit_ec;
             for (fs::directory_iterator sit(hit->path(), sit_ec), send; !sit_ec && sit != send; sit.increment(sit_ec)) {
                 std::error_code sdir_ec;
-                if (!sit->is_directory(sdir_ec) || sit->path().extension() != ".bundle")
+                if (!sit->is_directory(sdir_ec))
+                    continue;
+                const std::string sname = sit->path().filename().string();
+                if (!has_nonempty_stem_ext(sname, ".bundle"))
                     continue;
                 vault_has_bundle = true;
                 if (!has_complete_e5_sub_bundle(sit->path()))
                     continue;
-                const fs::path dst_sub = os_dir / hname / sit->path().filename();
+                const fs::path dst_sub = os_dir / hname / sname;
                 std::error_code dst_ec;
                 if (!fs::is_directory(dst_sub, dst_ec) || !has_complete_e5_sub_bundle(dst_sub)) {
                     if (atomic_copy_dir_tree(sit->path(), dst_sub))
@@ -668,10 +685,12 @@ inline void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, cons
         for (fs::directory_iterator sub_it(it->path(), sub_ec), sub_end; !sub_ec && sub_it != sub_end;
              sub_it.increment(sub_ec)) {
             std::error_code sdir_ec;
-            if (!sub_it->is_directory(sdir_ec) || sub_it->path().extension() != ".bundle")
+            if (!sub_it->is_directory(sdir_ec))
+                continue;
+            const std::string sname = sub_it->path().filename().string();
+            if (!has_nonempty_stem_ext(sname, ".bundle"))
                 continue;
             saw_bundle = true;
-            const std::string sname = sub_it->path().filename().string();
             if (is_compiler_tmp_bundle_name(sname))
                 continue;
             const E5SubBundleInspection info = inspect_e5_sub_bundle(sub_it->path());
@@ -716,22 +735,46 @@ inline std::string stage_cache_fingerprint(const std::vector<std::filesystem::pa
                                            std::string_view os_build, std::string_view function_name = {},
                                            std::string_view binary_uuid = {}) {
     namespace fs = std::filesystem;
-    std::ostringstream oss;
-    oss << "v2;os=" << os_build << ";k=" << stage_paths.size();
-    if (!function_name.empty())
-        oss << ";fn=" << function_name;
-    if (!binary_uuid.empty())
-        oss << ";bin=" << binary_uuid;
+    std::string out;
+    out.reserve(96 + function_name.size() + binary_uuid.size() + stage_paths.size() * 192);
+    out.append("v2;os=");
+    out.append(os_build);
+    char num_buf[128];
+    const int k_len = std::snprintf(num_buf, sizeof(num_buf), ";k=%zu", stage_paths.size());
+    if (k_len > 0)
+        out.append(num_buf, static_cast<size_t>(k_len));
+    if (!function_name.empty()) {
+        out.append(";fn=");
+        out.append(function_name);
+    }
+    if (!binary_uuid.empty()) {
+        out.append(";bin=");
+        out.append(binary_uuid);
+    }
     for (const fs::path &sp : stage_paths) {
-        oss << ";s=" << sp.parent_path().filename().string() << "/" << sp.filename().string();
+        out.append(";s=");
+        out.append(sp.parent_path().filename().string());
+        out.push_back('/');
+        out.append(sp.filename().string());
         for (const char *rel : {"coremldata.bin", "model.mil", "weights/weight.bin"}) {
             struct stat st {};
             const fs::path f = sp / rel;
-            if (::stat(f.c_str(), &st) == 0)
-                oss << "|" << rel << ":" << st.st_size << ":" << st.st_mtimespec.tv_sec << "." << st.st_mtimespec.tv_nsec;
+            if (::stat(f.c_str(), &st) == 0) {
+#if defined(__APPLE__)
+                const long long m_sec = static_cast<long long>(st.st_mtimespec.tv_sec);
+                const long m_nsec = static_cast<long>(st.st_mtimespec.tv_nsec);
+#else
+                const long long m_sec = static_cast<long long>(st.st_mtim.tv_sec);
+                const long m_nsec = static_cast<long>(st.st_mtim.tv_nsec);
+#endif
+                const int n = std::snprintf(num_buf, sizeof(num_buf), "|%s:%lld:%lld.%ld", rel,
+                                            static_cast<long long>(st.st_size), m_sec, m_nsec);
+                if (n > 0)
+                    out.append(num_buf, static_cast<size_t>(std::min<size_t>(static_cast<size_t>(n), sizeof(num_buf) - 1)));
+            }
         }
     }
-    return oss.str();
+    return out;
 }
 
 // Keeps `keep_name` plus up to `(max_keep - 1)` newest matching sibling files in `parent`, evicting older siblings
@@ -752,7 +795,7 @@ inline void prune_sibling_cache_files(const std::filesystem::path &parent, std::
         if (it->is_directory(ec))
             continue;
         const std::string name = it->path().filename().string();
-        if (name != keep_name && starts_with(name, prefix) && it->path().extension() == ext) {
+        if (name != keep_name && starts_with(name, prefix) && has_nonempty_stem_ext(name, ext)) {
             siblings.push_back(SiblingFile{it->path(), name, path_mtime_ns(it->path())});
         }
     }
@@ -779,14 +822,37 @@ inline std::filesystem::path warm_stamp_path(const std::filesystem::path &caches
     return caches_dir / (std::string("ane-dictate-e5rt-warm-") + hex + ".stamp");
 }
 
-inline bool has_warm_stamp(const std::filesystem::path &stamp_path, std::string_view fingerprint) {
+inline bool has_warm_stamp(const std::filesystem::path &stamp_path, std::string_view fingerprint) noexcept {
     if (stamp_path.empty())
         return false;
-    std::ifstream in(stamp_path, std::ios::binary);
-    if (!in)
+    const int fd = ::open(stamp_path.c_str(), O_RDONLY);
+    if (fd < 0)
         return false;
-    const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    return got == fingerprint;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<uint64_t>(st.st_size) != fingerprint.size()) {
+        (void)::close(fd);
+        return false;
+    }
+    char stack_buf[1024];
+    size_t offset = 0;
+    while (offset < fingerprint.size()) {
+        const size_t chunk = std::min(sizeof(stack_buf), fingerprint.size() - offset);
+        const ssize_t n = ::read(fd, stack_buf, chunk);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            (void)::close(fd);
+            return false;
+        }
+        if (n == 0 || std::memcmp(stack_buf, fingerprint.data() + offset, static_cast<size_t>(n)) != 0) {
+            (void)::close(fd);
+            return false;
+        }
+        offset += static_cast<size_t>(n);
+    }
+    (void)::close(fd);
+    return true;
 }
 
 inline void write_warm_stamp(const std::filesystem::path &stamp_path, std::string_view fingerprint,
@@ -913,19 +979,19 @@ static_assert(did_chain_fall_back_to_cpu(3, 3, 3, 100ULL << 20, 500ULL << 20, fa
 static_assert(!did_chain_fall_back_to_cpu(3, 6, 3, 100ULL << 20, 900ULL << 20, true));
 static_assert(did_chain_fall_back_to_cpu(5, 3, 3, 100ULL << 20, 500ULL << 20, true));
 
-inline uint64_t required_cold_e5_storage_bytes(const std::vector<std::filesystem::path> &stage_paths) {
+inline uint64_t required_cold_e5_storage_bytes(const std::vector<std::filesystem::path> &stage_paths) noexcept {
     namespace fs = std::filesystem;
-    std::vector<uint64_t> weight_sizes;
-    weight_sizes.reserve(stage_paths.size());
+    if (stage_paths.empty())
+        return kDefaultStageWeightBytes + kColdCompileHeadroomBytes;
+    // Sequential cold compilation stages one temporary weight copy at a time (~410 MB max) plus 96 MB headroom.
+    uint64_t max_single_stage = 0;
     for (const fs::path &sp : stage_paths) {
         std::error_code ec;
         const uintmax_t sz = fs::file_size(sp / "weights" / "weight.bin", ec);
-        weight_sizes.push_back((!ec && sz != static_cast<uintmax_t>(-1)) ? static_cast<uint64_t>(sz)
-                                                                         : kDefaultStageWeightBytes);
+        const uint64_t bytes =
+            (!ec && sz != static_cast<uintmax_t>(-1)) ? static_cast<uint64_t>(sz) : kDefaultStageWeightBytes;
+        max_single_stage = std::max(max_single_stage, bytes);
     }
-    std::sort(weight_sizes.begin(), weight_sizes.end(), std::greater<uint64_t>());
-    // Sequential cold compilation stages one temporary weight copy at a time (~410 MB max) plus 96 MB headroom.
-    const uint64_t max_single_stage = weight_sizes.empty() ? kDefaultStageWeightBytes : weight_sizes.front();
     return max_single_stage + kColdCompileHeadroomBytes;
 }
 

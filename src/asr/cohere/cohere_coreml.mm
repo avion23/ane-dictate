@@ -536,8 +536,13 @@ fs::path e5_bundle_cache_os_dir(const std::string &os_ver) {
 }
 
 // Keep flock(2) lease files inside the process-private Caches directory, never in the shared App Group container,
-// so RunningBoard suspension during a vault snapshot cannot kill the app or extension with 0xdead10cc.
+// so RunningBoard suspension during a vault snapshot or background sync cannot kill the process with 0xdead10cc.
 fs::path e5_vault_lock_dir() { return e5_bundle_cache_root_dir(); }
+
+fs::path resolve_e5_vault_lock_dir(const fs::path &fallback_vault_root) {
+    const fs::path lock_dir = e5_vault_lock_dir();
+    return lock_dir.empty() ? fallback_vault_root : lock_dir;
+}
 
 // Non-purgeable ~26 KB vault in Library/Application Support/dev.anedictate.e5vault (excluded from iCloud backup,
 // untouched by iOS CacheDelete) mirroring compiled H15.e5 + model.anehash + model.milhash descriptors, warm stamps,
@@ -678,8 +683,7 @@ void sanitize_and_restore_e5_cache(bool reset_if_incomplete, const std::string &
 void snapshot_e5_cache_to_vault(const std::string &os_ver, const fs::path &vault_root) {
     if (vault_root.empty())
         return;
-    const fs::path lock_dir = e5_vault_lock_dir();
-    e5rt::VaultFileLease lease(lock_dir.empty() ? vault_root : lock_dir);
+    e5rt::VaultFileLease lease(resolve_e5_vault_lock_dir(vault_root));
     e5rt::snapshot_e5_cache_to_vault(e5_bundle_cache_os_dir(os_ver), vault_root / os_ver);
 }
 
@@ -691,7 +695,7 @@ void schedule_async_e5_vault_snapshot(const std::string &os_ver, const fs::path 
     const fs::path vault_root_copy(vault_root);
     const fs::path stamp_file_copy(stamp_file);
     const std::string stamp_fp_copy(stamp_fp);
-    const fs::path lock_dir_copy(e5_vault_lock_dir());
+    const fs::path lock_dir_copy(resolve_e5_vault_lock_dir(vault_root));
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             (void)e5rt::snapshot_e5_cache_to_vault_if_stamped(
@@ -703,8 +707,7 @@ void schedule_async_e5_vault_snapshot(const std::string &os_ver, const fs::path 
 
 bool has_prior_e5_artifacts_for_current_os(const std::string &os_ver, const fs::path &vault_root) {
     const fs::path os_dir = e5_bundle_cache_os_dir(os_ver);
-    const fs::path lock_dir = e5_vault_lock_dir();
-    e5rt::VaultFileLease lease(lock_dir.empty() ? vault_root : lock_dir);
+    e5rt::VaultFileLease lease(resolve_e5_vault_lock_dir(vault_root));
     return e5rt::has_any_e5_cache_or_vault_artifacts(os_dir, vault_root, os_ver);
 }
 
@@ -712,8 +715,7 @@ void purge_e5_cache_vault_and_stamps_for_current_os(const std::string &os_ver, c
                                                     const char *reason) {
     const fs::path os_dir = e5_bundle_cache_os_dir(os_ver);
     {
-        const fs::path lock_dir = e5_vault_lock_dir();
-        e5rt::VaultFileLease lease(lock_dir.empty() ? vault_root : lock_dir);
+        e5rt::VaultFileLease lease(resolve_e5_vault_lock_dir(vault_root));
         (void)e5rt::purge_e5_cache_vault_and_stamps(os_dir, vault_root, os_ver);
     }
     const char *msg = (reason && reason[0] != '\0') ? reason : "CoreML load failure";
@@ -803,7 +805,9 @@ void alloc_chain_backing(CohereBucketChain &chain) {
     chain.io_bufs[0] = coreml::make_fp16_array(chain.enc_hidden, chain.cap, kTag);
     chain.io_bufs[1] = coreml::make_fp16_array(chain.enc_hidden, chain.cap, kTag);
     chain.in_valid = coreml::make_fp16_array(1, chain.cap, kTag);
-    if (chain.any_attn_mask)
+    // Padded encoder buckets (cap > 1) always bind attn_mask; pre-allocating here ensures parallel warm loads
+    // overlap all 4 IOSurface kernel allocations concurrently with LPT stage loads instead of stalling in bind_stage_io.
+    if (chain.cap > 1 || chain.any_attn_mask)
         chain.in_attn = coreml::make_fp16_array(1, chain.cap, kTag);
     else
         chain.in_attn = {};
@@ -1193,8 +1197,13 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
                          });
 
         dispatch_group_wait(io_grp, DISPATCH_TIME_FOREVER);
-        std::exception_ptr first_err = backing_err;
-        if (!first_err)
+        if (backing_err) {
+            for (size_t k = 0; k < k_cnt; ++k)
+                loaded_models[k] = nil;
+            release_chain_io(chain);
+            std::rethrow_exception(backing_err);
+        }
+        std::exception_ptr first_err;
         for (const auto &err : stage_errors) {
             if (err) {
                 first_err = err;
@@ -1237,6 +1246,8 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
                 chain.stages[k] = make_stage_unit(loaded_models[k], chain, k);
                 loaded_models[k] = nil;
             }
+            if (!chain.any_attn_mask)
+                chain.in_attn = {};
             const bool par_compiled_cold = did_cold_compile.load(std::memory_order_relaxed);
 #if TARGET_OS_IPHONE
             if (par_compiled_cold || !had_stamp)
@@ -1251,7 +1262,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
                              "sequentially\n",
                              e5_counts.e5_bundles, after_par_e5);
                 {
-                    e5rt::VaultFileLease lease(local_env.vault_root);
+                    e5rt::VaultFileLease lease(resolve_e5_vault_lock_dir(local_env.vault_root));
                     std::error_code rm_ec;
                     fs::remove(stamp_file, rm_ec);
                 }
@@ -1280,7 +1291,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
 
 #if TARGET_OS_IPHONE
     if (!had_stamp) {
-        e5rt::VaultFileLease lease(local_env.vault_root);
+        e5rt::VaultFileLease lease(resolve_e5_vault_lock_dir(local_env.vault_root));
         e5rt::write_warm_stamp(stamp_file, stamp_fp);
     }
     if (out_needs_vault_snapshot)
@@ -1297,6 +1308,37 @@ struct LoadedCohereCoreML {
     std::optional<CohereBucketChain> small;
     CohereBucketChain large;
     Transcriber::LoadTiming load_timing{};
+};
+
+struct AsyncCpuHeadLoadCtx {
+    dispatch_group_t group;
+    dispatch_queue_t queue;
+    std::string weights_path;
+    std::string vocab_path;
+    std::optional<CohereVocab> *preloaded_vocab;
+    bool prewarm_team;
+    std::optional<CohereCpuHead> *out;
+    double *head_ms_out;
+    std::exception_ptr *err;
+
+    static void run_worker(void *raw) {
+        auto &c = *static_cast<AsyncCpuHeadLoadCtx *>(raw);
+        @autoreleasepool {
+            try {
+                const auto th0 = Clock::now();
+                CohereVocab voc =
+                    c.preloaded_vocab->has_value() ? std::move(**c.preloaded_vocab) : load_cohere_vocab(c.vocab_path);
+                *c.out = load_cohere_cpu_head(c.weights_path, std::move(voc), c.prewarm_team);
+                *c.head_ms_out = ms_since(th0);
+            } catch (...) {
+                *c.err = std::current_exception();
+            }
+        }
+    }
+
+    void schedule() { dispatch_group_async_f(group, queue, this, &AsyncCpuHeadLoadCtx::run_worker); }
+
+    static void schedule_callback(void *raw) { static_cast<AsyncCpuHeadLoadCtx *>(raw)->schedule(); }
 };
 
 LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision precision, CoreMLBuckets buckets,
@@ -1390,49 +1432,23 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
                 std::array<std::exception_ptr, 2> errors{};
                 dispatch_group_t group = dispatch_group_create();
                 dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-                struct ColdHeadOverlapCtx {
-                    dispatch_group_t group;
-                    dispatch_queue_t queue;
-                    std::string weights_path;
-                    std::string vocab_path;
-                    std::optional<CohereVocab> *preloaded_vocab;
-                    bool prewarm_team;
-                    std::optional<CohereCpuHead> *out;
-                    double *head_ms_out;
-                    std::exception_ptr *err;
-                } head_ctx{group,
-                           queue,
-                           paths.weights_path.string(),
-                           paths.vocab_path.string(),
-                           &preloaded_voc,
-                           prewarm_team,
-                           &head_opt,
-                           &head_ms,
-                           &errors[1]};
-                const auto dispatch_head = [](void *raw) {
-                    auto &c = *static_cast<ColdHeadOverlapCtx *>(raw);
-                    dispatch_group_async_f(c.group, c.queue, raw, [](void *inner_raw) {
-                        auto &h = *static_cast<ColdHeadOverlapCtx *>(inner_raw);
-                        @autoreleasepool {
-                            try {
-                                const auto th0 = Clock::now();
-                                CohereVocab voc = h.preloaded_vocab->has_value() ? std::move(**h.preloaded_vocab)
-                                                                                 : load_cohere_vocab(h.vocab_path);
-                                *h.out = load_cohere_cpu_head(h.weights_path, std::move(voc), h.prewarm_team);
-                                *h.head_ms_out = ms_since(th0);
-                            } catch (...) {
-                                *h.err = std::current_exception();
-                            }
-                        }
-                    });
-                };
+                AsyncCpuHeadLoadCtx head_ctx{group,
+                                             queue,
+                                             paths.weights_path.string(),
+                                             paths.vocab_path.string(),
+                                             &preloaded_voc,
+                                             prewarm_team,
+                                             &head_opt,
+                                             &head_ms,
+                                             &errors[1]};
                 bool need_large_snap = false;
                 bool need_small_snap = false;
                 try {
                     const auto t_l0 = Clock::now();
                     large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden,
                                               /*allow_parallel_warm=*/false, fn_large, min_e5_entries, &t112_ms,
-                                              &rdadvise_ms, &ios_env, &prechecked_large, dispatch_head, &head_ctx,
+                                              &rdadvise_ms, &ios_env, &prechecked_large,
+                                              &AsyncCpuHeadLoadCtx::schedule_callback, &head_ctx,
                                               /*defer_async_vault_snapshot=*/true, &need_large_snap);
                     t112_total_ms = ms_since(t_l0);
                 } catch (...) {
@@ -1532,33 +1548,18 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
 
         double head_ms = 0.0;
-        struct HeadLoadCtx {
-            std::string weights_path;
-            std::string vocab_path;
-            std::optional<CohereVocab> *preloaded_vocab;
-            bool prewarm_team;
-            std::optional<CohereCpuHead> *out;
-            double *head_ms_out;
-            std::exception_ptr *err;
-        } head_ctx{paths.weights_path.string(), paths.vocab_path.string(), &preloaded_voc,
-                   prewarm_team,                &head_opt,                 &head_ms,
-                   &errors[1]};
+        AsyncCpuHeadLoadCtx head_ctx{group,
+                                     queue,
+                                     paths.weights_path.string(),
+                                     paths.vocab_path.string(),
+                                     &preloaded_voc,
+                                     prewarm_team,
+                                     &head_opt,
+                                     &head_ms,
+                                     &errors[1]};
 
         const auto t_par0 = Clock::now();
-        dispatch_group_async_f(group, queue, &head_ctx, [](void *raw) {
-            auto &c = *static_cast<HeadLoadCtx *>(raw);
-            @autoreleasepool {
-                try {
-                    const auto th0 = Clock::now();
-                    CohereVocab voc =
-                        c.preloaded_vocab->has_value() ? std::move(**c.preloaded_vocab) : load_cohere_vocab(c.vocab_path);
-                    *c.out = load_cohere_cpu_head(c.weights_path, std::move(voc), c.prewarm_team);
-                    *c.head_ms_out = ms_since(th0);
-                } catch (...) {
-                    *c.err = std::current_exception();
-                }
-            }
-        });
+        head_ctx.schedule();
 
         std::vector<double> t112_ms;
         double rdadvise_ms = 0.0;
@@ -1637,31 +1638,18 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
 
         double head_ms = 0.0;
-        struct HeadLoadCtx {
-            std::string weights_path;
-            std::string vocab_path;
-            std::optional<CohereVocab> *preloaded_vocab;
-            std::optional<CohereCpuHead> *out;
-            double *head_ms_out;
-            std::exception_ptr *err;
-        } head_ctx{paths.weights_path.string(), paths.vocab_path.string(), &preloaded_voc,
-                   &head_opt,                   &head_ms,                  &errors[1]};
+        AsyncCpuHeadLoadCtx head_ctx{group,
+                                     queue,
+                                     paths.weights_path.string(),
+                                     paths.vocab_path.string(),
+                                     &preloaded_voc,
+                                     /*prewarm_team=*/true,
+                                     &head_opt,
+                                     &head_ms,
+                                     &errors[1]};
 
         const auto t_par0 = Clock::now();
-        dispatch_group_async_f(group, queue, &head_ctx, [](void *raw) {
-            auto &c = *static_cast<HeadLoadCtx *>(raw);
-            @autoreleasepool {
-                try {
-                    const auto th0 = Clock::now();
-                    CohereVocab voc =
-                        c.preloaded_vocab->has_value() ? std::move(**c.preloaded_vocab) : load_cohere_vocab(c.vocab_path);
-                    *c.out = load_cohere_cpu_head(c.weights_path, std::move(voc), /*prewarm_team=*/true);
-                    *c.head_ms_out = ms_since(th0);
-                } catch (...) {
-                    *c.err = std::current_exception();
-                }
-            }
-        });
+        head_ctx.schedule();
 
         std::vector<double> t112_ms;
         double rdadvise_ms = 0.0;
@@ -1958,12 +1946,18 @@ class CohereCoreML final : public CohereBackend {
     // Heterogeneous double-buffered multi-chunk pipeline: overlaps piece (k + 1)'s 100%-ANE encoder chain with
     // piece k's 8-P-core Matrix8 GQA decoder via structured dispatch_group_t (zero locks/mutexes/semaphores,
     // zero shared cache lines during overlap, bit-identical outputs, and warm P-core DVFS clocks across chunks).
+    struct ScopedNextRowRelease {
+        ScratchVec<float16_t> &vec;
+        ~ScopedNextRowRelease() noexcept { ScratchVec<float16_t>().swap(vec); }
+    };
+
     std::vector<std::vector<Word>> transcribe_planned_pieces(const float *samples,
                                                              const std::vector<PlannedPiece> &plan,
                                                              Language language) override {
         if (plan.size() <= 1)
             return Transcriber::transcribe_planned_pieces(samples, plan, language);
 
+        ScopedNextRowRelease release_next{enc_row_next_};
         invalidate_cached_encode();
         draft_cache_.clear();
         const auto t_pipe0 = Clock::now();
@@ -2015,6 +2009,7 @@ class CohereCoreML final : public CohereBackend {
             double encoder_ms = 0.0;
         };
 
+        ScopedNextRowRelease release_next{enc_row_next_};
         invalidate_cached_encode();
         timing_ = {};
         draft_cache_.clear();
@@ -2023,55 +2018,33 @@ class CohereCoreML final : public CohereBackend {
         dispatch_group_t group = dispatch_group_create();
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
-        struct PieceDecodeStats {
-            double dec_ms = 0.0;
-            size_t hw_hits = 0;
-            size_t doff = 0;
-            size_t dacc = 0;
-            size_t gen_toks = 0;
-            size_t dec_steps = 0;
-            size_t ckv_reuses = 0;
-            size_t l0_reuses = 0;
-        };
-        const auto decode_active = [&](const ActiveStreamPiece &act, PieceDecodeStats &st) -> std::vector<Word> {
+        const auto decode_active = [&](const ActiveStreamPiece &act, Timing &tm) -> std::vector<Word> {
             const Timing before = timing_;
             const float *enc_f32 = widen_enc_row_to_planar(enc_row_, act.prep.valid_t, act.prep.chain->enc_hidden);
             std::vector<Word> words = decode_encoded_piece(enc_f32, act.prep.valid_t, act.size, language,
                                                            nullptr, 0, act.prep.active_samples, enc_epoch_);
-            st.dec_ms = timing_.decoder_ms - before.decoder_ms;
-            st.hw_hits = timing_.hotword_hits - before.hotword_hits;
-            st.doff = timing_.draft_offered - before.draft_offered;
-            st.dacc = timing_.draft_accepted - before.draft_accepted;
-            st.gen_toks = timing_.generated_tokens - before.generated_tokens;
-            st.dec_steps = timing_.decoder_steps - before.decoder_steps;
-            st.ckv_reuses = timing_.cross_kv_reuses - before.cross_kv_reuses;
-            st.l0_reuses = timing_.l0_prompt_reuses - before.l0_prompt_reuses;
-            return words;
-        };
-        const auto make_piece_timing = [](const ActiveStreamPiece &act, const PieceDecodeStats &st) -> Timing {
-            Timing tm{};
+            tm = {};
             tm.frontend_ms = act.prep.frontend_ms;
             tm.encoder_ms = act.encoder_ms;
-            tm.decoder_ms = st.dec_ms;
+            tm.decoder_ms = timing_.decoder_ms - before.decoder_ms;
             tm.chunks = 1;
             tm.valid_frames = act.prep.valid_t > 0 ? size_t(act.prep.valid_t) : 0;
             tm.bucket_frames = (act.prep.chain && act.prep.valid_t > 0) ? size_t(act.prep.chain->cap) : 0;
-            tm.hotword_hits = st.hw_hits;
-            tm.draft_offered = st.doff;
-            tm.draft_accepted = st.dacc;
-            tm.generated_tokens = st.gen_toks;
-            tm.decoder_steps = st.dec_steps;
-            tm.cross_kv_reuses = st.ckv_reuses;
-            tm.l0_prompt_reuses = st.l0_reuses;
-            return tm;
+            tm.hotword_hits = timing_.hotword_hits - before.hotword_hits;
+            tm.draft_offered = timing_.draft_offered - before.draft_offered;
+            tm.draft_accepted = timing_.draft_accepted - before.draft_accepted;
+            tm.generated_tokens = timing_.generated_tokens - before.generated_tokens;
+            tm.decoder_steps = timing_.decoder_steps - before.decoder_steps;
+            tm.cross_kv_reuses = timing_.cross_kv_reuses - before.cross_kv_reuses;
+            tm.l0_prompt_reuses = timing_.l0_prompt_reuses - before.l0_prompt_reuses;
+            return words;
         };
         const auto flush_curr = [&]() {
             if (!curr.has_value())
                 return;
-            PieceDecodeStats st{};
-            std::vector<Word> words = decode_active(*curr, st);
+            Timing tm{};
+            std::vector<Word> words = decode_active(*curr, tm);
             ++timing_.chunks;
-            const Timing tm = make_piece_timing(*curr, st);
             curr.reset();
             emit_piece(std::move(words), tm, false);
         };
@@ -2122,13 +2095,12 @@ class CohereCoreML final : public CohereBackend {
             }
 
             std::vector<Word> curr_words;
-            PieceDecodeStats curr_st{};
+            Timing curr_tm{};
             const double next_enc_ms = run_overlapped_ane_and_decode(
                 group, queue, pulled_prep, /*run_curr_dec=*/true,
-                [&] { curr_words = decode_active(*curr, curr_st); });
+                [&] { curr_words = decode_active(*curr, curr_tm); });
 
             ++timing_.chunks;
-            const Timing curr_tm = make_piece_timing(*curr, curr_st);
             curr = ActiveStreamPiece{pulled_prep, pulled_size, next_enc_ms};
             emit_piece(std::move(curr_words), curr_tm, false);
         }
@@ -2284,7 +2256,7 @@ bool prewarm_cohere_stages(const std::vector<fs::path> &stage_paths, const char 
 #endif
     sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/false, ios_env.os_ver, ios_env.vault_root);
     if (!had_stamp) {
-        e5rt::VaultFileLease lease(ios_env.vault_root);
+        e5rt::VaultFileLease lease(resolve_e5_vault_lock_dir(ios_env.vault_root));
         e5rt::write_warm_stamp(stamp_file, stamp_fp);
     }
     snapshot_e5_cache_to_vault(ios_env.os_ver, ios_env.vault_root);
@@ -2413,7 +2385,7 @@ void sync_cohere_e5_cache_vault() {
     const fs::path vault_root = ensure_e5_vault_root_dir();
     if (vault_root.empty())
         return;
-    e5rt::VaultFileLease lease(vault_root);
+    e5rt::VaultFileLease lease(resolve_e5_vault_lock_dir(vault_root));
     reap_dead_compiler_tmp_bundles(e5_bundle_cache_root_dir(), e5_bundle_cache_os_dir(os_ver));
     e5rt::snapshot_e5_cache_to_vault(e5_bundle_cache_os_dir(os_ver), vault_root / os_ver);
 #endif

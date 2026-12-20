@@ -1,4 +1,6 @@
 #include "asr/cohere/cohere_cpu.hpp"
+#include "asr/cohere/e5rt_cache.hpp"
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -489,8 +491,6 @@ void test_non_finite_logits_and_extreme_inputs() {
     }
 }
 
-} // namespace
-
 void test_fp16_handoff_transpose_parity_and_nan_guard() {
     constexpr uint16_t kFp16QuietNaN = 0x7E00u;
     constexpr uint16_t kFp16PosInf = 0x7C00u;
@@ -555,12 +555,57 @@ void test_fp16_handoff_transpose_parity_and_nan_guard() {
     }
 }
 
+void test_e5rt_fast_stamp_and_fingerprint() {
+    namespace e5rt = dictate::cohere::e5rt;
+    const fs::path root = fs::temp_directory_path() / ("cohere_sanitizer_e5rt_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "bundle" / "encoder_s0.mlmodelc" / "weights", ec);
+    {
+        std::ofstream f(root / "bundle" / "encoder_s0.mlmodelc" / "model.mil", std::ios::binary);
+        f << "mil_payload";
+    }
+    {
+        std::ofstream f(root / "bundle" / "encoder_s0.mlmodelc" / "weights" / "weight.bin", std::ios::binary);
+        const std::string w(2048, 'w');
+        f.write(w.data(), std::streamsize(w.size()));
+    }
+
+    const std::vector<fs::path> stages = {root / "bundle" / "encoder_s0.mlmodelc"};
+    const std::string fp = e5rt::stage_cache_fingerprint(stages, "24C69", "t112", "0123456789abcdef0123456789abcdef");
+    check(dictate::starts_with(fp, "v2;os=24C69;k=1;fn=t112;bin=0123456789abcdef0123456789abcdef;s=bundle/encoder_s0.mlmodelc|"),
+          "stage_cache_fingerprint formats canonical v2 prefix without ostringstream");
+    check(e5rt::required_cold_e5_storage_bytes(stages) == 2048ULL + e5rt::kColdCompileHeadroomBytes,
+          "required_cold_e5_storage_bytes computes exact O(K) max weight size + headroom");
+    check(e5rt::required_cold_e5_storage_bytes({}) == e5rt::kDefaultStageWeightBytes + e5rt::kColdCompileHeadroomBytes,
+          "required_cold_e5_storage_bytes falls back to default stage size when empty");
+
+    // Multi-chunk (> 1024 B) warm stamp verification: exact match, size mismatch, and 1-byte tail mismatch.
+    std::string long_fp(2600, 'a');
+    for (size_t i = 0; i < long_fp.size(); ++i)
+        long_fp[i] = char('a' + (i % 26));
+    const fs::path stamp = e5rt::warm_stamp_path(root, long_fp);
+    e5rt::write_warm_stamp(stamp, long_fp);
+    check(e5rt::has_warm_stamp(stamp, long_fp), "has_warm_stamp matches multi-chunk >1024 B fingerprint");
+    check(!e5rt::has_warm_stamp(stamp, std::string_view(long_fp).substr(0, long_fp.size() - 1)),
+          "has_warm_stamp rejects size mismatch via fstat fast gate");
+    std::string tail_corrupt = long_fp;
+    tail_corrupt.back() ^= 0x01;
+    check(!e5rt::has_warm_stamp(stamp, tail_corrupt),
+          "has_warm_stamp rejects 1-byte mismatch in final >1024 B chunk");
+    check(!e5rt::has_warm_stamp(root, long_fp), "has_warm_stamp rejects directory path");
+    fs::remove_all(root, ec);
+}
+
+} // namespace
+
 int main() try {
     test_max_gen_saturation_and_scratch_reuse();
     test_empty_audio_and_edge_lengths();
     test_extreme_dims_gqa_and_validation();
     test_non_finite_logits_and_extreme_inputs();
     test_fp16_handoff_transpose_parity_and_nan_guard();
+    test_e5rt_fast_stamp_and_fingerprint();
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "cohere-sanitizer-test FAILED: " << e.what() << std::endl;

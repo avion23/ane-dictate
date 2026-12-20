@@ -974,6 +974,46 @@ int main() {
         }
     }
 
+    {
+        // Single-pass is_piece_silent_or_bleed parity: loud speech establishes running_speech_trimmed,
+        // subsequent -32 dB studio bleed (above -60 dBFS speech_gate_rms so not is_silent(), but >24 dB below
+        // prior speech) is rejected cleanly, and resumed speech passes.
+        std::vector<float> loud(2 * sample_rate, 0.f);
+        std::vector<float> bleed(2 * sample_rate, 0.f);
+        for (size_t i = 0; i < loud.size(); ++i) {
+            loud[i] = spoken_sample(i);
+            bleed[i] = 0.01f * spoken_sample(i); // ~0.0038 RMS (-48 dBFS): > speech_gate_rms, < ambient_ceiling_rms
+        }
+        struct BleedProbe : Transcriber {
+            using Transcriber::is_piece_silent_or_bleed;
+        };
+        check(!is_silent(bleed.data(), bleed.size()), "studio bleed fixture is above standalone -60 dBFS silence gate");
+        double running_trimmed = 0.0;
+        check(!BleedProbe::is_piece_silent_or_bleed(loud.data(), loud.size(), running_trimmed) &&
+                  running_trimmed >= audio::speech_gate_rms,
+              "is_piece_silent_or_bleed accepts normal speech and updates running_speech_trimmed");
+        check(BleedProbe::is_piece_silent_or_bleed(bleed.data(), bleed.size(), running_trimmed),
+              "is_piece_silent_or_bleed rejects -40 dB trailing studio bleed in single pass");
+        check(!BleedProbe::is_piece_silent_or_bleed(loud.data(), loud.size(), running_trimmed),
+              "is_piece_silent_or_bleed accepts subsequent normal speech after bleed");
+
+        // Exercise >64-word overlap seam DP heap-spill fallback path alongside stack fast-path.
+        std::vector<Word> big_a, big_b;
+        constexpr size_t kBigWords = 72;
+        const size_t ov_start = 10 * sample_rate;
+        const size_t ov_end = ov_start + Transcriber::piece_overlap;
+        const size_t step_s = Transcriber::piece_overlap / (kBigWords + 2);
+        for (size_t i = 0; i < kBigWords; ++i) {
+            const size_t s = ov_start + i * step_s;
+            const std::string w = "w" + std::to_string(i);
+            big_a.push_back({w, s, s + step_s, 0.9f, 0.5f});
+            big_b.push_back({w, s, s + step_s, 0.95f, 0.6f});
+        }
+        merge_overlap_words(big_a, big_b, ov_start, ov_end);
+        check(big_a.size() == kBigWords && big_a.front().text == "w0" && big_a.back().text == "w71",
+              "merge_overlap_words heap-spill fallback (>64 overlap words) preserves exact 1:1 alignment");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("long-audio-test: all passed");

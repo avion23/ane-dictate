@@ -42,22 +42,9 @@ class CompactingSampleArena {
     size_t size() const noexcept { return tail_ - head_; }
     bool empty() const noexcept { return head_ == tail_; }
 
-    void compact_if_needed_for(size_t target_size) noexcept {
-        if (head_ == 0)
-            return;
-        if (head_ >= tail_) {
-            head_ = 0;
-            tail_ = 0;
-            return;
-        }
-        if (head_ + target_size > cap_) {
-            const size_t rem = tail_ - head_;
-            std::memmove(buf_.get(), buf_.get() + head_, rem * sizeof(float));
-            head_ = 0;
-            tail_ = rem;
-        }
-    }
-
+    // Because cap_ == want + read_block and refills run only while size() < want, compacting once when
+    // cap_ - tail_ < read_block leaves tail_ == rem < want and guarantees cap_ - tail_ > read_block for the
+    // remainder of the chunk refill loop (at most one remainder memmove per chunk).
     float *prepare_write(size_t need) noexcept {
         if (head_ >= tail_) {
             head_ = 0;
@@ -96,13 +83,12 @@ struct LongAudioPipeline {
         Seam seam; // the words of a piece cut through speech that wait for the next piece: under a second of them
         double running_speech_trimmed = 0.0;
         std::array<InFlightPiece, 2> queue{};
+        static_assert(std::tuple_size<decltype(queue)>::value == 2, "queue bitmask assumes 2-slot double buffer");
         size_t q_head = 0;
         size_t q_count = 0;
 
         transcriber.transcribe_piece_stream(
             [&](const Transcriber::StreamPieceVisitor &visit) -> bool {
-                if (!ended && held.size() < want)
-                    held.compact_if_needed_for(want);
                 while (!ended && held.size() < want) {
                     float *dst = held.prepare_write(read_block);
                     const size_t got = std::min(source(dst, read_block), read_block);
@@ -123,7 +109,7 @@ struct LongAudioPipeline {
                 if (q_count >= queue.size())
                     throw std::logic_error("transcribe_long: in-flight piece queue overflow");
                 const VoicedSpan voiced = silent ? VoicedSpan{} : voiced_span(held.data(), size);
-                queue[(q_head + q_count) % queue.size()] =
+                queue[(q_head + q_count) & 1u] =
                     InFlightPiece{base, size, base + step, voiced, silent, overlaps_next};
                 ++q_count;
                 visit(Transcriber::StreamPieceView{held.data(), size, silent});
@@ -136,7 +122,7 @@ struct LongAudioPipeline {
                 if (q_count == 0)
                     throw std::logic_error("transcribe_long: piece emitted without matching pull");
                 const InFlightPiece meta = queue[q_head];
-                q_head = (q_head + 1) % queue.size();
+                q_head = (q_head + 1u) & 1u;
                 --q_count;
                 bool has_model_ts = false;
                 if (silent || meta.silent) {
