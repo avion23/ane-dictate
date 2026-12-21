@@ -330,7 +330,8 @@ def solve_moment_gptq_w4(
             ql = diff @ chol_l
             raw_mse = float(np.sum(ql * ql) / float(out_c))
         else:
-            assert m is not None
+            if m is None:
+                raise ValueError(f"solve_moment_gptq_w4 missing Hessian/Cholesky factor for {label}")
             raw_mse = float(np.sum((diff @ m) * diff) / float(out_c))
         if not math.isfinite(raw_mse):
             raise ValueError(f"solve_moment_gptq_w4 produced non-finite {label} distortion: {raw_mse}")

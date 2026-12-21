@@ -684,8 +684,7 @@ def _run_quality_and_bench_gates(
         clips = b_payload.get("clips") if isinstance(b_payload, dict) else None
         b_has_clips = isinstance(clips, dict) and bool(clips)
         b_valid_metrics = False
-        if b_has_clips:
-            assert isinstance(clips, dict)
+        if isinstance(clips, dict) and clips:
             b_valid_metrics = True
             for clip_name, clip_metrics in clips.items():
                 if not isinstance(clip_metrics, dict):

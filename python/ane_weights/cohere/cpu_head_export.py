@@ -346,7 +346,8 @@ def _verify_and_extract_derived_head_deltas(
         cand_policy = decoder_q4_policy_for_schema(cand_schema)
         control_ids = vocab_payload["control_ids"]
         pieces = vocab_payload["pieces"]
-        assert isinstance(control_ids, Mapping) and isinstance(pieces, Sequence)
+        if not isinstance(control_ids, Mapping) or not isinstance(pieces, Sequence):
+            raise TypeError("vocab_payload must contain mapping control_ids and sequence pieces")
         _audit_cohere_cpu_head_v2(tmp_cand, cfg, control_ids, pieces)
 
         ref_head_path = stock_head_path
@@ -387,7 +388,8 @@ def _verify_and_extract_derived_head_deltas(
 
             try:
                 if owns_tmp_cand:
-                    assert isinstance(cand_head, bytes)
+                    if not isinstance(cand_head, bytes):
+                        raise TypeError("Expected bytes cand_head when owns_tmp_cand is True")
                     with memoryview(cand_head) as cand_mv:
                         _verify_unedited_slices(cand_mv)
                 else:

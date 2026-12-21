@@ -108,7 +108,6 @@ template <typename Fn> void parallel_for_heads(simd::LaneTeam &team, int n_heads
 }
 
 // Runs `fn(idx[, lane_id])` sequentially or across LaneTeam workers, propagating failures uniformly.
-
 template <typename Fn>
 void parallel_for_checked(simd::LaneTeam &team, int count, bool enable_parallel, const char *err_msg, Fn &&fn) {
     if (!enable_parallel || team.lanes() <= 1 || count <= 1) {
@@ -134,8 +133,5 @@ void parallel_for_checked(simd::LaneTeam &team, int count, bool enable_parallel,
     if (!ok.load(std::memory_order_relaxed))
         throw std::runtime_error(err_msg);
 }
-
-// Hybrid NEON 16-wide top-1/top-2 + tail-pruned partition sum (diff > -22.f) over a contiguous logit chunk.
-// Associative/commutative merge enables zero-barrier reduction inside lm_head worker lanes while logits stay L1/L2-hot.
 
 } // namespace dictate::cohere_detail

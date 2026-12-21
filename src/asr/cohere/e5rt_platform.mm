@@ -138,10 +138,14 @@ fs::path e5_bundle_cache_root_dir() {
     NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
     if (dirs.count == 0)
         return {};
+    const char *caches_path = dirs.firstObject.fileSystemRepresentation;
+    if (!caches_path || !*caches_path)
+        return {};
     NSString *bundle_id = NSBundle.mainBundle.bundleIdentifier;
-    if (!bundle_id.length)
-        bundle_id = @"dev.anedictate.AneDictate";
-    return fs::path(dirs.firstObject.UTF8String) / bundle_id.UTF8String / "com.apple.e5rt.e5bundlecache";
+    const char *bid_cstr = (bundle_id.length > 0) ? bundle_id.UTF8String : nullptr;
+    if (!bid_cstr || !*bid_cstr)
+        bid_cstr = "dev.anedictate.AneDictate";
+    return fs::path(caches_path) / bid_cstr / "com.apple.e5rt.e5bundlecache";
 }
 
 fs::path e5_bundle_cache_os_dir(const std::string &os_ver) {
@@ -161,8 +165,9 @@ fs::path ensure_e5_vault_root_dir() {
         if (trimmed.length > 0 && [trimmed rangeOfString:@"$("].location == NSNotFound) {
             NSURL *container =
                 [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:trimmed];
-            if (container.path.length > 0) {
-                base_dir = fs::path(container.path.UTF8String) / "Library" / "Application Support";
+            const char *container_path = container.path.length > 0 ? container.path.fileSystemRepresentation : nullptr;
+            if (container_path && *container_path) {
+                base_dir = fs::path(container_path) / "Library" / "Application Support";
             }
         }
     }
@@ -171,12 +176,16 @@ fs::path ensure_e5_vault_root_dir() {
             NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
         if (dirs.count == 0)
             return {};
-        base_dir = fs::path(dirs.firstObject.UTF8String);
+        const char *app_support_path = dirs.firstObject.fileSystemRepresentation;
+        if (!app_support_path || !*app_support_path)
+            return {};
+        base_dir = fs::path(app_support_path);
     }
     NSString *bundle_path = NSBundle.mainBundle.bundlePath;
     const bool is_appex = bundle_path.length > 0 && [bundle_path hasSuffix:@".appex"];
     NSString *bundle_id = NSBundle.mainBundle.bundleIdentifier;
-    const std::string_view bid = bundle_id.length > 0 ? std::string_view(bundle_id.UTF8String) : std::string_view{};
+    const char *bid_cstr = bundle_id.length > 0 ? bundle_id.UTF8String : nullptr;
+    const std::string_view bid = (bid_cstr && *bid_cstr) ? std::string_view(bid_cstr) : std::string_view{};
     const fs::path root = base_dir / e5rt::vault_dir_name_for_bundle(bid, is_appex);
     std::error_code ec;
     if (!fs::is_directory(root, ec)) {

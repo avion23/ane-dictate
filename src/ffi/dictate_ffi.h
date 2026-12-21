@@ -1,7 +1,7 @@
 #ifndef ANE_DICTATE_FFI_H
 #define ANE_DICTATE_FFI_H
 
-#include "core/realtime.hpp"
+#include "core/realtime_macros.h"
 
 #include <stdbool.h>
 #include <stddef.h>

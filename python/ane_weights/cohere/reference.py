@@ -534,7 +534,8 @@ class CohereReferenceModel:
     @property
     def checkpoint_sha256(self) -> str:
         if self._cached_sha256 is None:
-            assert self.checkpoint_path is not None
+            if self.checkpoint_path is None:
+                raise ValueError("checkpoint_path is required to compute checkpoint_sha256")
             self._cached_sha256 = sha256_file(self.checkpoint_path)
         return self._cached_sha256
 
@@ -1001,10 +1002,9 @@ class CohereReferenceModel:
             raise ValueError("enc_bridged contains non-finite values")
         t_enc = enc.shape[0]
 
-        has_patch = patch is not None and not patch.is_empty()
-        if has_patch:
-            assert patch is not None
-            patch.validate_against(self._decoder_spec(), t_dec=t_dec, t_enc=t_enc)
+        active_patch = patch if (patch is not None and not patch.is_empty()) else None
+        if active_patch is not None:
+            active_patch.validate_against(self._decoder_spec(), t_dec=t_dec, t_enc=t_enc)
 
         emb_w = self.unembed_matrix(overlay=overlay)
         for tid in tok_tuple:
@@ -1030,18 +1030,16 @@ class CohereReferenceModel:
 
         h = emb_w[list(tok_tuple)].astype(dt, copy=True)
         enc64 = np.asarray(enc, dtype=np.float64)
-        if has_patch:
-            assert patch is not None
-            if patch.enc_bridged:
+        if active_patch is not None:
+            if active_patch.enc_bridged:
                 enc64 = enc64.copy()
-                for frame_idx, vec in patch.enc_bridged.items():
+                for frame_idx, vec in active_patch.enc_bridged.items():
                     enc64[frame_idx] = np.asarray(vec, dtype=np.float64)
 
         for l_idx in range(cfg.dec_layers):
             lp = f"{_DEC_LAYER_PREFIX}{l_idx}."
-            if has_patch:
-                assert patch is not None
-                for (p_layer, pos), vec in patch.hidden_states.items():
+            if active_patch is not None:
+                for (p_layer, pos), vec in active_patch.hidden_states.items():
                     if p_layer == l_idx:
                         h[pos] = np.asarray(vec, dtype=dt)
             hidden_states[l_idx] = h
@@ -1083,9 +1081,8 @@ class CohereReferenceModel:
 
             w_so = np.asarray(self.get_weight(lp + "self_attention.o_proj.weight", overlay=overlay), dtype=np.float64)
             s_delta_layer = ctx_self64 @ w_so.reshape(cfg.dec_hidden, h_q, hd).transpose(1, 2, 0)
-            if has_patch:
-                assert patch is not None
-                for (p_layer, p_head, pos), vec in patch.self_head_deltas.items():
+            if active_patch is not None:
+                for (p_layer, p_head, pos), vec in active_patch.self_head_deltas.items():
                     if p_layer == l_idx:
                         s_delta_layer[p_head, pos] = np.asarray(vec, dtype=np.float64)
             self_deltas[l_idx] = s_delta_layer.astype(dt)
@@ -1138,9 +1135,8 @@ class CohereReferenceModel:
 
             w_co = np.asarray(self.get_weight(lp + "cross_attention.o_proj.weight", overlay=overlay), dtype=np.float64)
             c_delta_layer = ctx_cross64 @ w_co.reshape(cfg.dec_hidden, h_q, hd).transpose(1, 2, 0)
-            if has_patch:
-                assert patch is not None
-                for (p_layer, p_head, pos), vec in patch.cross_head_deltas.items():
+            if active_patch is not None:
+                for (p_layer, p_head, pos), vec in active_patch.cross_head_deltas.items():
                     if p_layer == l_idx:
                         c_delta_layer[p_head, pos] = np.asarray(vec, dtype=np.float64)
             cross_deltas[l_idx] = c_delta_layer.astype(dt)
@@ -1160,9 +1156,8 @@ class CohereReferenceModel:
             ffn_up64 = xf64 @ w_up.T
             ffn_silu64 = _silu_f64(ffn_gate64)
             ffn_delta64 = (ffn_silu64 * ffn_up64) @ w_down.T
-            if has_patch:
-                assert patch is not None
-                for (p_layer, pos), vec in patch.ffn_deltas.items():
+            if active_patch is not None:
+                for (p_layer, pos), vec in active_patch.ffn_deltas.items():
                     if p_layer == l_idx:
                         ffn_delta64[pos] = np.asarray(vec, dtype=np.float64)
             ffn_deltas[l_idx] = ffn_delta64.astype(dt)
@@ -1202,9 +1197,8 @@ class CohereReferenceModel:
                 )
             )
 
-        if has_patch:
-            assert patch is not None
-            for (p_layer, pos), vec in patch.hidden_states.items():
+        if active_patch is not None:
+            for (p_layer, pos), vec in active_patch.hidden_states.items():
                 if p_layer == cfg.dec_layers:
                     h[pos] = np.asarray(vec, dtype=dt)
             hidden_states[cfg.dec_layers] = h
@@ -1263,18 +1257,17 @@ class CohereReferenceModel:
             return [], "", trace
 
         stop_ids = {self.tokenizer.eos_id, self.tokenizer.nospeech_id}
-        has_patch = patch is not None and not patch.is_empty()
-        if has_patch:
-            assert patch is not None
-            patch.validate_against(self._decoder_spec(), t_dec=None, t_enc=t_enc)
+        active_patch = patch if (patch is not None and not patch.is_empty()) else None
+        if active_patch is not None:
+            active_patch.validate_against(self._decoder_spec(), t_dec=None, t_enc=t_enc)
 
             def _slice_patch(cur_len: int) -> ActivationPatch:
                 return ActivationPatch(
-                    hidden_states={k: v for k, v in patch.hidden_states.items() if k[1] < cur_len},
-                    self_head_deltas={k: v for k, v in patch.self_head_deltas.items() if k[2] < cur_len},
-                    cross_head_deltas={k: v for k, v in patch.cross_head_deltas.items() if k[2] < cur_len},
-                    ffn_deltas={k: v for k, v in patch.ffn_deltas.items() if k[1] < cur_len},
-                    enc_bridged=dict(patch.enc_bridged),
+                    hidden_states={k: v for k, v in active_patch.hidden_states.items() if k[1] < cur_len},
+                    self_head_deltas={k: v for k, v in active_patch.self_head_deltas.items() if k[2] < cur_len},
+                    cross_head_deltas={k: v for k, v in active_patch.cross_head_deltas.items() if k[2] < cur_len},
+                    ffn_deltas={k: v for k, v in active_patch.ffn_deltas.items() if k[1] < cur_len},
+                    enc_bridged=dict(active_patch.enc_bridged),
                 )
 
             cur_ids = list(prompt_ids)
@@ -1631,7 +1624,8 @@ class CohereReferenceModel:
         grad_h_out = grad_h_layers.astype(out_dtype)
         grad_enc_out = grad_enc_bridged.astype(out_dtype)
         if return_subblock_grads:
-            assert g_after_self is not None and g_after_cross is not None and g_after_ffn is not None
+            if g_after_self is None or g_after_cross is None or g_after_ffn is None:
+                raise RuntimeError("Missing subblock gradients when return_subblock_grads=True")
             as_out = g_after_self.astype(out_dtype)
             ac_out = g_after_cross.astype(out_dtype)
             af_out = g_after_ffn.astype(out_dtype)

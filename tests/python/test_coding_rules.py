@@ -88,10 +88,11 @@ FFI_BANNED_CPP_HEADER_PATTERN = re.compile(
     r"c(?:stdint|stddef|stdbool|stdio|stdlib|string|math|errno|limits|float|inttypes|ctype|time|assert)|"
     r"atomic|memory|optional|vector|string|string_view|array|functional|thread|chrono|utility|"
     r"algorithm|type_traits|stdexcept|iostream|fstream|sstream|span|variant|tuple|map|unordered_map|"
-    r"set|unordered_set|system_error|limits|new|numeric|iterator"
+    r"set|unordered_set|system_error|limits|new|numeric|iterator|filesystem|ranges|format"
     r")>",
     re.MULTILINE,
 )
+FFI_BANNED_HPP_INCLUDE_PATTERN = re.compile(r'^\s*#\s*include\s*[<"][^>"]+\.hpp[>"]', re.MULTILINE)
 FFI_BANNED_CPP_TOKENS = ("namespace ", "std::", "class ", "template<", "template <", "<vector>", "<string>")
 SILENT_FALLBACK_SHELL_PATTERN = re.compile(r"\|\|\s*(?:true\b|:)|;\s*true\b")
 STRICT_SHELL_HEADER_PATTERN = re.compile(r"^\s*set\s+-euo\s+pipefail\b", re.MULTILINE)
@@ -664,6 +665,10 @@ def _find_ffi_header_violations(source: str, relpath: str = "src/ffi/dictate_ffi
     for match in FFI_BANNED_CPP_HEADER_PATTERN.finditer(code_with_inc):
         line = code_with_inc.count("\n", 0, match.start()) + 1
         violations.append(f"{relpath}:{line}: must not include C++ stdlib header '{match.group(0).strip()}'")
+    for match in FFI_BANNED_HPP_INCLUDE_PATTERN.finditer(code_with_inc):
+        line = code_with_inc.count("\n", 0, match.start()) + 1
+        inc = match.group(0).strip()
+        violations.append(f"{relpath}:{line}: pure C99/C11 header must not include C++ header '{inc}'")
     if "DICTATE_NONBLOCKING" not in code_masked:
         violations.append(f"{relpath} must annotate RT functions with DICTATE_NONBLOCKING")
     return violations
@@ -1767,6 +1772,8 @@ def test_coding_rules_detectors() -> None:
         "class Engine {};\n#define DICTATE_NONBLOCKING\n",
         "template<typename T> void f(T);\n#define DICTATE_NONBLOCKING\n",
         "#include <stdint.h>\nvoid f(void);\n",  # missing DICTATE_NONBLOCKING
+        '#include "core/realtime.hpp"\n#define DICTATE_NONBLOCKING\n',  # .hpp include in C header
+        "#include <filesystem>\n#define DICTATE_NONBLOCKING\n",
     ):
         assert _find_ffi_header_violations(bad_ffi), f"FFI detector missed violation in:\n{bad_ffi}"
     clean_ffi = (
@@ -2212,9 +2219,12 @@ def test_physical_module_dag_has_zero_upward_includes() -> None:
                 f"asr/{base_name} must not include backend headers (keep libdictate_asr.a cycle-free)"
             )
     cmake_raw = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-    for line in cmake_raw.splitlines():
-        if line.startswith("target_link_libraries(dictate_asr ") and "dictate_cohere_coreml" in line:
+    for m_link in re.finditer(r"target_link_libraries\(\s*dictate_asr\b([^)]*)\)", cmake_raw, flags=re.S):
+        if "dictate_cohere_coreml" in m_link.group(1):
             violations.append("CMakeLists.txt: dictate_asr must not link dictate_cohere_coreml")
+    for m_link in re.finditer(r"target_link_libraries\(\s*dictate_core\b([^)]*)\)", cmake_raw, flags=re.S):
+        if "dictate_config" in m_link.group(1):
+            violations.append("CMakeLists.txt: dictate_core must not link desktop-only dictate_config")
     assert not violations, "Module DAG violated:\n" + "\n".join(violations)
 
 
@@ -2778,9 +2788,10 @@ def test_objc_blocks_never_capture_cpp_reference_parameters() -> None:
     assert not _find_objc_block_ref_captures(good_sync, "synthetic/hud.mm")
 
     violations: list[str] = []
-    for path in sorted(SRC_ROOT.rglob("*.mm")):
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        violations.extend(_find_objc_block_ref_captures(_CACHE.raw(path), rel))
+    for path in sorted(SRC_ROOT.rglob("*")):
+        if path.is_file() and path.suffix in (".mm", ".hpp", ".h"):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(_find_objc_block_ref_captures(_CACHE.raw(path), rel))
     assert not violations, "Escaping ObjC++ block captures C++ reference parameter:\n" + "\n".join(violations)
 
 
@@ -2984,6 +2995,32 @@ def test_zero_audible_macbook_speaker_output() -> None:
         rel = path.relative_to(REPO_ROOT).as_posix()
         violations.extend(_find_audible_speaker_violations(_CACHE.raw(path), rel, kind="shell"))
     assert not violations, "Rule 6.4 Silent Host Execution violated:\n" + "\n".join(violations)
+
+
+def _find_bare_asserts_ast(source: str, relpath: str) -> list[str]:
+    tree = ast.parse(source, filename=relpath)
+    return [
+        f"{relpath}:{node.lineno}: bare `assert` in production cohere code (stripped under python -O)"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assert)
+    ]
+
+
+def test_no_bare_assert_in_cohere_python() -> None:
+    """Enforces Rule 6: zero bare `assert` statements in production python/ane_weights/cohere/."""
+    assert _find_bare_asserts_ast("def f(x):\n    assert x > 0\n", "synthetic/bad.py")
+    assert not _find_bare_asserts_ast(
+        "def f(x):\n    # assert ignored\n    if x <= 0:\n        raise ValueError('bad')\n",
+        "synthetic/good.py",
+    )
+    cohere_dir = PYTHON_ROOT / "ane_weights" / "cohere"
+    files = _iter_py_files(cohere_dir)
+    assert files, "python/ane_weights/cohere/ Python file list is empty"
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        violations.extend(_find_bare_asserts_ast(_CACHE.raw(path), rel))
+    assert not violations, "Rule 6 bare assert in python/ane_weights/cohere/:\n" + "\n".join(violations)
 
 
 def _discover_module_tests() -> list[object]:

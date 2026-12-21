@@ -1274,8 +1274,7 @@ CoreMLPlanStats inspect_coreml_plan(const std::string &model_dir, Precision prec
     const char *const plan_fn = paths.multifunction ? (bucket == "encoder_t32" ? "t32" : "t112") : nullptr;
 #if TARGET_OS_IPHONE
     const IosE5Env ios_env = make_ios_e5_env();
-    const std::string plan_fp =
-        e5rt::stage_cache_fingerprint(stages, ios_env.os_ver, plan_fn ? std::string_view(plan_fn) : std::string_view{});
+    const std::string plan_fp = stage_cache_fingerprint_for_env(stages, ios_env, plan_fn);
     const fs::path plan_file = e5rt::plan_cache_path(ios_env.vault_root, plan_fp, bucket);
     if (const auto cached = e5rt::read_cached_plan_stats(plan_file, plan_fp))
         return *cached;

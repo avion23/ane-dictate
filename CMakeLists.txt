@@ -57,9 +57,9 @@ if(ANE_SANITIZERS)
 endif()
 
 # 1. Pure domain core: ZERO macOS framework, GPU, ANE, or audio-hardware dependencies.
+# Every transitive dependency of dictate_ffi is portable to iOS; desktop CLI/XDG config lives in dictate_config.
 add_library(dictate_core STATIC
   src/core/audio_io.cpp
-  src/core/config.cpp
   src/core/diag_trace.cpp
   src/core/stream.cpp
   src/core/stream_agreement.cpp
@@ -68,6 +68,13 @@ add_library(dictate_core STATIC
   src/core/voice_commands.cpp)
 target_include_directories(dictate_core PUBLIC src)
 target_compile_options(dictate_core PRIVATE ${strict_flags} ${fsm_switch_flags})
+
+# 1b. Desktop CLI/XDG configuration (not linked into dictate_ffi or iOS).
+add_library(dictate_config STATIC
+  src/core/config.cpp)
+target_include_directories(dictate_config PUBLIC src)
+target_compile_options(dictate_config PRIVATE ${strict_flags} ${fsm_switch_flags})
+target_link_libraries(dictate_config PUBLIC dictate_core)
 
 # 2a. Portable ANE tensor & safetensors primitives (NEON FP16 conversions, 4x4 block transpose, SafetensorsFile).
 # Zero private ANE or macOS-only dependencies; shared by Cohere CoreML and ane-dictate-ios.
@@ -86,6 +93,12 @@ target_include_directories(dictate_int8 PUBLIC src)
 target_compile_options(dictate_int8 PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_compile_definitions(dictate_int8 PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(dictate_int8 PRIVATE "-framework Accelerate")
+
+# 3. ASR facade: canonical bundle manifest inspection, quiet-point chunking, and backend interface.
+add_library(dictate_asr STATIC src/asr/bundle_manifest.cpp src/asr/transcriber.cpp src/asr/long_audio.cpp)
+target_include_directories(dictate_asr PUBLIC src)
+target_compile_options(dictate_asr PRIVATE ${strict_flags} ${fsm_switch_flags})
+target_link_libraries(dictate_asr PUBLIC dictate_core)
 
 # 3a. Cohere Transcribe 2.0 CoreML ANE backend (CoreML ANE encoder + CPU INT8/Q4 GQA/SwiGLU decoder, 0% GPU).
 add_library(dictate_cohere_core STATIC
@@ -111,12 +124,6 @@ target_compile_options(dictate_cohere_coreml PRIVATE ${strict_flags} ${fsm_switc
 target_compile_definitions(dictate_cohere_coreml PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(dictate_cohere_coreml PUBLIC dictate_core dictate_asr
   PRIVATE dictate_cohere_core "-framework CoreML" "-framework Foundation" "-framework Accelerate")
-
-# 3. ASR facade: canonical bundle manifest inspection, quiet-point chunking, and backend interface.
-add_library(dictate_asr STATIC src/asr/bundle_manifest.cpp src/asr/transcriber.cpp src/asr/long_audio.cpp)
-target_include_directories(dictate_asr PUBLIC src)
-target_compile_options(dictate_asr PRIVATE ${strict_flags} ${fsm_switch_flags})
-target_link_libraries(dictate_asr PUBLIC dictate_core)
 
 # 3b. Narrow C99 Hourglass FFI (CoreML-only portable boundary consumed by iOS bridge and C11 callers).
 add_library(dictate_ffi STATIC
@@ -159,7 +166,7 @@ add_executable(ane-dictate
   src/cli/download.mm)
 target_compile_options(ane-dictate PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_compile_definitions(ane-dictate PRIVATE ANE_DICTATE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(ane-dictate PRIVATE dictate_daemon dictate_cohere_coreml "-framework Foundation" "-framework Network")
+target_link_libraries(ane-dictate PRIVATE dictate_config dictate_daemon dictate_cohere_coreml "-framework Foundation" "-framework Network")
 # The embedded Info.plist names the microphone use for the macOS privacy prompt of the background service.
 target_link_options(ane-dictate PRIVATE
   "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/src/platform/Info.plist")
@@ -190,7 +197,7 @@ add_dictate_unit_test(TARGET stream-test           TEST stream           SOURCES
 add_dictate_unit_test(TARGET audio-test            TEST audio            SOURCES tests/unit/audio_test.cpp LIBS dictate_core)
 add_dictate_unit_test(TARGET sample-window-test    TEST sample_window    SOURCES tests/unit/sample_window_test.cpp LIBS dictate_core)
 add_dictate_unit_test(TARGET recorder-test         TEST recorder         SOURCES tests/unit/recorder_test.cpp LIBS dictate_platform)
-add_dictate_unit_test(TARGET config-test           TEST config           SOURCES tests/unit/config_test.cpp LIBS dictate_core)
+add_dictate_unit_test(TARGET config-test           TEST config           SOURCES tests/unit/config_test.cpp LIBS dictate_config)
 add_dictate_unit_test(TARGET ipc-test              TEST ipc              SOURCES tests/unit/ipc_test.cpp src/daemon/ipc.cpp INCLUDES src)
 add_dictate_unit_test(TARGET transcript-test       TEST transcript       SOURCES tests/unit/transcript_test.cpp LIBS dictate_core)
 add_dictate_unit_test(TARGET download-test         TEST download

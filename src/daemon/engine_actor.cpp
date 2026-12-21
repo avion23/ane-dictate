@@ -4,9 +4,9 @@
 #include "platform/macos.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <malloc/malloc.h>
 #include <optional>
@@ -343,7 +343,7 @@ void EngineActor::drain_socket_calls() {
             engine_.record_diag(DiagKind::error, static_cast<int32_t>(slot_idx), 0, "complete_queue_full");
             std::fprintf(stderr, "ane-dictate: internal error: complete_queue full for slot %u\n",
                          unsigned(slot_idx));
-            assert(false && "complete_queue_ capacity must match max_pending_calls");
+            std::abort();
         }
         completion_wake_.signal();
     }
