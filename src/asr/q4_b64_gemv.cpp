@@ -18,7 +18,6 @@ using detail::gemm4_batch_blk;
 using detail::gemm_chunk_rows;
 using detail::i8mm_pair_hi;
 using detail::i8mm_pair_lo;
-using detail::is_homogeneous_pcore_team;
 using detail::kMaxLanes;
 using detail::kParallelMinWeights;
 using detail::kTeamMinWeights;
@@ -829,7 +828,7 @@ void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t bat
 
 void team_gemv4_b64_hook(LaneTeam &team, Matrix4View m, const int8_t *x, const float *x_scales,
                          const int32_t *x_bias8, float *y, RowChunkHook hook, void *hook_ctx) {
-    const bool static_gemv = is_homogeneous_pcore_team(team.lanes());
+    const bool static_gemv = team.static_gemv();
     auto dispatch_fn = [&team, static_gemv](size_t eff, void (*fn)(void *, size_t), void *job) {
         if (static_gemv)
             team.parallel_for(eff, fn, job);

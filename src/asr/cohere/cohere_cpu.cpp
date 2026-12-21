@@ -137,6 +137,7 @@ struct DecodeSession {
         dsp::reset_buf(sc.self_k, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
         dsp::reset_buf(sc.self_v, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
         dsp::reserve_buf(sc.l0_prompt_x, size_t(prompt_len) * size_t(d_dec));
+        dsp::reserve_buf(sc.l0_prompt_cq, size_t(prompt_len) * size_t(cq_dim));
         dsp::reserve_buf(sc.l0_prompt_k, size_t(kv_heads) * size_t(prompt_len) * size_t(hd));
         dsp::reserve_buf(sc.l0_prompt_v, size_t(kv_heads) * size_t(prompt_len) * size_t(hd));
         dsp::reset_buf(sc.logit_tiles, n_logit_tiles * size_t(verif_cap));
@@ -443,7 +444,8 @@ struct DecodeSession {
         std::atomic<bool> head_ok{true};
         parallel_for_heads(team, q_heads, parallel_heads, [&](int qh) {
             float *cq_vec = cq_ptr + size_t(qh * hd);
-            rmsnorm_inplace(cq_vec, cross_qn, size_t(hd), eps);
+            if (cross_qn)
+                rmsnorm_inplace(cq_vec, cross_qn, size_t(hd), eps);
             float *h_scores = scores_buf + (per_head_scores ? size_t(qh) * score_stride : 0u);
             attn_scores_neon(cq_vec, ck_layer + size_t(qh) * head_stride, valid_t, hd, inv_sqrt_hd, h_scores);
             if (!softmax_inplace(h_scores, valid_t)) {
@@ -633,6 +635,7 @@ struct DecodeSession {
             // utterances/ticks with identical prompt tokens is 0-ULP bit-exact for both draft_len == 0 and draft_len > 0.
             const size_t sa_score_slots = (gqa_group == 2 && (q_heads % 2) == 0) ? 2u : 1u;
             const size_t prompt_x_elems = size_t(prompt_len) * size_t(d_dec);
+            const size_t prompt_cq_elems = size_t(prompt_len) * size_t(cq_dim);
             const size_t prompt_kv_head_elems = size_t(prompt_len) * size_t(hd);
             const size_t prompt_kv_elems = size_t(kv_heads) * prompt_kv_head_elems;
             const bool can_cache_l0_prompt =
@@ -641,7 +644,8 @@ struct DecodeSession {
             const bool hit_l0_prompt =
                 can_cache_l0_prompt && sc.has_cached_l0_prompt && sc.cached_l0_prompt_owner == &dec &&
                 sc.cached_l0_prompt_ids == *prompt_ids && sc.l0_prompt_x.size() >= prompt_x_elems &&
-                sc.l0_prompt_k.size() >= prompt_kv_elems && sc.l0_prompt_v.size() >= prompt_kv_elems;
+                sc.l0_prompt_cq.size() >= prompt_cq_elems && sc.l0_prompt_k.size() >= prompt_kv_elems &&
+                sc.l0_prompt_v.size() >= prompt_kv_elems;
 
             if (hit_l0_prompt) {
                 ++sc.l0_prompt_reuses;
@@ -678,7 +682,7 @@ struct DecodeSession {
                                                  sc.pf_b8.data() + size_t(row_i) * dec_blocks, size_t(d_dec));
                                          });
                     linear_b64(ly.self_o, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), tail_cnt, work);
-                    add_inplace_neon(x_tail, work, size_t(tail_cnt) * size_t(d_dec));
+                    add_quantize_norm_rows_b64(x_tail, work, ly.cross_norm.data(), tail_cnt);
                 }
             } else {
                 if (!self_norm_ready)
@@ -704,8 +708,9 @@ struct DecodeSession {
                                                  sc.pf_b8.data() + size_t(row_i) * dec_blocks, size_t(d_dec));
                 });
                 linear_b64(ly.self_o, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), post_cnt, work);
+                add_quantize_norm_rows_b64(x_post, work, ly.cross_norm.data(), post_cnt);
+                cross_norm_ready = true;
                 if (can_cache_l0_prompt) {
-                    add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
                     sc.has_cached_l0_prompt = false;
                     std::copy_n(sc.pf_x.data(), prompt_x_elems, sc.l0_prompt_x.data());
                     for (int kh = 0; kh < kv_heads; ++kh) {
@@ -714,19 +719,22 @@ struct DecodeSession {
                         std::copy_n(sc.self_k.data() + cache_off, prompt_kv_head_elems, sc.l0_prompt_k.data() + dst_off);
                         std::copy_n(sc.self_v.data() + cache_off, prompt_kv_head_elems, sc.l0_prompt_v.data() + dst_off);
                     }
-                    sc.cached_l0_prompt_owner = &dec;
-                    sc.cached_l0_prompt_ids = *prompt_ids;
-                    sc.has_cached_l0_prompt = true;
-                } else {
-                    add_quantize_norm_rows_b64(x_post, work, ly.cross_norm.data(), post_cnt);
-                    cross_norm_ready = true;
                 }
             }
 
             // b) Cross-attention over active post_cnt tail (leaves sc.attn_cat populated with cross-attn output).
-            if (!cross_norm_ready)
-                quantize_norm_rows_b64(x_post, ly.cross_norm.data(), post_cnt);
-            linear_b64(ly.cross_q, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), post_cnt, work);
+            if (hit_l0_prompt) {
+                std::copy_n(sc.l0_prompt_cq.data(), prompt_cq_elems, work);
+                const int tail_cnt = span_len - prompt_len;
+                if (tail_cnt > 0) {
+                    linear_b64(ly.cross_q, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), tail_cnt,
+                               work + prompt_cq_elems);
+                }
+            } else {
+                if (!cross_norm_ready)
+                    quantize_norm_rows_b64(x_post, ly.cross_norm.data(), post_cnt);
+                linear_b64(ly.cross_q, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), post_cnt, work);
+            }
             const bool par_ca_rows = (post_cnt >= 4 && team.lanes() > 1 && q_heads <= 16);
             const bool par_ca_heads = (!par_ca_rows && team.lanes() > 1 && valid_t >= 32 && q_heads > 1);
             parallel_for_checked(
@@ -751,12 +759,19 @@ struct DecodeSession {
                         align_dst = sc.token_attn.data() + step_idx * size_t(valid_t);
                         std::fill_n(align_dst, size_t(valid_t), 0.f);
                     }
-                    run_cross_attn_with_buf(l, align_dst, work + size_t(row_i) * size_t(cq_dim), ly.cross_qn.data(),
-                                            attn_out, s_buf, s_stride, par_ca_heads);
+                    const float *cqn_w = (hit_l0_prompt && row_i < prompt_len) ? nullptr : ly.cross_qn.data();
+                    run_cross_attn_with_buf(l, align_dst, work + size_t(row_i) * size_t(cq_dim), cqn_w, attn_out, s_buf,
+                                            s_stride, par_ca_heads);
                     (void)simd::quantize_vec_b64(attn_out, sc.q_buf.data() + size_t(row_i) * size_t(cq_dim),
                                                  sc.pf_s.data() + size_t(row_i) * cq_blocks,
                                                  sc.pf_b8.data() + size_t(row_i) * cq_blocks, size_t(cq_dim));
                 });
+            if (can_cache_l0_prompt && !hit_l0_prompt) {
+                std::copy_n(work, prompt_cq_elems, sc.l0_prompt_cq.data());
+                sc.cached_l0_prompt_owner = &dec;
+                sc.cached_l0_prompt_ids = *prompt_ids;
+                sc.has_cached_l0_prompt = true;
+            }
             linear_b64(ly.cross_o, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), post_cnt, work);
 
             // c) SwiGLU FFN over active post_cnt tail (fusing cross_o residual add + ffn_norm).
@@ -1002,10 +1017,17 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     }
 
     // 2. Batched causal prompt (+ optional self-speculative draft) prefill & greedy verification.
+    const bool will_hit_l0_prompt =
+        (session.n_layers >= 2 && prompt_len == 6 && sc.has_cached_l0_prompt && sc.cached_l0_prompt_owner == this &&
+         sc.cached_l0_prompt_ids == prompt && sc.l0_prompt_x.size() >= size_t(prompt_len) * size_t(session.d_dec) &&
+         sc.l0_prompt_cq.size() >= size_t(prompt_len) * size_t(session.cq_dim) &&
+         sc.l0_prompt_k.size() >= size_t(session.kv_heads) * size_t(prompt_len) * size_t(session.hd) &&
+         sc.l0_prompt_v.size() >= size_t(session.kv_heads) * size_t(prompt_len) * size_t(session.hd));
     float *pf_dst = sc.pf_x.data();
     for (const int tok : prompt) {
         sc.history.push_back(tok);
-        lookup_embedding(tok, pf_dst);
+        if (!will_hit_l0_prompt)
+            lookup_embedding(tok, pf_dst);
         pf_dst += session.d_dec;
     }
     for (int d = 0; d < draft_len; ++d, pf_dst += session.d_dec)

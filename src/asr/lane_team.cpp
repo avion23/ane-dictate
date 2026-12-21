@@ -382,8 +382,8 @@ void LaneTeam::gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_
 void LaneTeam::gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y, RowChunkHook hook,
                          void *hook_ctx) {
     const detail::DispatchFn dispatch_fn = static_gemv_ ? &team_dispatch_static : &team_dispatch_steal;
-    gemv8_b64_dispatch(m, x, x_scales, y, n_lanes_, kTeamMinWeights, static_gemv_, hook, hook_ctx, "LaneTeam::gemv8_b64",
-                   dispatch_fn, this);
+    gemv8_b64_dispatch(m, x, x_scales, y, n_lanes_, kTeamMinWeights, static_gemv_, hook, hook_ctx,
+                       "LaneTeam::gemv8_b64", dispatch_fn, this);
 }
 
 void LaneTeam::gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y) {
@@ -403,7 +403,7 @@ void LaneTeam::gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, 
 void LaneTeam::gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, float *y) {
     const detail::DispatchFn dispatch_fn = static_gemv_ ? &team_dispatch_static : &team_dispatch_steal;
     gemv4_b64_dispatch(m, x, x_scales, x_bias8, y, n_lanes_, kTeamMinWeights, static_gemv_, nullptr, nullptr,
-                   hook_row_tile, "LaneTeam::gemv4_b64", dispatch_fn, this);
+                       hook_row_tile, "LaneTeam::gemv4_b64", dispatch_fn, this);
 }
 
 void LaneTeam::gemm4_b64_isa(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8,

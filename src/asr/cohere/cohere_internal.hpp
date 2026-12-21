@@ -69,6 +69,7 @@ template <typename ScratchT, typename Fn> inline void visit_decoder_scratch(Scra
     fn(sc.onset_f);
     fn(sc.frame_attn);
     fn(sc.l0_prompt_x);
+    fn(sc.l0_prompt_cq);
     fn(sc.l0_prompt_k);
     fn(sc.l0_prompt_v);
     fn(sc.logit_tiles);

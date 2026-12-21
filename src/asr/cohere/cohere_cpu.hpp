@@ -577,6 +577,7 @@ class CohereDecoder {
         std::vector<int> onset_f;        // [words]
         std::vector<float> frame_attn;   // [valid_t] max L2 cross-attention mass across lexical steps
         std::vector<float> l0_prompt_x;     // [6 * dec_hidden] cached post-L0 self-attn 6-token prompt residual
+        std::vector<float> l0_prompt_cq;    // [6 * dec_q_heads * head_dim] cached post-cross_qn L0 prompt cross-Q
         std::vector<float16_t> l0_prompt_k; // [kv_heads][6][head_dim] cached post-RoPE L0 prompt self-attn K (FP16)
         std::vector<float16_t> l0_prompt_v; // [kv_heads][6][head_dim] cached L0 prompt self-attn V (FP16)
         std::vector<LogitSummary> logit_tiles; // [n_logit_tiles * verif_cap] canonical 128-row tile summaries

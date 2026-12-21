@@ -154,6 +154,7 @@ class LaneTeam {
     LaneTeam &operator=(LaneTeam &&) = delete;
 
     size_t lanes() const noexcept { return n_lanes_; }
+    bool static_gemv() const noexcept { return static_gemv_; }
     bool has_i8mm() const noexcept { return has_i8mm_; }
     void parallel_for(size_t active_lanes, void (*fn)(void *, size_t), void *ctx);
     // Work-stealing variant where fn(ctx, 0) returns only after 100% of dynamic work items have been claimed;

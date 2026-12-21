@@ -4343,8 +4343,9 @@ void test_luoke_cross_kv_l0_prompt_receptive_field_and_hybrid_v3() {
         (void)dec.decode(enc_row.data(), valid_t, n_samples, dictate::Language::en, true, 4, sc, nullptr,
                          0, 0, nullptr, 777);
         check(sc.cached_cross_kv_epoch == 777 && sc.cached_cross_kv_valid_t == valid_t && sc.has_cached_l0_prompt &&
+                  sc.l0_prompt_cq.size() == size_t(6 * dec.vocab.dec_q_heads * dec.vocab.dec_head_dim) &&
                   sc.cross_kv_reuses == 0 && sc.l0_prompt_reuses == 0,
-              "decode populates cross_kv epoch=777 and L0 prompt self-attention cache");
+              "decode populates cross_kv epoch=777 and L0 prompt self-attn + post-cross_qn cross-Q cache");
         check(sc.gen_ids == fresh_ref.gen_ids && sc.gen_probs == fresh_ref.gen_probs &&
                   sc.gen_margins == fresh_ref.gen_margins,
               "epoch=777 populate pass is 0-ULP identical to fresh scratch");
@@ -4373,6 +4374,19 @@ void test_luoke_cross_kv_l0_prompt_receptive_field_and_hybrid_v3() {
                   sc.gen_probs == fresh_ref.gen_probs,
               "partial draft mismatch records exact draft_offered=4, draft_accepted=2 with 0-ULP parity");
 
+        // Prove L0 prompt hit consumes cached sc.l0_prompt_cq directly (failing closed if l0_prompt_cq is NaN).
+        const float saved_cq0 = sc.l0_prompt_cq[0];
+        sc.l0_prompt_cq[0] = std::numeric_limits<float>::quiet_NaN();
+        bool cq_nan_threw = false;
+        try {
+            (void)dec.decode(nan_enc.data(), valid_t, n_samples, dictate::Language::en, true, 4, sc,
+                             full_draft.data(), full_draft.size(), 0, nullptr, 777);
+        } catch (const std::runtime_error &) {
+            cq_nan_threw = true;
+        }
+        sc.l0_prompt_cq[0] = saved_cq0;
+        check(cq_nan_threw, "L0 prompt cache hit consumes sc.l0_prompt_cq and fails closed on NaN");
+
         bool nan_threw = false;
         try {
             (void)dec.decode(nan_enc.data(), valid_t, n_samples, dictate::Language::en, true, 4, sc, nullptr, 0, 0,
@@ -4391,8 +4405,9 @@ void test_luoke_cross_kv_l0_prompt_receptive_field_and_hybrid_v3() {
               "language + clean_mode switch refreshes L0 prompt cache with 0-ULP parity vs fresh scratch");
 
         sc.trim();
-        check(sc.cached_cross_kv_epoch == 0 && !sc.has_cached_l0_prompt && sc.capacity_bytes() == 0,
-              "Scratch::trim clears cross_kv epoch, L0 prompt cache flag, and all capacities");
+        check(sc.cached_cross_kv_epoch == 0 && !sc.has_cached_l0_prompt && sc.capacity_bytes() == 0 &&
+                  sc.l0_prompt_cq.capacity() == 0,
+              "Scratch::trim clears cross_kv epoch, L0 prompt cache flag, l0_prompt_cq, and all capacities");
     }
 
     // 3. Hybrid v3_hybrid (Q4_b64 + INT8 ffn.down) load_cohere_cpu_head & decode parity test.
