@@ -90,6 +90,9 @@ class Transcriber {
     // Releases reusable intermediate scratch buffers while keeping loaded model weights/stages warm and resident.
     // Must only be called when no transcription is in flight.
     virtual void trim_idle_scratch() {}
+    // Clears exact-window / prefix inference caches so subsequent benchmark or diagnostic calls execute fresh
+    // frontend + encoder + decoder passes while keeping loaded weights and static prompt caches warm.
+    virtual void reset_inference_cache() {}
     // Cohere performs punctuation & filler stripping natively in-pass (<|clean|> + <|pnc|>).
     // Retained non-virtually for C99 FFI and iOS bridge callers.
     bool has_native_clean_punctuation() const noexcept { return true; }

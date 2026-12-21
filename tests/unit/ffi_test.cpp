@@ -2017,6 +2017,9 @@ int main() {
                 }
                 return {{"ok", 0, n, 0.99f, 0.9f}};
             }
+        public:
+        int reset_calls = 0;
+        void reset_inference_cache() override { ++reset_calls; }
         };
 
         auto probe_up = std::make_unique<InspectBusyProbeTranscriber>();
@@ -2026,6 +2029,11 @@ int main() {
         char err[256]{};
         dictate_loaded_model_c *m = dictate::detail::create_test_loaded_model(std::move(probe_up));
         dictate_model_destroy(dictate_engine_exchange_model(eng, m, err, sizeof(err)));
+
+        dictate_engine_reset_inference_cache(nullptr);
+        dictate_engine_reset_inference_cache(eng);
+        check(probe->reset_calls == 1,
+              "dictate_engine_reset_inference_cache forwards to transcriber and ignores null handle");
 
         check(dictate_engine_trim_scratch(eng), "trim_scratch runs InspectBusyProbeTranscriber::trim_idle_scratch");
         check(probe->inspect_rc_during_trim == 32 &&

@@ -215,6 +215,10 @@ void dictate_engine_destroy(dictate_engine_c *engine);
  * `engine` is NULL or if streaming/transcription is currently active (wait-free reject, zero locks). */
 bool dictate_engine_trim_scratch(dictate_engine_c *engine);
 
+/* Clears exact-window and mel-prefix inference caches while keeping loaded CoreML stages, weights, and
+ * active vocab warm. Safe no-op when `engine` is NULL, unloaded, or busy. */
+void dictate_engine_reset_inference_cache(dictate_engine_c *engine);
+
 bool dictate_engine_is_model_loaded(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 bool dictate_engine_has_native_clean_punctuation(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 bool dictate_engine_is_streaming(const dictate_engine_c *engine) DICTATE_NONBLOCKING;

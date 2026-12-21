@@ -689,6 +689,7 @@ int bench(const Args &a) {
     const auto t_wall0 = Clock::now();
     for (int r = 0; r < a.repeat; ++r) {
         for (const auto &clip : clips) {
+            transcriber->reset_inference_cache();
             const auto t0 = Clock::now();
             const auto words = transcriber->words(clip.samples.data(), clip.samples.size(), lang);
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

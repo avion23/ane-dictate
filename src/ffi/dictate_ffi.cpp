@@ -616,6 +616,20 @@ bool dictate_engine_trim_scratch(dictate_engine_c *engine) {
     }
 }
 
+void dictate_engine_reset_inference_cache(dictate_engine_c *engine) {
+    if (!engine)
+        return;
+    if (engine->ctrl.stream_state.load(std::memory_order_acquire) != 0u)
+        return;
+    TrimGuard trim_guard(engine->ctrl.busy_state);
+    if (!trim_guard.acquired())
+        return;
+    ffi_try_ignore([&] {
+        if (engine->model && engine->model->transcriber)
+            engine->model->transcriber->reset_inference_cache();
+    });
+}
+
 bool dictate_engine_is_model_loaded(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
     return engine && engine->ctrl.model_loaded.load(std::memory_order_acquire);
 }

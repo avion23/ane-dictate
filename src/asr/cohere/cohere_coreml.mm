@@ -2195,6 +2195,12 @@ class CohereCoreML final : public CohereBackend {
         }
         malloc_zone_pressure_relief(nullptr, 0);
     }
+
+    void reset_inference_cache() override {
+        invalidate_cached_encode();
+        mel_scratch_.prev_len = 0;
+        mel_scratch_.last_prefix_same = 0;
+    }
 };
 
 int read_cohere_enc_layers(const fs::path &vocab_path) {
