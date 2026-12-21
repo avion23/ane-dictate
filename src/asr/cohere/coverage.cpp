@@ -53,6 +53,8 @@ Coverage detect_holes(const float *pcm, std::size_t samples, const float *attent
     std::array<uint8_t, kMaxCoverageFrames> voiced{};
     std::array<float, kMaxCoverageFrames> robust_attn{};
     fill_voiced_frames(pcm, samples, frame_samples, voiced.data(), frames);
+    const double piece_rms = ac_level(pcm, samples);
+    const double hole_min_rms = std::max(audio::speech_gate_rms, 0.22 * piece_rms);
 
     // 7-frame trimmed-mean coverage over interior frames [1, valid_t - 1), dropping the single peak element so
     // isolated 1-frame attention spikes (e.g. BOS bleed or stray consonant peak) never shatter a missed clause.
@@ -152,6 +154,12 @@ Coverage detect_holes(const float *pcm, std::size_t samples, const float *attent
                             keep_hole = false;
                         }
                     }
+                    if (keep_hole) {
+                        const std::size_t lo_s = std::size_t(v_lo) * frame_samples;
+                        const std::size_t hi_s = std::min(samples, std::size_t(v_hi) * frame_samples);
+                        if (hi_s <= lo_s || ac_level(pcm + lo_s, hi_s - lo_s) < hole_min_rms)
+                            keep_hole = false;
+                    }
                     if (keep_hole && all_count < all.size())
                         all[all_count++] = VoicedHole{is_head ? 0 : v_lo, is_tail ? valid_t : v_hi, is_head, is_tail};
                 }
@@ -202,10 +210,28 @@ bool should_accept_hole_words(const VoicedHole &hole, const std::vector<Word> &e
                               const std::vector<Word> &hole_words, std::size_t slice_start) noexcept {
     if (hole_words.empty())
         return false;
-    if (hole.is_tail && !hole.is_head && !existing_words.empty() && hole_words.size() == 1 &&
-        hole_words.front().confidence < kMinSingleWordTailConfidence && existing_words.back().end_sample > 0 &&
-        slice_start <= existing_words.back().end_sample + kTailRejectEndSlackFrames * frame_samples) {
-        return false;
+    const bool effective_tail =
+        !hole.is_head && !existing_words.empty() &&
+        (hole.is_tail ||
+         (existing_words.back().end_sample > 0 && slice_start + kSeamDedupGap >= existing_words.back().end_sample));
+    if (effective_tail) {
+        float sum_conf = 0.0f;
+        for (const Word &w : hole_words)
+            sum_conf += w.confidence;
+        const float mean_conf = sum_conf / float(hole_words.size());
+        if (mean_conf < 0.72f)
+            return false;
+        if (hole_words.size() == 1 && existing_words.back().end_sample > 0) {
+            if (hole_words.front().confidence < kMinSingleWordTailConfidence &&
+                slice_start <= existing_words.back().end_sample + kTailRejectEndSlackFrames * frame_samples) {
+                return false;
+            }
+            const std::string &prev = existing_words.back().text;
+            const bool prev_has_digit =
+                std::any_of(prev.begin(), prev.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+            if (prev_has_digit && slice_start <= existing_words.back().end_sample + std::size_t(audio::sample_rate) * 12 / 10)
+                return false;
+        }
     }
     return true;
 }
@@ -251,8 +277,12 @@ void splice_hole_words(std::vector<Word> &words, std::vector<Word> &&hole_words,
     }
 
     if (is_tail && !is_head) {
+        const std::size_t tail_gap =
+            (words.back().end_sample > 0 && slice_start <= words.back().end_sample + std::size_t(audio::sample_rate))
+                ? std::size_t(audio::sample_rate)
+                : kSeamDedupGap;
         const std::size_t start_idx =
-            seam_overlap_count(words.data(), words.size(), hole_words.data(), hole_words.size(), kSeamDedupGap);
+            seam_overlap_count(words.data(), words.size(), hole_words.data(), hole_words.size(), tail_gap);
         if (start_idx < hole_words.size() &&
             (hole_words[start_idx].start_sample <= words.back().end_sample + kMaxMidSentenceSpliceGap ||
              slice_start <= words.back().end_sample + kMaxMidSentenceSpliceGap)) {
@@ -278,10 +308,14 @@ void splice_hole_words(std::vector<Word> &words, std::vector<Word> &&hole_words,
     std::size_t keep_after = insert_at;
     while (keep_after < words.size() && (words[keep_after].start_sample + words[keep_after].end_sample) / 2 < slice_end)
         ++keep_after;
+    const std::size_t left_gap =
+        (insert_at == words.size() && insert_at > 0 && words.back().end_sample > 0 &&
+         slice_start <= words.back().end_sample + std::size_t(audio::sample_rate))
+            ? std::size_t(audio::sample_rate)
+            : kSeamDedupGap;
     const std::size_t start_idx =
-        insert_at > 0
-            ? seam_overlap_count(words.data(), insert_at, hole_words.data(), hole_words.size(), kSeamDedupGap)
-            : 0;
+        insert_at > 0 ? seam_overlap_count(words.data(), insert_at, hole_words.data(), hole_words.size(), left_gap)
+                      : 0;
     const std::size_t right_overlap =
         (keep_after < words.size() && hole_words.size() > start_idx)
             ? seam_overlap_count(hole_words.data() + start_idx, hole_words.size() - start_idx,

@@ -235,6 +235,13 @@ void finalize_piece_timestamps(std::vector<Word> &words, size_t base, size_t siz
         words[0].start_sample = voiced.first;
         words[0].end_sample = std::max(words[0].start_sample + 1, std::min(hi, voiced.first + dur));
     }
+    if (words.size() >= 2 &&
+        std::all_of(words.begin(), words.end(), [](const Word &w) { return w.start_sample == 0; })) {
+        const size_t lo = voiced.first < size ? voiced.first : 0;
+        const size_t hi = (voiced.last > lo && voiced.last <= size) ? voiced.last : size;
+        if (hi > lo)
+            distribute_by_scalars(words, 0, words.size(), lo, hi);
+    }
     place_untimed(words, size);
     for (auto &w : words) {
         w.end_sample = base + std::min(w.end_sample, size);
@@ -397,12 +404,72 @@ void merge_overlap_words_impl(std::vector<Word> &tail_a, const std::vector<Word>
         size_t a_len = 0;
         size_t b_head = 0;
         size_t b_tail = 0;
-        for (size_t k = i0; k < i1; ++k)
-            if (midpoint(tail_a[k]) <= seam || tail_a[k].end_sample <= b_heard_from)
+        // Unified physical predicate: when head_b[0] starts near overlap_start and extends clearly past overlap_end
+        // while wa ends cleanly inside the overlap with high confidence, head_b[0] is a later word stretched back to
+        // frame 0 — never let it suppress or erase wa (reproduces libri_ls_05 and cohere_pt_br-1797).
+        const auto b0_is_later_word = [&](const Word &wa, const Word &wb) noexcept -> bool {
+            return !same_word(wa.text, wb.text) && wa.confidence >= 0.70f && wa.end_sample <= overlap_end &&
+                   wb.end_sample > overlap_end && wb.end_sample >= wa.end_sample + sample_rate * 32 / 100 &&
+                   wb.start_sample <= overlap_start + sample_rate * 4 / 10;
+        };
+        const bool has_b0 = (j0 == 0 && j1 > 0);
+        for (size_t k = i0; k < i1; ++k) {
+            const bool later_b0 = has_b0 && midpoint(tail_a[k]) > seam && b0_is_later_word(tail_a[k], head_b[0]);
+            if (midpoint(tail_a[k]) <= seam || tail_a[k].end_sample <= b_heard_from || later_b0)
                 a_keep[a_len++] = k;
+        }
         for (size_t l = j0; l < j1; ++l)
             if (midpoint(head_b[l]) > seam || head_b[l].start_sample >= a_heard_to)
                 b_keep[b_tail++] = l;
+        // Subcase B1: Piece A heard words and Piece B heard nothing in this gap.
+        if (i0 < i1 && j0 == j1) {
+            const bool interior = (i1 < m && j1 < n);
+            const bool trailing = (i1 == m && j1 == n);
+            if (interior || trailing) {
+                size_t kept_pos = 0;
+                size_t write_len = 0;
+                for (size_t k = i0; k < i1; ++k) {
+                    const bool already = kept_pos < a_len && a_keep[kept_pos] == k;
+                    if (already) {
+                        ++kept_pos;
+                        a_keep[write_len++] = k;
+                        continue;
+                    }
+                    if (interior) {
+                        if (!competing_overlap(tail_a[k], head_b[j1]))
+                            a_keep[write_len++] = k;
+                    } else {
+                        const bool no_next_conflict =
+                            next_after_head == nullptr ||
+                            (!competing_overlap(tail_a[k], *next_after_head) &&
+                             !same_word(tail_a[k].text, next_after_head->text));
+                        const bool not_cut_edge_frag =
+                            (tail_a[k].end_sample + sample_rate / 20 <= overlap_end) ||
+                            (tail_a[k].confidence >= 0.70f &&
+                             (next_after_head == nullptr ||
+                              tail_a[k].end_sample <= next_after_head->start_sample + sample_rate / 12));
+                        if (no_next_conflict && not_cut_edge_frag)
+                            a_keep[write_len++] = k;
+                    }
+                }
+                a_len = write_len;
+            }
+        } else if (i0 == i1 && j0 < j1 && i0 > 0 && j0 > 0) {
+            // Subcase B2: Piece B heard words and Piece A heard nothing in an interior gap after a matched anchor.
+            size_t kept_pos = 0;
+            size_t write_len = 0;
+            for (size_t l = j0; l < j1; ++l) {
+                const bool already = kept_pos < b_tail && b_keep[kept_pos] == l;
+                if (already) {
+                    ++kept_pos;
+                    b_keep[write_len++] = l;
+                    continue;
+                }
+                if (!competing_overlap(tail_a[i0 - 1], head_b[l]))
+                    b_keep[write_len++] = l;
+            }
+            b_tail = write_len;
+        }
         if (a_len == 0 && b_head == b_tail && i0 < i1 && j0 < j1) {
             const size_t a_lo = tail_a[i0].start_sample, a_hi = tail_a[i1 - 1].end_sample;
             const size_t b_lo = head_b[j0].start_sample, b_hi = head_b[j1 - 1].end_sample;
@@ -422,6 +489,8 @@ void merge_overlap_words_impl(std::vector<Word> &tail_a, const std::vector<Word>
                    competing_overlap(tail_a[a_keep[a_len - 1]], head_b[b_keep[b_head]])) {
                 const Word &wa = tail_a[a_keep[a_len - 1]];
                 const Word &wb = head_b[b_keep[b_head]];
+                if (has_b0 && b_keep[b_head] == 0 && b0_is_later_word(wa, wb))
+                    break;
                 const size_t mid_a = midpoint(wa), mid_b = midpoint(wb);
                 const size_t dist_a = mid_a > seam ? mid_a - seam : seam - mid_a;
                 const size_t dist_b = mid_b > seam ? mid_b - seam : seam - mid_b;

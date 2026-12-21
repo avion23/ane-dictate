@@ -226,15 +226,47 @@ void test_attached_word_tail_masking_and_tail_rejection() {
         const std::vector<Word> ok_one = {make_word("next", 0, 4 * frame_samples, 0.75f)};
         const std::vector<Word> low_two = {make_word("and", 0, 2 * frame_samples, 0.40f),
                                            make_word("more", 2 * frame_samples, 5 * frame_samples, 0.40f)};
+        const std::vector<Word> ok_two = {make_word("and", 0, 2 * frame_samples, 0.72f),
+                                          make_word("more", 2 * frame_samples, 5 * frame_samples, 0.72f)};
         check(!should_accept_hole_words(h, existing, low_one, 24 * frame_samples),
               "low-confidence 1-word tail rejected within 4 frames of words.back().end_sample");
         check(should_accept_hole_words(h, existing, low_one, 25 * frame_samples),
               "low-confidence 1-word tail accepted when > 4 frames after words.back().end_sample");
         check(should_accept_hole_words(h, existing, ok_one, 24 * frame_samples),
               "1-word tail with confidence >= 0.75 accepted");
-        check(should_accept_hole_words(h, existing, low_two, 24 * frame_samples),
-              "2-word tail accepted even with low confidence");
+        check(!should_accept_hole_words(h, existing, low_two, 24 * frame_samples),
+              "multi-word tail hallucination with mean confidence < 0.72 rejected");
+        check(should_accept_hole_words(h, existing, ok_two, 24 * frame_samples),
+              "multi-word tail with mean confidence >= 0.72 accepted");
         check(!should_accept_hole_words(h, existing, {}, 24 * frame_samples), "empty hole_words rejected");
+
+        // Digit-ending previous word rejects attached 1-word numeral-tail re-decode ("403" -> "Quattrocentotré.").
+        const std::vector<Word> digit_prev = {make_word("403", 10 * frame_samples, 20 * frame_samples)};
+        check(!should_accept_hole_words(h, digit_prev, ok_one, 20 * frame_samples + audio::sample_rate),
+              "1-word tail attached within 1.2s of digit-ending word rejected");
+        check(should_accept_hole_words(h, digit_prev, ok_one, 20 * frame_samples + audio::sample_rate * 13 / 10),
+              "1-word tail > 1.2s after digit-ending word accepted");
+
+        // effective_tail: even when an EOS spike sets is_tail=false, holes past existing_words.back() are gated.
+        const VoicedHole eos_spiked{20, 35, false, false};
+        check(!should_accept_hole_words(eos_spiked, digit_prev, ok_one, 20 * frame_samples),
+              "effective_tail rejects numeral-tail re-decode even when is_tail=false");
+        check(!should_accept_hole_words(eos_spiked, existing, low_two, 20 * frame_samples),
+              "effective_tail rejects low-confidence multi-word hallucination even when is_tail=false");
+    }
+
+    // Quiet tail noise (< 0.22 * piece_rms) rejected by detect_holes relative RMS gate.
+    {
+        std::vector<float> pcm(size_t(frames) * frame_samples, 0.f);
+        paint_voiced_frames(pcm, 0, 26);
+        paint_voiced_frames(pcm, 32, frames);
+        for (size_t i = size_t(32) * frame_samples; i < pcm.size(); ++i)
+            pcm[i] *= 0.10f; // 10% amplitude of speech -> well below 0.22 * piece_rms
+        std::vector<float> attn(size_t(frames), 0.10f);
+        for (int t = 28; t < frames; ++t)
+            attn[size_t(t)] = 0.0f;
+        const Coverage quiet_tail = detect_holes(pcm.data(), pcm.size(), attn.data(), attn.size());
+        check(quiet_tail.count == 0, "quiet tail breath/noise (< 0.22 * piece_rms) rejected by detect_holes");
     }
 }
 
@@ -351,6 +383,21 @@ void test_splice_seam_period_stripping_and_timestamps() {
         check(words.size() == 4 && words[0].text == "know" && words[1].text == "that" && words[2].text == "that" &&
                   words[3].text == "works",
               "interior splice preserves genuine spoken 'that that' inside hole");
+    }
+    {
+        // Wide tail seam dedup (up to 1.0 s) deduplicates repeated year tokens like "2002." + "2002.".
+        std::vector<Word> words = {make_word("Proactive", 1000, 4000), make_word("2002.", 4000, 8000)};
+        std::vector<Word> hole = {make_word("2002.", 0, 6000)};
+        splice_hole_words(words, std::move(hole), 20000, 28000, false, true);
+        check(words.size() == 2 && words[0].text == "Proactive" && words[1].text == "2002.",
+              "tail splice deduplicates repeated '2002.' across 1.0s seam");
+
+        // Interior-flagged trailing hole (EOS spike sets is_tail=false) also deduplicates trailing "2002.".
+        std::vector<Word> words_int = {make_word("Proactive", 1000, 4000), make_word("2002.", 4000, 8000)};
+        std::vector<Word> hole_int = {make_word("2002.", 0, 6000)};
+        splice_hole_words(words_int, std::move(hole_int), 20000, 28000, false, false);
+        check(words_int.size() == 2 && words_int[0].text == "Proactive" && words_int[1].text == "2002.",
+              "interior-flagged trailing hole deduplicates repeated '2002.' across 1.0s seam");
     }
 }
 

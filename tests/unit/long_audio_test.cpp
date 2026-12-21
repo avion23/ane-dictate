@@ -1133,6 +1133,55 @@ int main() {
         check(sp_model.calls == 1 && sp_voiced.size() == 1 && sp_voiced[0].start_sample >= sample_rate &&
                   same_words(sp_voiced, sp_streamed.words) && sp_model.timing().chunks == 1,
               "single-piece fast path: repairs 1-word frame-0 attention-sink timestamp identically to transcribe_long()");
+
+        // Fix A: full multi-word frame-0 attention-sink collapse distributes monotonically across voiced span
+        // and survives stitch_piece() (reproduces libri_ls_07 dropping "Adding more fact.").
+        std::vector<Word> collapsed{{"Adding", 0, 640, 0.9f, 0.9f}, {"more", 0, 640, 0.9f, 0.9f}, {"fact.", 0, 2560, 0.9f, 0.9f}};
+        finalize_piece_timestamps(collapsed, 102400, 45440, VoicedSpan{10000, 42000});
+        check(collapsed[0].start_sample >= 112400 && collapsed[0].end_sample > collapsed[0].start_sample &&
+                  collapsed[1].start_sample >= collapsed[0].end_sample &&
+                  collapsed[2].start_sample >= collapsed[1].end_sample && collapsed[2].end_sample <= 144400,
+              "finalize_piece_timestamps: repairs full multi-word frame-0 collapse across voiced span");
+
+        // Fix B: one-sided unmatched preservation in merge_overlap_words().
+        {
+            // B1 interior: Piece A heard "transporte." where Piece B heard nothing between anchors "de" and "Quase".
+            std::vector<Word> b1_int_a = {{"de", 2000, 4000, 0.95f}, {"transporte.", 8500, 11500, 0.95f}, {"Quase", 12000, 15000, 0.95f}};
+            const std::vector<Word> b1_int_b = {{"de", 2100, 4100, 0.95f}, {"Quase", 12000, 15000, 0.95f}};
+            merge_overlap_words(b1_int_a, b1_int_b, 0, 16000);
+            check(join_words(b1_int_a) == "de transporte. Quase",
+                  "merge B1 interior: preserves A-only word past seam between anchors");
+
+            // B1 trailing: Piece A heard "Speicher" past seam before Piece B continues cleanly after overlap_end.
+            Seam s;
+            std::vector<Word> pa = {{"begrenztem", 102000, 106000, 0.95f}, {"Speicher.", 109000, 115000, 0.95f}};
+            stitch_piece(s, pa, 116000, /*overlaps_next=*/true, /*has_model_timestamps=*/true);
+            std::vector<Word> pb = {{"begrenztem", 102000, 106000, 0.95f}, {"Und", 116500, 119000, 0.95f}};
+            stitch_piece(s, pb, 130000, /*overlaps_next=*/false, /*has_model_timestamps=*/true);
+            check(join_words(pb) == "begrenztem Speicher Und" || join_words(pb) == "begrenztem Speicher. Und",
+                  "merge B1 trailing: preserves A-only trailing word before next piece");
+
+            // B2 interior: Piece B heard "und" where Piece A heard nothing between anchors "sind" and "dass".
+            std::vector<Word> b2_a = {{"sind", 2000, 4000, 0.95f}, {"dass", 12000, 15000, 0.95f}};
+            const std::vector<Word> b2_b = {{"sind", 2000, 4000, 0.95f}, {"und", 4500, 7000, 0.95f}, {"dass", 12000, 15000, 0.95f}};
+            merge_overlap_words(b2_a, b2_b, 0, 16000);
+            check(join_words(b2_a) == "sind und dass",
+                  "merge B2 interior: preserves B-only word before seam between anchors");
+
+            // B3 ls_05: Piece B's "delicate" starts 333 ms past overlap_start and extends past overlap_end.
+            std::vector<Word> b3_a = {{"are,", 1000, 4000, 0.95f}, {"how.", 8200, 10200, 0.92f}};
+            const std::vector<Word> b3_b = {{"delicate", 5328, 17700, 0.95f}, {"in", 17700, 21000, 0.95f}};
+            merge_overlap_words(b3_a, b3_b, 0, 16000);
+            check(join_words(b3_a) == "are, how delicate in" || join_words(b3_a) == "are, how. delicate in",
+                  "merge B3 ls_05: preserves A word past seam before stretched head_b[0]");
+
+            // B3 pt_br-1797: "transporte." has midpoint <= seam while stretched "Quase" extends past overlap_end.
+            std::vector<Word> pt_a = {{"de", 0, 1000, 0.95f}, {"transporte.", 1000, 9600, 0.95f}};
+            const std::vector<Word> pt_b = {{"Quase", 0, 21760, 0.95f}, {"todos", 21760, 28160, 0.95f}};
+            merge_overlap_words(pt_a, pt_b, 0, 16000);
+            check(join_words(pt_a) == "de transporte Quase todos" || join_words(pt_a) == "de transporte. Quase todos",
+                  "merge B3 pt_br-1797: preserves A word with midpoint <= seam before stretched head_b[0]");
+        }
     }
 
     if (failures)
