@@ -1069,11 +1069,39 @@ bool probe_i8mm() noexcept {
 }
 
 
+__attribute__((target("i8mm"))) inline void pack_x_tail_panel(const int8_t *__restrict__ x, size_t cols,
+                                                              size_t rem, int8_t *__restrict__ out) noexcept {
+    const size_t n_pairs = (rem + 1u) >> 1u;
+    const size_t dst_step = n_pairs * 32u;
+    const int8x16_t vzero = vdupq_n_s8(0);
+    int8_t *dst = out;
+    for (size_t c = 0; c < cols; c += 16u, dst += dst_step) {
+        for (size_t p = 0; p < n_pairs; ++p) {
+            const size_t t0 = 2u * p, t1 = t0 + 1u;
+            const int8x16_t a = vld1q_s8(x + t0 * cols + c);
+            const int8x16_t b = (t1 < rem) ? vld1q_s8(x + t1 * cols + c) : vzero;
+            vst1q_s8(dst + p * 32u + 0u, i8mm_pair_lo(a, b));
+            vst1q_s8(dst + p * 32u + 16u, i8mm_pair_hi(a, b));
+        }
+    }
+}
+
 __attribute__((noinline, target("i8mm"))) void pack_x8_panels(const int8_t *__restrict__ x, size_t cols,
                                                               size_t n_panels, int8_t *__restrict__ out) noexcept {
     const size_t panel_bytes = 8u * cols;
     for (size_t panel = 0; panel < n_panels; ++panel)
         pack_x8_panel(x + panel * panel_bytes, cols, out + panel * panel_bytes);
+}
+
+__attribute__((noinline, target("i8mm"))) void pack_x_panels_i8mm(const int8_t *__restrict__ x, size_t cols,
+                                                                  size_t batch, int8_t *__restrict__ out) noexcept {
+    const size_t n_full = batch >> 3u;
+    const size_t panel_bytes = 8u * cols;
+    for (size_t panel = 0; panel < n_full; ++panel)
+        pack_x8_panel(x + panel * panel_bytes, cols, out + panel * panel_bytes);
+    const size_t rem = batch & size_t(7u);
+    if (rem >= 6u)
+        pack_x_tail_panel(x + n_full * panel_bytes, cols, rem, out + n_full * panel_bytes);
 }
 
 

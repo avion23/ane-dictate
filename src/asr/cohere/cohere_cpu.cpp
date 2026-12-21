@@ -144,13 +144,13 @@ struct DecodeSession {
         const size_t cross_score_slots =
             (valid_t > 128 && team.lanes() > 1) ? std::max<size_t>(team.lanes(), size_t(1)) * size_t(q_heads)
                                                 : size_t(q_heads);
-        const size_t sa_score_slots = (gqa_group == 2 && (q_heads % 2) == 0) ? 2u : 1u;
+        const size_t sa_score_slots = (gqa_group >= 2 && q_heads == kv_heads * gqa_group) ? 2u : 1u;
         dsp::reset_buf(sc.logits, std::max(size_t(verif_cap) * size_t(n_vocab), kv_tmp_floats));
         dsp::reset_buf(sc.scores, sa_score_slots * align_up_32(size_t(max_pos)));
         dsp::reset_buf(sc.cross_scores, cross_score_slots * cross_score_stride);
         dsp::reset_buf(sc.cos_tab, size_t(hd));
         dsp::reset_buf(sc.q_buf, q_buf_bytes);
-        dsp::reset_buf(sc.xp_buf, q_buf_bytes + 128u);
+        dsp::reset_buf(sc.xp_buf, q_buf_bytes + size_t(std::max({d_dec, cq_dim, d_ffn, d_enc})) + 128u);
         dsp::reset_buf(sc.pf_s, size_t(pf_cap) * max_pf_blocks);
         dsp::reset_buf(sc.pf_b8, std::max(size_t(pf_cap) * max_pf_blocks, size_t(valid_t) * enc_blocks));
         dsp::reset_buf(sc.pf_x, size_t(pf_cap) * size_t(d_dec));
@@ -331,9 +331,9 @@ struct DecodeSession {
                 break;
             }
         }
-        // Pre-pack immutable enc_q [valid_t, d_enc] FEAT_I8MM 2x8 panels once across all 48 decoder layers (-97.9% packs).
+        // Pre-pack immutable enc_q [valid_t, d_enc] FEAT_I8MM 2x8 panels once across all decoder layers.
         const int8_t *const enc_xp_packed =
-            (any_q4_cross_kv && valid_t >= 8)
+            (any_q4_cross_kv && valid_t >= 6)
                 ? simd::prepack_gemm4_x_panels(team, size_t(d_enc), enc_q, size_t(valid_t), sc.xp_buf.data(),
                                                sc.xp_buf.size())
                 : nullptr;
@@ -382,16 +382,20 @@ struct DecodeSession {
         }
     }
 
+    void apply_q_rope(int l, float *q_ptr, const float *c_tab, const float *s_tab) const noexcept {
+        const float *qn_w = dec.layers[size_t(l)].self_qn.data();
+        for (int qh = 0; qh < q_heads; ++qh) {
+            float *qh_vec = q_ptr + size_t(qh * hd);
+            rmsnorm_and_rope_vec(qh_vec, qh_vec, qn_w, c_tab, s_tab, hd, eps);
+        }
+    }
+
     void apply_qk_rope_and_cache(int l, int pos, float *q_ptr, bool norm_q, const float *c_tab, const float *s_tab) {
         const auto &ly = dec.layers[size_t(l)];
         float *k_ptr = q_ptr + size_t(q_heads * hd);
         const float *v_ptr = k_ptr + size_t(kv_heads * hd);
-        if (norm_q) {
-            for (int qh = 0; qh < q_heads; ++qh) {
-                float *qh_vec = q_ptr + size_t(qh * hd);
-                rmsnorm_and_rope_vec(qh_vec, qh_vec, ly.self_qn.data(), c_tab, s_tab, hd, eps);
-            }
-        }
+        if (norm_q)
+            apply_q_rope(l, q_ptr, c_tab, s_tab);
         for (int kh = 0; kh < kv_heads; ++kh) {
             const float *kh_vec = k_ptr + size_t(kh * hd);
             const size_t cache_off =
@@ -406,21 +410,34 @@ struct DecodeSession {
     }
 
     void run_self_attn(int l, int seq_len, const float *q_ptr, float *attn_out, float *scores_buf) {
-        if (gqa_group == 2 && (q_heads % 2) == 0) {
+        if (gqa_group >= 2 && q_heads == kv_heads * gqa_group) {
             const size_t pair_stride = align_up_32(size_t(seq_len));
             float *s0 = scores_buf;
             float *s1 = scores_buf + pair_stride;
             for (int kh = 0; kh < kv_heads; ++kh) {
-                const int qh = 2 * kh;
                 const size_t kv_off = (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
-                const float *q0 = q_ptr + size_t(qh * hd);
-                const float *q1 = q0 + hd;
-                attn_scores_gqa2_neon(q0, q1, sc.self_k.data() + kv_off, seq_len, hd, inv_sqrt_hd, s0, s1);
-                if (!softmax_inplace(s0, seq_len) || !softmax_inplace(s1, seq_len))
-                    throw std::runtime_error("cohere: non-finite self-attention scores");
-                float *o0 = attn_out + size_t(qh * hd);
-                float *o1 = o0 + hd;
-                weighted_sum_gqa2_neon(s0, s1, sc.self_v.data() + kv_off, seq_len, hd, o0, o1);
+                const float16_t *k_cache = sc.self_k.data() + kv_off;
+                const float16_t *v_cache = sc.self_v.data() + kv_off;
+                const int qh_base = kh * gqa_group;
+                int g = 0;
+                for (; g + 2 <= gqa_group; g += 2) {
+                    const int qh = qh_base + g;
+                    const float *q0 = q_ptr + size_t(qh * hd);
+                    const float *q1 = q0 + hd;
+                    attn_scores_gqa2_neon(q0, q1, k_cache, seq_len, hd, inv_sqrt_hd, s0, s1);
+                    if (!softmax_inplace(s0, seq_len) || !softmax_inplace(s1, seq_len))
+                        throw std::runtime_error("cohere: non-finite self-attention scores");
+                    float *o0 = attn_out + size_t(qh * hd);
+                    float *o1 = o0 + hd;
+                    weighted_sum_gqa2_neon(s0, s1, v_cache, seq_len, hd, o0, o1);
+                }
+                if (g < gqa_group) {
+                    const int qh = qh_base + g;
+                    attn_scores_neon(q_ptr + size_t(qh * hd), k_cache, seq_len, hd, inv_sqrt_hd, s0);
+                    if (!softmax_inplace(s0, seq_len))
+                        throw std::runtime_error("cohere: non-finite self-attention scores");
+                    weighted_sum_rows_neon(s0, v_cache, seq_len, hd, attn_out + size_t(qh * hd));
+                }
             }
             return;
         }
@@ -459,29 +476,34 @@ struct DecodeSession {
             throw std::runtime_error("cohere: non-finite cross-attention scores");
         if (align_dst) {
             const float inv_qh = 1.f / float(q_heads);
-            if (q_heads == 8) {
-                const float *s0 = scores_buf + 0u * score_stride, *s1 = scores_buf + 1u * score_stride;
-                const float *s2 = scores_buf + 2u * score_stride, *s3 = scores_buf + 3u * score_stride;
-                const float *s4 = scores_buf + 4u * score_stride, *s5 = scores_buf + 5u * score_stride;
-                const float *s6 = scores_buf + 6u * score_stride, *s7 = scores_buf + 7u * score_stride;
-                const float32x4_t vinv = vdupq_n_f32(inv_qh);
-                int t = 0;
-                for (; t + 4 <= valid_t; t += 4) {
-                    const float32x4_t sum0 = vaddq_f32(vaddq_f32(vld1q_f32(s0 + t), vld1q_f32(s1 + t)),
-                                                       vaddq_f32(vld1q_f32(s2 + t), vld1q_f32(s3 + t)));
-                    const float32x4_t sum1 = vaddq_f32(vaddq_f32(vld1q_f32(s4 + t), vld1q_f32(s5 + t)),
-                                                       vaddq_f32(vld1q_f32(s6 + t), vld1q_f32(s7 + t)));
-                    vst1q_f32(align_dst + t, vfmaq_f32(vld1q_f32(align_dst + t), vaddq_f32(sum0, sum1), vinv));
-                }
-                for (; t < valid_t; ++t) {
-                    align_dst[t] += (s0[t] + s1[t] + s2[t] + s3[t] + s4[t] + s5[t] + s6[t] + s7[t]) * inv_qh;
-                }
-            } else {
+            const float32x4_t vinv = vdupq_n_f32(inv_qh);
+            int t = 0;
+            for (; t + 16 <= valid_t; t += 16) {
+                float32x4_t a0 = vld1q_f32(align_dst + t), a1 = vld1q_f32(align_dst + t + 4);
+                float32x4_t a2 = vld1q_f32(align_dst + t + 8), a3 = vld1q_f32(align_dst + t + 12);
                 for (int qh = 0; qh < q_heads; ++qh) {
-                    const float *h_scores = scores_buf + size_t(qh) * score_stride;
-                    for (int t = 0; t < valid_t; ++t)
-                        align_dst[size_t(t)] += h_scores[t] * inv_qh;
+                    const float *hs = scores_buf + size_t(qh) * score_stride + t;
+                    a0 = vfmaq_f32(a0, vld1q_f32(hs), vinv);
+                    a1 = vfmaq_f32(a1, vld1q_f32(hs + 4), vinv);
+                    a2 = vfmaq_f32(a2, vld1q_f32(hs + 8), vinv);
+                    a3 = vfmaq_f32(a3, vld1q_f32(hs + 12), vinv);
                 }
+                vst1q_f32(align_dst + t, a0);
+                vst1q_f32(align_dst + t + 4, a1);
+                vst1q_f32(align_dst + t + 8, a2);
+                vst1q_f32(align_dst + t + 12, a3);
+            }
+            for (; t + 4 <= valid_t; t += 4) {
+                float32x4_t a0 = vld1q_f32(align_dst + t);
+                for (int qh = 0; qh < q_heads; ++qh)
+                    a0 = vfmaq_f32(a0, vld1q_f32(scores_buf + size_t(qh) * score_stride + t), vinv);
+                vst1q_f32(align_dst + t, a0);
+            }
+            for (; t < valid_t; ++t) {
+                float acc = align_dst[t];
+                for (int qh = 0; qh < q_heads; ++qh)
+                    acc = std::fma(scores_buf[size_t(qh) * score_stride + size_t(t)], inv_qh, acc);
+                align_dst[t] = acc;
             }
         }
     }
@@ -633,7 +655,7 @@ struct DecodeSession {
             // (including FEAT_I8MM 4x8 Q4_b64) accumulate each token independently in exact IEEE-754 float64 and store
             // self_k/self_v in IEEE binary16, reusing L0 prompt residual + FP16 K/V (24 KiB at 8 KV heads) across
             // utterances/ticks with identical prompt tokens is 0-ULP bit-exact for both draft_len == 0 and draft_len > 0.
-            const size_t sa_score_slots = (gqa_group == 2 && (q_heads % 2) == 0) ? 2u : 1u;
+            const size_t sa_score_slots = (gqa_group >= 2 && q_heads == kv_heads * gqa_group) ? 2u : 1u;
             const size_t prompt_x_elems = size_t(prompt_len) * size_t(d_dec);
             const size_t prompt_cq_elems = size_t(prompt_len) * size_t(cq_dim);
             const size_t prompt_kv_head_elems = size_t(prompt_len) * size_t(hd);
@@ -661,20 +683,27 @@ struct DecodeSession {
                     float *x_tail = sc.pf_x.data() + prompt_x_elems;
                     quantize_norm_rows_b64(x_tail, ly.self_norm.data(), tail_cnt);
                     linear_b64(ly.self_qkv, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), tail_cnt, work);
+                    const bool par_sa =
+                        (tail_cnt >= 4 && team.lanes() > 1 && sa_score_slots * align_up_32(size_t(max_pos)) <= 2048u);
+                    const bool defer_q_rope = par_sa && has_rope_table;
                     for (int i = 0; i < tail_cnt; ++i) {
                         const float *c_tab = nullptr, *s_tab = nullptr;
                         rope_for(prompt_len + i, c_tab, s_tab);
                         apply_qk_rope_and_cache(0, prompt_len + i, work + size_t(i) * size_t(qkv_dim),
-                                                /*norm_q=*/true, c_tab, s_tab);
+                                                /*norm_q=*/!defer_q_rope, c_tab, s_tab);
                     }
-                    const bool par_sa =
-                        (tail_cnt >= 4 && team.lanes() > 1 && sa_score_slots * align_up_32(size_t(max_pos)) <= 2048u);
                     parallel_for_checked(team, tail_cnt, par_sa, "cohere: non-finite self-attention scores",
                                          [&](int row_i) {
                                              alignas(128) std::array<float, 2048> local_sa_scores;
                                              const int pos = prompt_len + row_i;
+                                             float *q_row = work + size_t(row_i) * size_t(qkv_dim);
+                                             if (defer_q_rope) {
+                                                 const float *c_tab = dec.rope_cos.data() + size_t(pos) * size_t(half_hd);
+                                                 const float *s_tab = dec.rope_sin.data() + size_t(pos) * size_t(half_hd);
+                                                 apply_q_rope(0, q_row, c_tab, s_tab);
+                                             }
                                              float *attn_out = sc.attn_cat.data() + size_t(row_i) * size_t(d_dec);
-                                             run_self_attn(0, pos + 1, work + size_t(row_i) * size_t(qkv_dim), attn_out,
+                                             run_self_attn(0, pos + 1, q_row, attn_out,
                                                            par_sa ? local_sa_scores.data() : sc.scores.data());
                                              (void)simd::quantize_vec_b64(
                                                  attn_out, sc.q_buf.data() + size_t(row_i) * size_t(d_dec),
@@ -689,19 +718,26 @@ struct DecodeSession {
                     quantize_norm_rows_b64(sc.pf_x.data(), ly.self_norm.data(), span_len);
                 self_norm_ready = false;
                 linear_b64(ly.self_qkv, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), span_len, work);
+                const bool par_sa =
+                    (post_cnt >= 4 && team.lanes() > 1 && sa_score_slots * align_up_32(size_t(max_pos)) <= 2048u);
+                const bool defer_q_rope = par_sa && has_rope_table;
                 for (int i = 0; i < span_len; ++i) {
                     const float *c_tab = nullptr, *s_tab = nullptr;
                     rope_for(base_pos + i, c_tab, s_tab);
                     apply_qk_rope_and_cache(l, base_pos + i, work + size_t(i) * size_t(qkv_dim),
-                                            /*norm_q=*/i >= post_off, c_tab, s_tab);
+                                            /*norm_q=*/!defer_q_rope && (i >= post_off), c_tab, s_tab);
                 }
-                const bool par_sa =
-                    (post_cnt >= 4 && team.lanes() > 1 && sa_score_slots * align_up_32(size_t(max_pos)) <= 2048u);
                 parallel_for_checked(team, post_cnt, par_sa, "cohere: non-finite self-attention scores", [&](int row_i) {
                     alignas(128) std::array<float, 2048> local_sa_scores;
                     const int pos = base_pos + post_off + row_i;
+                    float *q_row = work + size_t(post_off + row_i) * size_t(qkv_dim);
+                    if (defer_q_rope) {
+                        const float *c_tab = dec.rope_cos.data() + size_t(pos) * size_t(half_hd);
+                        const float *s_tab = dec.rope_sin.data() + size_t(pos) * size_t(half_hd);
+                        apply_q_rope(l, q_row, c_tab, s_tab);
+                    }
                     float *attn_out = sc.attn_cat.data() + size_t(row_i) * size_t(d_dec);
-                    run_self_attn(l, pos + 1, work + size_t(post_off + row_i) * size_t(qkv_dim), attn_out,
+                    run_self_attn(l, pos + 1, q_row, attn_out,
                                   par_sa ? local_sa_scores.data() : sc.scores.data());
                     (void)simd::quantize_vec_b64(attn_out, sc.q_buf.data() + size_t(row_i) * size_t(d_dec),
                                                  sc.pf_s.data() + size_t(row_i) * dec_blocks,

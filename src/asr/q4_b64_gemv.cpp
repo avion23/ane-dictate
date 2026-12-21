@@ -8,6 +8,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace dictate::simd {
 using detail::Aligned128Buf;
@@ -21,7 +22,8 @@ using detail::i8mm_pair_lo;
 using detail::kMaxLanes;
 using detail::kParallelMinWeights;
 using detail::kTeamMinWeights;
-using detail::pack_x8_panels;
+using detail::pack_x_panels_i8mm;
+using detail::packed_i8mm_x_bytes;
 using detail::probe_i8mm;
 using detail::resolve_use_i8mm_q4;
 using detail::static_chunk_rows;
@@ -428,16 +430,20 @@ template <bool HasBias> void run_lane_q4_b64(void *ctx, size_t lane) {
     }
 }
 
-// FEAT_I8MM 4x8 zero-vsub Q4_b64 microkernel consuming pre-packed 2x8 activation panels (pack_x8_panel):
-// halves nibble unpacks and weight loads vs 4x4 SDOT while keeping all accumulators and operands spill-free.
-template <bool HasBias>
-__attribute__((noinline, target("i8mm"))) void dot_tile_4x8_q4_b64_i8mm_xp(
+// FEAT_I8MM 4x(2*P - OddTail) zero-vsub Q4_b64 microkernel consuming pre-packed 2x8 activation panels:
+// covers full 4x8 panels (P=4, OddTail=false) and 6..7 batch tails (P=3/4) in a single weight sweep (0-ULP).
+template <size_t P, bool OddTail, bool HasBias>
+__attribute__((noinline, target("i8mm"))) void dot_tile_4xP_q4_b64_i8mm_xp(
     const uint8_t *__restrict__ w, const float16_t *__restrict__ sw, const float *__restrict__ bias,
     const int8_t *__restrict__ xp_pack, const float *__restrict__ x_scales, const int32_t *__restrict__ x_bias8,
     size_t cols, size_t n_blocks, size_t y_stride, float *__restrict__ y) {
+    static_assert(P >= 3u && P <= 4u);
+    constexpr size_t kRem = 2u * P - (OddTail ? 1u : 0u);
+    constexpr size_t kPanelCols = 2u * P;
+    constexpr size_t kHalfStepBytes = 32u * kPanelCols;
     const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
-    float32x4_t acc[8];
-    for (size_t t = 0; t < 8u; ++t)
+    float32x4_t acc[kRem];
+    for (size_t t = 0; t < kRem; ++t)
         acc[t] = vdupq_n_f32(0.f);
     const size_t stride = cols >> 1;
     const uint8_t *p0 = w, *p1 = p0 + stride, *p2 = p1 + stride, *p3 = p2 + stride;
@@ -461,8 +467,8 @@ __attribute__((noinline, target("i8mm"))) void dot_tile_4x8_q4_b64_i8mm_xp(
         } else {
             sw_f = float32x4_t{float(sw0[b]), float(sw1[b]), float(sw2[b]), float(sw3[b])};
         }
-        int32x4_t c0[4], c1[4];
-        for (size_t p = 0; p < 4u; ++p) {
+        int32x4_t c0[P], c1[P];
+        for (size_t p = 0; p < P; ++p) {
             c0[p] = vdupq_n_s32(0);
             c1[p] = vdupq_n_s32(0);
         }
@@ -472,7 +478,7 @@ __attribute__((noinline, target("i8mm"))) void dot_tile_4x8_q4_b64_i8mm_xp(
             const uint8x16_t r1 = vld1q_u8(p1 + o + half * 16u);
             const uint8x16_t r2 = vld1q_u8(p2 + o + half * 16u);
             const uint8x16_t r3 = vld1q_u8(p3 + o + half * 16u);
-            const int8_t *xp_lo = xp_pack + (c + half * 16u) * 8u;
+            const int8_t *xp_lo = xp_pack + (c + half * 16u) * kPanelCols;
             {
                 const int8x16_t lo0 = vreinterpretq_s8_u8(vandq_u8(r0, mask_lo));
                 const int8x16_t lo1 = vreinterpretq_s8_u8(vandq_u8(r1, mask_lo));
@@ -482,14 +488,14 @@ __attribute__((noinline, target("i8mm"))) void dot_tile_4x8_q4_b64_i8mm_xp(
                 const int8x16_t w01_b = i8mm_pair_hi(lo0, lo1);
                 const int8x16_t w23_a = i8mm_pair_lo(lo2, lo3);
                 const int8x16_t w23_b = i8mm_pair_hi(lo2, lo3);
-                for (size_t p = 0; p < 4u; ++p) {
+                for (size_t p = 0; p < P; ++p) {
                     const int8x16_t xa = vld1q_s8(xp_lo + p * 32u);
                     const int8x16_t xb_v = vld1q_s8(xp_lo + p * 32u + 16u);
                     c0[p] = vmmlaq_s32(vmmlaq_s32(c0[p], w01_a, xa), w01_b, xb_v);
                     c1[p] = vmmlaq_s32(vmmlaq_s32(c1[p], w23_a, xa), w23_b, xb_v);
                 }
             }
-            const int8_t *xp_hi = xp_lo + 256u;
+            const int8_t *xp_hi = xp_lo + kHalfStepBytes;
             {
                 const int8x16_t hi0 = vreinterpretq_s8_u8(vshrq_n_u8(r0, 4));
                 const int8x16_t hi1 = vreinterpretq_s8_u8(vshrq_n_u8(r1, 4));
@@ -499,7 +505,7 @@ __attribute__((noinline, target("i8mm"))) void dot_tile_4x8_q4_b64_i8mm_xp(
                 const int8x16_t w01_b = i8mm_pair_hi(hi0, hi1);
                 const int8x16_t w23_a = i8mm_pair_lo(hi2, hi3);
                 const int8x16_t w23_b = i8mm_pair_hi(hi2, hi3);
-                for (size_t p = 0; p < 4u; ++p) {
+                for (size_t p = 0; p < P; ++p) {
                     const int8x16_t xa = vld1q_s8(xp_hi + p * 32u);
                     const int8x16_t xb_v = vld1q_s8(xp_hi + p * 32u + 16u);
                     c0[p] = vmmlaq_s32(vmmlaq_s32(c0[p], w01_a, xa), w01_b, xb_v);
@@ -507,20 +513,27 @@ __attribute__((noinline, target("i8mm"))) void dot_tile_4x8_q4_b64_i8mm_xp(
                 }
             }
         }
-        for (size_t p = 0; p < 4u; ++p) {
+        for (size_t p = 0; p < P; ++p) {
             const int32x4_t s_even = vuzp1q_s32(c0[p], c1[p]);
-            const int32x4_t s_odd = vuzp2q_s32(c0[p], c1[p]);
-            const size_t t0 = 2u * p, t1 = 2u * p + 1u;
+            const size_t t0 = 2u * p;
             const int32x4_t adj0 = vsubq_s32(s_even, vdupq_n_s32(x_bias8[t0 * n_blocks + b]));
-            const int32x4_t adj1 = vsubq_s32(s_odd, vdupq_n_s32(x_bias8[t1 * n_blocks + b]));
             acc[t0] = vfmaq_f32(acc[t0], vcvtq_f32_s32(adj0), vmulq_n_f32(sw_f, x_scales[t0 * n_blocks + b]));
-            acc[t1] = vfmaq_f32(acc[t1], vcvtq_f32_s32(adj1), vmulq_n_f32(sw_f, x_scales[t1 * n_blocks + b]));
+            const size_t t1 = t0 + 1u;
+            if constexpr (!OddTail) {
+                const int32x4_t s_odd = vuzp2q_s32(c0[p], c1[p]);
+                const int32x4_t adj1 = vsubq_s32(s_odd, vdupq_n_s32(x_bias8[t1 * n_blocks + b]));
+                acc[t1] = vfmaq_f32(acc[t1], vcvtq_f32_s32(adj1), vmulq_n_f32(sw_f, x_scales[t1 * n_blocks + b]));
+            } else if (t1 < kRem) {
+                const int32x4_t s_odd = vuzp2q_s32(c0[p], c1[p]);
+                const int32x4_t adj1 = vsubq_s32(s_odd, vdupq_n_s32(x_bias8[t1 * n_blocks + b]));
+                acc[t1] = vfmaq_f32(acc[t1], vcvtq_f32_s32(adj1), vmulq_n_f32(sw_f, x_scales[t1 * n_blocks + b]));
+            }
         }
     }
     float32x4_t vbias = vdupq_n_f32(0.f);
     if constexpr (HasBias)
         vbias = vld1q_f32(bias);
-    for (size_t t = 0; t < 8u; ++t)
+    for (size_t t = 0; t < kRem; ++t)
         vst1q_f32(y + t * y_stride, HasBias ? vaddq_f32(vbias, acc[t]) : acc[t]);
 }
 
@@ -543,11 +556,31 @@ void run_gemm_rows_q4_b64(Matrix4View m, const int8_t *x, const int8_t *xp_packe
                 for (; b_tail + 8u <= b1; b_tail += 8u) {
                     const int8_t *xp_panel = xp_packed + b_tail * m.cols;
                     for (size_t r = rb0; r < rb4_end; r += 4u) {
-                        dot_tile_4x8_q4_b64_i8mm_xp<HasBias>(m.w + r * stride, m.scale + r * n_blocks,
-                                                             HasBias ? bias + r : nullptr, xp_panel,
-                                                             x_scales + b_tail * n_blocks, x_bias8 + b_tail * n_blocks,
-                                                             m.cols, n_blocks, m.rows, y + b_tail * m.rows + r);
+                        dot_tile_4xP_q4_b64_i8mm_xp<4u, false, HasBias>(
+                            m.w + r * stride, m.scale + r * n_blocks, HasBias ? bias + r : nullptr, xp_panel,
+                            x_scales + b_tail * n_blocks, x_bias8 + b_tail * n_blocks, m.cols, n_blocks, m.rows,
+                            y + b_tail * m.rows + r);
                     }
+                }
+                const size_t rem_blk = b1 - b_tail;
+                if (rem_blk >= 6u) {
+                    const int8_t *xp_panel = xp_packed + b_tail * m.cols;
+                    if (rem_blk == 6u) {
+                        for (size_t r = rb0; r < rb4_end; r += 4u) {
+                            dot_tile_4xP_q4_b64_i8mm_xp<3u, false, HasBias>(
+                                m.w + r * stride, m.scale + r * n_blocks, HasBias ? bias + r : nullptr, xp_panel,
+                                x_scales + b_tail * n_blocks, x_bias8 + b_tail * n_blocks, m.cols, n_blocks, m.rows,
+                                y + b_tail * m.rows + r);
+                        }
+                    } else {
+                        for (size_t r = rb0; r < rb4_end; r += 4u) {
+                            dot_tile_4xP_q4_b64_i8mm_xp<4u, true, HasBias>(
+                                m.w + r * stride, m.scale + r * n_blocks, HasBias ? bias + r : nullptr, xp_panel,
+                                x_scales + b_tail * n_blocks, x_bias8 + b_tail * n_blocks, m.cols, n_blocks, m.rows,
+                                y + b_tail * m.rows + r);
+                        }
+                    }
+                    b_tail = b1;
                 }
             }
             if (b_tail < b1) {
@@ -720,13 +753,12 @@ void gemm4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, const
         xb_ptr = dst;
     }
 
-    // Pre-pack all 2x8 FEAT_I8MM activation panels once per gemm4_b64 call on 128 B cacheline-isolated caller scratch
-    // (shared strictly read-only across all worker lanes, eliminating worker-stack xp_buf and per-chunk repacking).
-    const size_t n_panels = batch / 8u;
-    const size_t xp_bytes = n_panels * 8u * m.cols;
+    // Pre-pack all 2x8 FEAT_I8MM activation panels (including any 2..7 tail panel) once per gemm4_b64 call on 128 B
+    // cacheline-isolated caller scratch (shared strictly read-only across all worker lanes).
+    const size_t xp_bytes = packed_i8mm_x_bytes(m.cols, batch);
     Aligned128Buf owned_xp;
     const int8_t *xp_packed = nullptr;
-    if (use_i8mm && n_panels > 0) {
+    if (use_i8mm && xp_bytes > 0) {
         if (prepacked_xp) {
             xp_packed = prepacked_xp;
         } else {
@@ -735,7 +767,7 @@ void gemm4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, const
                 owned_xp = alloc_aligned128(xp_bytes);
                 xp_dst = owned_xp.get();
             }
-            pack_x8_panels(x, m.cols, n_panels, xp_dst);
+            pack_x_panels_i8mm(x, m.cols, batch, xp_dst);
             xp_packed = xp_dst;
         }
     }
@@ -805,7 +837,7 @@ void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int3
 
 void gemm4_b64_isa(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
                    float *y, size_t lanes, GemmIsa isa) {
-    const bool hw_i8mm = (isa == GemmIsa::sdot) ? false : ((batch >= 4u && m.rows >= 4u) && probe_i8mm());
+    const bool hw_i8mm = (isa == GemmIsa::sdot) ? false : ((batch >= 6u && m.rows >= 4u) && probe_i8mm());
     gemm4_b64_impl(m, x, x_scales, x_bias8, batch, y, std::clamp<size_t>(lanes, 1, kMaxLanes), kParallelMinWeights,
                    hw_i8mm, isa, nullptr, 0, nullptr, nullptr, hook_row_tile, "gemm4_b64",
                    [](size_t eff, void (*fn)(void *, size_t), void *job) {
@@ -841,18 +873,18 @@ void team_gemv4_b64_hook(LaneTeam &team, Matrix4View m, const int8_t *x, const f
 
 const int8_t *prepack_gemm4_x_panels(const LaneTeam &team, size_t cols, const int8_t *x, size_t batch,
                                      int8_t *xp_scratch, size_t xp_scratch_bytes, GemmIsa isa) noexcept {
-    if (!x || cols == 0 || (cols % q4_block_size) != 0 || cols > max_k || batch < 8u)
+    if (!x || cols == 0 || (cols % q4_block_size) != 0 || cols > max_k || batch < 6u)
         return nullptr;
     if (isa == GemmIsa::sdot)
         return nullptr;
     const bool can_i8mm = (isa == GemmIsa::i8mm) ? probe_i8mm() : team.has_i8mm();
     if (!can_i8mm)
         return nullptr;
-    const size_t n_panels = batch / 8u;
-    int8_t *xp_dst = align128_xp_scratch(xp_scratch, xp_scratch_bytes, n_panels * 8u * cols);
+    const size_t xp_bytes = packed_i8mm_x_bytes(cols, batch);
+    int8_t *xp_dst = align128_xp_scratch(xp_scratch, xp_scratch_bytes, xp_bytes);
     if (!xp_dst)
         return nullptr;
-    pack_x8_panels(x, cols, n_panels, xp_dst);
+    pack_x_panels_i8mm(x, cols, batch, xp_dst);
     return xp_dst;
 }
 

@@ -78,8 +78,15 @@ constexpr size_t static_chunk_rows(size_t rows, size_t lanes, size_t align) noex
     return ((per + align - 1u) / align) * align;
 }
 
+constexpr size_t packed_i8mm_x_bytes(size_t cols, size_t batch) noexcept {
+    const size_t full = batch & ~size_t(7u);
+    const size_t rem = batch & size_t(7u);
+    const size_t tail_cols = (rem >= 6u) ? ((rem + 1u) & ~size_t(1u)) : 0u;
+    return (full + tail_cols) * cols;
+}
+
 constexpr bool resolve_use_i8mm_q4(GemmIsa isa, bool hw_has_i8mm, size_t rows, size_t cols, size_t batch) noexcept {
-    if (!hw_has_i8mm || batch < 8u || rows < 4u || cols == 0 || cols > max_k)
+    if (!hw_has_i8mm || batch < 6u || rows < 4u || cols == 0 || cols > max_k)
         return false;
     switch (isa) {
     case GemmIsa::sdot:
@@ -118,6 +125,7 @@ inline int8_t *align128_xp_scratch(int8_t *xp_scratch, size_t xp_scratch_bytes, 
 Aligned128Buf alloc_aligned128(size_t bytes);
 bool probe_i8mm() noexcept;
 void pack_x8_panels(const int8_t *__restrict__ x, size_t cols, size_t n_panels, int8_t *__restrict__ out) noexcept;
+void pack_x_panels_i8mm(const int8_t *__restrict__ x, size_t cols, size_t batch, int8_t *__restrict__ out) noexcept;
 bool is_homogeneous_pcore_team(size_t n_lanes) noexcept;
 
 void gemv8_dispatch(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t max_lanes_cap,

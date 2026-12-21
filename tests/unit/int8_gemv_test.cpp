@@ -626,14 +626,20 @@ void verify_q4_b64_prepacked_multiblock_and_hooks() {
             }
         }
 
-        // 2. Multi-batch_blk + multi-row_blk 0-ULP parity across sdot, i8mm, caller xp_scratch, and gemv4_b64.
-        std::vector<int8_t> xp_arena(max_batch * cols + 256u, int8_t(0x5A));
-        for (const size_t batch : {size_t(32), size_t(60), size_t(63), size_t(112)}) {
-            std::vector<float> y_sdot(batch * rows, -1.f), y_i8mm(batch * rows, -2.f), y_sc(batch * rows, -3.f);
+        // 2. Arbitrary-batch (2..7 prompt/draft tails + multi-batch_blk 63/74/112) 0-ULP parity across sdot, i8mm,
+        //    prepack_gemm4_x_panels, caller xp_scratch, and gemv4_b64, verifying trailing output canary preservation.
+        std::vector<int8_t> xp_arena((max_batch + 2u) * cols + 256u, int8_t(0x5A));
+        for (const size_t batch : {size_t(2), size_t(3), size_t(4), size_t(5), size_t(6), size_t(7), size_t(9),
+                                   size_t(14), size_t(15), size_t(23), size_t(29), size_t(32), size_t(60),
+                                   size_t(63), size_t(74), size_t(112)}) {
+            std::vector<float> y_sdot(batch * rows, -1.f), y_i8mm(batch * rows + rows, -77.f), y_sc(batch * rows, -3.f);
             team.gemm4_b64_isa(m4, xq.data(), xs.data(), xb.data(), batch, y_sdot.data(),
                                dictate::simd::GemmIsa::sdot);
             team.gemm4_b64_isa(m4, xq.data(), xs.data(), xb.data(), batch, y_i8mm.data(),
                                dictate::simd::GemmIsa::i8mm);
+            for (size_t c_i = 0; c_i < rows; ++c_i)
+                check(y_i8mm[batch * rows + c_i] == -77.f, "i8mm tail panel preserves trailing output canary");
+            y_i8mm.resize(batch * rows);
 
             HookCheckCtx hctx{};
             hctx.total_rows = rows;
@@ -687,15 +693,19 @@ void verify_q4_b64_prepacked_multiblock_and_hooks() {
                 team, cols, xq.data(), batch, xp_arena.data() + 19, xp_arena.size() - 19u,
                 dictate::simd::GemmIsa::i8mm);
             if (team.has_i8mm()) {
-                check(prepacked != nullptr && (reinterpret_cast<uintptr_t>(prepacked) & 127u) == 0u,
-                      "prepack_gemm4_x_panels returns 128B-aligned packed pointer on FEAT_I8MM");
+                if (batch < 6u) {
+                    check(prepacked == nullptr, "prepack_gemm4_x_panels skips packing below batch=6 crossover");
+                } else {
+                    check(prepacked != nullptr && (reinterpret_cast<uintptr_t>(prepacked) & 127u) == 0u,
+                          "prepack_gemm4_x_panels returns 128B-aligned packed pointer on FEAT_I8MM");
                 std::vector<float> y_pre(batch * rows, -5.f);
                 HookCheckCtx hctx_pre{};
                 hctx_pre.total_rows = rows;
                 dictate::simd::team_gemm4_b64_scratch(team, m4, xq.data(), xs.data(), xb.data(), batch, y_pre.data(),
                                                       nullptr, 0, row_hook64, &hctx_pre,
                                                       dictate::simd::GemmIsa::i8mm, 64u, prepacked);
-                check(y_pre == y_sc, "prepacked_xp multi-layer reuse matches gemm4_b64 0-ULP");
+                    check(y_pre == y_sc, "prepacked_xp multi-layer reuse matches gemm4_b64 0-ULP");
+                }
             }
 
             std::vector<float> y_v(rows);
