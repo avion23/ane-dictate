@@ -297,35 +297,53 @@ bool is_silent(const float *samples, size_t n, double floor_rms) {
 
 bool is_silent(const std::vector<float> &samples) { return is_silent(samples.data(), samples.size()); }
 
-SpeechSpan find_speech_span(const float *samples, size_t n) noexcept {
+namespace {
+// Shared NEON FP64 10 ms speech-modulation scanner for find_speech_span() and fill_voiced_frames().
+// Invokes on_active_window(win_start_sample, win_end_sample) on each >= 3/6 active 20 ms speech density window and
+// returns true iff at least one window matched AND passed the Welford syllable-modulation CV >= 0.12 stationary-hum gate.
+template <typename OnActiveWin>
+bool scan_modulated_speech_neon(const float *samples, size_t n, OnActiveWin &&on_active_window) noexcept {
     constexpr size_t cell = audio::sample_rate / 100; // 10 ms (160 samples)
+    static_assert(cell % 4 == 0, "10 ms cell must be 4-sample aligned for NEON");
     constexpr double min_cell_rms = audio::speech_gate_rms;
     constexpr double min_cell_sq = min_cell_rms * min_cell_rms * double(cell);
     constexpr double min_diff_ratio = 0.035 * 0.035;
     if (!samples || n < 2 * cell)
-        return {};
+        return false;
     const size_t n_cells = n / cell;
     double prev_sum = 0.0, prev_sq = 0.0, prev_diff = 0.0;
     float prev_last = samples[0];
     bool prev_loud = false;
     uint32_t mask = 0;
     int active_run = 0;
-    SpeechSpan span{};
+    bool any_active = false;
     double rms_mean = 0.0;
     double rms_m2 = 0.0;
     size_t rms_cnt = 0;
     for (size_t c = 0; c < n_cells; ++c) {
         const float *p = samples + c * cell;
-        double sum = 0.0, sq = 0.0, diff = 0.0;
-        float last = (c == 0) ? p[0] : prev_last;
-        for (size_t i = 0; i < cell; ++i) {
-            const float x = p[i];
-            sum += double(x);
-            sq += double(x) * double(x);
-            const double d = double(x) - double(last);
-            diff += d * d;
-            last = x;
+        float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+        float64x2_t q0 = vdupq_n_f64(0.0), q1 = vdupq_n_f64(0.0);
+        float64x2_t d0 = vdupq_n_f64(0.0), d1 = vdupq_n_f64(0.0);
+        float32x4_t prv = vdupq_n_f32((c == 0) ? p[0] : prev_last);
+        for (size_t i = 0; i < cell; i += 4) {
+            const float32x4_t cur = vld1q_f32(p + i);
+            const float32x4_t shf = vextq_f32(prv, cur, 3);
+            prv = cur;
+            const float64x2_t x_lo = vcvt_f64_f32(vget_low_f32(cur));
+            const float64x2_t x_hi = vcvt_high_f64_f32(cur);
+            const float64x2_t df_lo = vsubq_f64(x_lo, vcvt_f64_f32(vget_low_f32(shf)));
+            const float64x2_t df_hi = vsubq_f64(x_hi, vcvt_high_f64_f32(shf));
+            s0 = vaddq_f64(s0, x_lo);
+            s1 = vaddq_f64(s1, x_hi);
+            q0 = vfmaq_f64(q0, x_lo, x_lo);
+            q1 = vfmaq_f64(q1, x_hi, x_hi);
+            d0 = vfmaq_f64(d0, df_lo, df_lo);
+            d1 = vfmaq_f64(d1, df_hi, df_hi);
         }
+        const double sum = vaddvq_f64(vaddq_f64(s0, s1));
+        const double sq = vaddvq_f64(vaddq_f64(q0, q1));
+        const double diff = vaddvq_f64(vaddq_f64(d0, d1));
         const double var = sq - (sum * sum) / double(cell);
         const bool loud = var >= min_cell_sq;
         const double cell_rms = std::sqrt(std::max(0.0, var / double(cell)));
@@ -343,28 +361,36 @@ SpeechSpan find_speech_span(const float *samples, size_t n) noexcept {
             mask = ((mask << 1) & 0x3Fu) | (active ? 1u : 0u);
             active_run += active ? 1 : 0;
             if (active_run >= 3) {
-                const size_t win_start = (c >= 6 ? c - 6 : 0) * cell;
-                const size_t win_end = std::min(n, (c + 1) * cell);
-                if (!span.found) {
-                    span.found = true;
-                    span.start = win_start;
-                }
-                span.end = win_end;
+                any_active = true;
+                on_active_window((c >= 6 ? c - 6 : 0) * cell, std::min(n, (c + 1) * cell));
             }
         }
         prev_sum = sum;
         prev_sq = sq;
         prev_diff = diff;
         prev_loud = loud;
-        prev_last = last;
+        prev_last = p[cell - 1];
     }
     // Reject stationary pure tones / steady fan hums (envelope CV < 0.12) that carry zero syllable modulation.
-    if (span.found && rms_cnt >= 10) {
+    if (any_active && rms_cnt >= 10) {
         const double rms_var = std::max(0.0, rms_m2 / double(rms_cnt));
         if (rms_mean <= 0.0 || std::sqrt(rms_var) < 0.12 * rms_mean)
-            return {};
+            return false;
     }
-    return span;
+    return any_active;
+}
+} // namespace
+
+SpeechSpan find_speech_span(const float *samples, size_t n) noexcept {
+    SpeechSpan span{};
+    const bool ok = scan_modulated_speech_neon(samples, n, [&](size_t win_start, size_t win_end) noexcept {
+        if (!span.found) {
+            span.found = true;
+            span.start = win_start;
+        }
+        span.end = win_end;
+    });
+    return ok ? span : SpeechSpan{};
 }
 
 void fill_voiced_frames(const float *samples, size_t n, size_t frame_samples, uint8_t *out_voiced,
@@ -372,69 +398,18 @@ void fill_voiced_frames(const float *samples, size_t n, size_t frame_samples, ui
     if (!out_voiced || n_frames == 0)
         return;
     std::memset(out_voiced, 0, n_frames);
-    constexpr size_t cell = audio::sample_rate / 100; // 10 ms (160 samples)
-    constexpr double min_cell_rms = audio::speech_gate_rms;
-    constexpr double min_cell_sq = min_cell_rms * min_cell_rms * double(cell);
-    constexpr double min_diff_ratio = 0.035 * 0.035;
-    if (!samples || frame_samples == 0 || n < 2 * cell)
+    if (!samples || frame_samples == 0)
         return;
-    const size_t n_cells = n / cell;
-    double prev_sum = 0.0, prev_sq = 0.0, prev_diff = 0.0;
-    float prev_last = samples[0];
-    bool prev_loud = false;
-    uint32_t mask = 0;
-    int active_run = 0;
     bool any_voiced = false;
-    double rms_mean = 0.0;
-    double rms_m2 = 0.0;
-    size_t rms_cnt = 0;
-    for (size_t c = 0; c < n_cells; ++c) {
-        const float *p = samples + c * cell;
-        double sum = 0.0, sq = 0.0, diff = 0.0;
-        float last = (c == 0) ? p[0] : prev_last;
-        for (size_t i = 0; i < cell; ++i) {
-            const float x = p[i];
-            sum += double(x);
-            sq += double(x) * double(x);
-            const double d = double(x) - double(last);
-            diff += d * d;
-            last = x;
-        }
-        const double var = sq - (sum * sum) / double(cell);
-        const bool loud = var >= min_cell_sq;
-        const double cell_rms = std::sqrt(std::max(0.0, var / double(cell)));
-        ++rms_cnt;
-        const double delta = cell_rms - rms_mean;
-        rms_mean += delta / double(rms_cnt);
-        rms_m2 += delta * (cell_rms - rms_mean);
-        if (c > 0) {
-            const double f_sum = prev_sum + sum;
-            const double f_sq = prev_sq + sq;
-            const double f_var = f_sq - (f_sum * f_sum) / double(2 * cell);
-            const double f_diff = prev_diff + diff;
-            const bool active = prev_loud && loud && f_var > 0.0 && f_diff >= min_diff_ratio * f_var;
-            active_run -= int((mask >> 5) & 1u);
-            mask = ((mask << 1) & 0x3Fu) | (active ? 1u : 0u);
-            active_run += active ? 1 : 0;
-            if (active_run >= 3) {
-                const size_t f_lo = ((c >= 6 ? c - 6 : 0) * cell) / frame_samples;
-                const size_t f_hi = std::min(n_frames, ((c + 1) * cell + frame_samples - 1) / frame_samples);
-                for (size_t f = f_lo; f < f_hi; ++f)
-                    out_voiced[f] = 1;
-                any_voiced = true;
-            }
-        }
-        prev_sum = sum;
-        prev_sq = sq;
-        prev_diff = diff;
-        prev_loud = loud;
-        prev_last = last;
-    }
-    if (any_voiced && rms_cnt >= 10) {
-        const double rms_var = std::max(0.0, rms_m2 / double(rms_cnt));
-        if (rms_mean <= 0.0 || std::sqrt(rms_var) < 0.12 * rms_mean)
-            std::memset(out_voiced, 0, n_frames);
-    }
+    const bool ok = scan_modulated_speech_neon(samples, n, [&](size_t win_start, size_t win_end) noexcept {
+        const size_t f_lo = win_start / frame_samples;
+        const size_t f_hi = std::min(n_frames, (win_end + frame_samples - 1) / frame_samples);
+        for (size_t f = f_lo; f < f_hi; ++f)
+            out_voiced[f] = 1;
+        any_voiced = true;
+    });
+    if (any_voiced && !ok)
+        std::memset(out_voiced, 0, n_frames);
 }
 
 namespace {

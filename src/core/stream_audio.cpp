@@ -3,6 +3,7 @@
 #include "core/audio_io.hpp"
 
 #include <algorithm>
+#include <arm_neon.h>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -113,139 +114,27 @@ void repair_collapsed_timestamps(std::vector<Word> &timed, const VoicedSpan &voi
 }
 
 namespace {
-constexpr double compute_voiced_last_min_var(const double *vars, size_t cells) noexcept {
-    constexpr size_t run = 6;              // 60 ms min/max RMS statistics window
-    constexpr double min_stat_bias = 1.10; // +0.8 dB Martin minimum-statistics bias correction
-    double ring[run] = {};
-    double run_sum = 0.0, total = 0.0;
-    double min_run = std::numeric_limits<double>::infinity();
-    double max_run = 0.0;
-    for (size_t c = 0; c < cells; ++c) {
-        const double var = vars[c];
-        total += var;
-        run_sum += var - ring[c % run];
-        ring[c % run] = var;
-        if (c + 1 >= run) {
-            min_run = std::min(min_run, run_sum);
-            max_run = std::max(max_run, run_sum);
-        }
-    }
-    if (!std::isfinite(total) || cells == 0)
-        return -1.0;
-    const double win_rms = std::sqrt(total / double(cells));
-    const double floor = cells >= run ? std::sqrt(std::max(0.0, min_run) / double(run)) : 0.0;
-    const double peak_rms = cells >= run ? std::sqrt(std::max(0.0, max_run) / double(run)) : win_rms;
-    const double ambient_peak_thresh =
-        std::min(audio::ambient_tail_ratio * peak_rms, 2.0 * audio::ambient_ceiling_rms);
-    const double last_thresh = std::max({audio::speech_gate_rms, audio::onset_ratio * min_stat_bias * floor,
-                                         audio::ambient_tail_ratio * win_rms, ambient_peak_thresh});
-    return last_thresh * last_thresh;
-}
+struct VoicedWindowStats {
+    VoicedSpan span{};
+    size_t lead = 0;
+    size_t cells = 0;
+    double last_min_var = -1.0;
+};
 
-// Extends an onset-anchored underestimated final-word end_sample forward across its contiguous voiced syllable body,
-// bridging internal stop-closure dips up to 100 ms (10 cells) and stopping on any >= 120 ms quiet gap or 1.4 s max
-// single-word duration so it never bridges across a pause into a newly started untranscribed word.
-size_t extend_contiguous_word_end(const float *window, size_t window_len, size_t start_sample, size_t end_sample,
-                                  size_t voiced_last) {
-    constexpr size_t cell = stream_rate / 100;         // 10 ms (160 samples)
-    constexpr size_t max_word_span = stream_rate * 2; // 2.0 s (covers long German compounds)
-    constexpr size_t max_quiet_cells = 11;             // bridge <= 100 ms stop dips; stop on >= 120 ms (12 cells)
-    if (!window || voiced_last <= end_sample || end_sample == 0 || start_sample >= voiced_last)
-        return end_sample;
-    const size_t lead = leading_mute_offset(window, window_len);
-    if (lead + 2 * cell > window_len)
-        return end_sample;
-    const size_t cells = (window_len - lead) / cell;
-    std::array<double, 1024> stack_vars;
-    std::vector<double> heap_vars;
-    double *vars = stack_vars.data();
-    if (cells > stack_vars.size()) {
-        heap_vars.resize(cells);
-        vars = heap_vars.data();
-    }
-    for (size_t c = 0; c < cells; ++c)
-        vars[c] = cell_variance_10ms(window + lead + c * cell);
-    const double last_min_var = compute_voiced_last_min_var(vars, cells);
-    if (last_min_var < 0.0)
-        return end_sample;
-
-    const size_t limit = std::min({window_len, voiced_last, start_sample + max_word_span});
-    if (limit <= end_sample)
-        return end_sample;
-    const size_t c_start = end_sample > lead ? (end_sample - lead) / cell : 0;
-    const size_t c_end = std::min(cells, ((limit - lead) + cell - 1) / cell);
-    size_t quiet_run = 0;
-    size_t contiguous_end = end_sample;
-    bool found_voiced = false;
-    for (size_t c = c_start; c < c_end; ++c) {
-        if (vars[c] >= last_min_var) {
-            quiet_run = 0;
-            found_voiced = true;
-            contiguous_end = std::min(limit, lead + (c + 1) * cell);
-        } else {
-            if (++quiet_run > max_quiet_cells)
-                break;
-        }
-    }
-    return found_voiced ? std::max(end_sample, contiguous_end) : end_sample;
-}
-} // namespace
-
-void clamp_and_repair_timestamps(std::vector<Word> &timed, const float *window, size_t window_len) {
-    if (timed.empty() || window_len == 0)
-        return;
-    for (auto &w : timed) {
-        w.start_sample = std::min(w.start_sample, window_len);
-        w.end_sample = std::min(w.end_sample, window_len);
-    }
-    const VoicedSpan voiced = window ? voiced_span(window, window_len) : VoicedSpan{};
-    repair_collapsed_timestamps(timed, voiced, window_len);
-    if (window && voiced.last > timed.back().end_sample && timed.back().end_sample > 0 &&
-        timed.back().start_sample < voiced.last) {
-        timed.back().end_sample = extend_contiguous_word_end(window, window_len, timed.back().start_sample,
-                                                             timed.back().end_sample, voiced.last);
-    }
-    // Defense-in-depth: cap an inflated final-word end_sample that drifted deep into trailing silence/room noise past
-    // the acoustic speech end (+40 ms slack for soft voiceless releases), preserving quieter whispered tails starting
-    // past voiced.last.
-    constexpr size_t tail_slack = stream_rate / 25; // 40 ms
-    if (voiced.last > 0 && timed.back().end_sample > 0 && timed.back().start_sample < voiced.last) {
-        const size_t cap = std::min(window_len, voiced.last + tail_slack);
-        if (timed.back().end_sample > cap)
-            timed.back().end_sample = cap;
-    }
-}
-
-// Upper-surviving-third 10 ms AC RMS after discarding the loudest 15% transient cells (cells * 3 / 20, matching
-// trimmed_ac_level so <= 30 ms cafe clinks in 300 ms add zero). For Gaussian/uniform room noise (Chi^2_159 per cell,
-// CV ~ 0.112), 0.90x of the 60th-85th percentile cell RMS stays <= 0.94x of the noise RMS, whereas syllable-modulated
-// quiet human speech (-34 dBFS, where 50% stop-closure cells dilute trimmed_ac_level by ~2x) retains its voiced
-// vowel energy in the 60th-85th percentile band and cleanly exceeds ambient_drop_cap.
-
-} // namespace stream_detail
-
-using stream_detail::leading_mute_offset;
-
-// Symmetric first/last sustained speech-level boundaries in window[0, n) (pure, zero-alloc for <= 10.24 s, single
-// statistics pass).
-// `first`: start of the first >= 20 ms sustained speech span above speech gate, onset_ratio * room_floor, and
-// ambient_tail_ratio * window RMS (falling back to leading_mute_offset when window[lead, n) is uniformly audible).
-// `last`: end of the last >= 30 ms sustained speech span above speech gate, onset_ratio * 1.10 * room_floor (Martin
-// minimum-statistics bias correction), ambient_tail_ratio * window RMS, and min(ambient_tail_ratio * peak_60ms_rms,
-// 2x ambient_ceiling_rms), so steady/unsteady room noise up to -37 dBFS cannot masquerade as speech while soft
-// trailing words and severe 0 dB noise (returning 0) remain safe.
-VoicedSpan voiced_span(const float *window, size_t n) {
+// Single-pass 10 ms cell variance + Martin minimum-statistics VoicedSpan computation, populating caller scratch so
+// clamp_and_repair_timestamps() reuses the exact cell variances for extend_contiguous_word_end() without a second scan.
+VoicedWindowStats compute_voiced_window_stats(const float *window, size_t n, std::array<double, 1024> &stack_vars,
+                                              std::vector<double> &heap_vars, const double *&out_vars) {
     constexpr size_t cell = stream_rate / 100; // 10 ms (160 samples)
     constexpr size_t run = 6;                  // 60 ms min/max RMS statistics window
     constexpr double min_stat_bias = 1.10;     // +0.8 dB Martin minimum-statistics bias correction
+    out_vars = nullptr;
     if (!window || n < 2 * cell)
         return {};
     const size_t lead = leading_mute_offset(window, n);
     if (lead + 2 * cell > n)
         return {};
     const size_t cells = (n - lead) / cell;
-    std::array<double, 1024> stack_vars;
-    std::vector<double> heap_vars;
     double *vars = stack_vars.data();
     if (cells > stack_vars.size()) {
         heap_vars.resize(cells);
@@ -272,7 +161,9 @@ VoicedSpan voiced_span(const float *window, size_t n) {
     const double floor = cells >= run ? std::sqrt(std::max(0.0, min_run) / double(run)) : 0.0;
     const double peak_rms = cells >= run ? std::sqrt(std::max(0.0, max_run) / double(run)) : win_rms;
 
-    VoicedSpan out{};
+    VoicedWindowStats st{};
+    st.lead = lead;
+    st.cells = cells;
     const double first_thresh =
         std::max({audio::speech_gate_rms, audio::onset_ratio * floor, audio::ambient_tail_ratio * win_rms});
     const double first_min_var = first_thresh * first_thresh;
@@ -280,49 +171,143 @@ VoicedSpan voiced_span(const float *window, size_t n) {
     for (size_t c = 0; c < cells; ++c) {
         const bool loud = vars[c] >= first_min_var;
         if (prev_loud && loud) {
-            out.first = lead + (c - 1) * cell;
+            st.span.first = lead + (c - 1) * cell;
             break;
         }
         prev_loud = loud;
     }
-    if (out.first == 0 && lead > 0 && win_rms >= audio::speech_gate_rms)
-        out.first = lead;
+    if (st.span.first == 0 && lead > 0 && win_rms >= audio::speech_gate_rms)
+        st.span.first = lead;
 
     const double ambient_peak_thresh =
         std::min(audio::ambient_tail_ratio * peak_rms, 2.0 * audio::ambient_ceiling_rms);
     const double last_thresh = std::max({audio::speech_gate_rms, audio::onset_ratio * min_stat_bias * floor,
                                          audio::ambient_tail_ratio * win_rms, ambient_peak_thresh});
-    const double last_min_var = last_thresh * last_thresh;
+    st.last_min_var = last_thresh * last_thresh;
     const size_t need_run = cells >= 3 ? 3 : 2;
     size_t loud_run = 0;
     for (size_t c = cells; c-- > 0;) {
-        if (vars[c] >= last_min_var) {
+        if (vars[c] >= st.last_min_var) {
             if (++loud_run >= need_run) {
                 const size_t end_cell = c + need_run;
-                out.last = end_cell == cells ? n : (lead + end_cell * cell);
+                st.span.last = end_cell == cells ? n : (lead + end_cell * cell);
                 break;
             }
         } else {
             loud_run = 0;
         }
     }
-    return out;
+    out_vars = vars;
+    return st;
 }
 
+// Extends an onset-anchored underestimated final-word end_sample forward across its contiguous voiced syllable body,
+// bridging internal stop-closure dips up to 100 ms (10 cells) and stopping on any >= 120 ms quiet gap or 2.0 s max
+// single-word duration so it never bridges across a pause into a newly started untranscribed word.
+size_t extend_contiguous_word_end(const double *vars, const VoicedWindowStats &st, size_t window_len,
+                                  size_t start_sample, size_t end_sample) noexcept {
+    constexpr size_t cell = stream_rate / 100;         // 10 ms (160 samples)
+    constexpr size_t max_word_span = stream_rate * 2; // 2.0 s (covers long German compounds)
+    constexpr size_t max_quiet_cells = 11;             // bridge <= 100 ms stop dips; stop on >= 120 ms (12 cells)
+    if (!vars || st.last_min_var < 0.0 || st.span.last <= end_sample || end_sample == 0 || start_sample >= st.span.last)
+        return end_sample;
+    const size_t limit = std::min({window_len, st.span.last, start_sample + max_word_span});
+    if (limit <= end_sample)
+        return end_sample;
+    const size_t c_start = end_sample > st.lead ? (end_sample - st.lead) / cell : 0;
+    const size_t c_end = std::min(st.cells, ((limit - st.lead) + cell - 1) / cell);
+    size_t quiet_run = 0;
+    size_t contiguous_end = end_sample;
+    bool found_voiced = false;
+    for (size_t c = c_start; c < c_end; ++c) {
+        if (vars[c] >= st.last_min_var) {
+            quiet_run = 0;
+            found_voiced = true;
+            contiguous_end = std::min(limit, st.lead + (c + 1) * cell);
+        } else {
+            if (++quiet_run > max_quiet_cells)
+                break;
+        }
+    }
+    return found_voiced ? std::max(end_sample, contiguous_end) : end_sample;
+}
+
+double sum_sq_span_f64_neon(const float *p, size_t len) noexcept {
+    float64x2_t q0 = vdupq_n_f64(0.0), q1 = vdupq_n_f64(0.0);
+    size_t i = 0;
+    for (; i + 4 <= len; i += 4) {
+        const float32x4_t v = vld1q_f32(p + i);
+        const float64x2_t lo = vcvt_f64_f32(vget_low_f32(v));
+        const float64x2_t hi = vcvt_high_f64_f32(v);
+        q0 = vfmaq_f64(q0, lo, lo);
+        q1 = vfmaq_f64(q1, hi, hi);
+    }
+    double sum = vaddvq_f64(vaddq_f64(q0, q1));
+    for (; i < len; ++i) {
+        const double x = double(p[i]);
+        sum += x * x;
+    }
+    return sum;
+}
+} // namespace
+
+void clamp_and_repair_timestamps(std::vector<Word> &timed, const float *window, size_t window_len) {
+    if (timed.empty() || window_len == 0)
+        return;
+    for (auto &w : timed) {
+        w.start_sample = std::min(w.start_sample, window_len);
+        w.end_sample = std::min(w.end_sample, window_len);
+    }
+    std::array<double, 1024> stack_vars;
+    std::vector<double> heap_vars;
+    const double *vars = nullptr;
+    const VoicedWindowStats st =
+        window ? compute_voiced_window_stats(window, window_len, stack_vars, heap_vars, vars) : VoicedWindowStats{};
+    const VoicedSpan voiced = st.span;
+    repair_collapsed_timestamps(timed, voiced, window_len);
+    if (window && voiced.last > timed.back().end_sample && timed.back().end_sample > 0 &&
+        timed.back().start_sample < voiced.last) {
+        timed.back().end_sample =
+            extend_contiguous_word_end(vars, st, window_len, timed.back().start_sample, timed.back().end_sample);
+    }
+    // Defense-in-depth: cap an inflated final-word end_sample that drifted deep into trailing silence/room noise past
+    // the acoustic speech end (+40 ms slack for soft voiceless releases), preserving quieter whispered tails starting
+    // past voiced.last.
+    constexpr size_t tail_slack = stream_rate / 25; // 40 ms
+    if (voiced.last > 0 && timed.back().end_sample > 0 && timed.back().start_sample < voiced.last) {
+        const size_t cap = std::min(window_len, voiced.last + tail_slack);
+        if (timed.back().end_sample > cap)
+            timed.back().end_sample = cap;
+    }
+}
+
+} // namespace stream_detail
+
+// Symmetric first/last sustained speech-level boundaries in window[0, n) (pure, zero-alloc for <= 10.24 s, single
+// statistics pass).
+VoicedSpan voiced_span(const float *window, size_t n) {
+    std::array<double, 1024> stack_vars;
+    std::vector<double> heap_vars;
+    const double *vars = nullptr;
+    return stream_detail::compute_voiced_window_stats(window, n, stack_vars, heap_vars, vars).span;
+}
 
 size_t quietest_point(const float *samples, size_t lo, size_t hi) {
     constexpr size_t span = stream_rate / 10;
+    constexpr size_t half = span / 2;
+    static_assert(span == 2 * half && (half % 4) == 0, "quietest_point half-window must align to 4 samples");
     if (hi <= lo || hi - lo < span)
         return hi;
     size_t best = hi;
     double least = std::numeric_limits<double>::infinity();
-    for (size_t at = lo; at + span <= hi; at += span / 2) {
-        double energy = 0;
-        for (size_t i = at; i < at + span; ++i)
-            energy += double(samples[i]) * samples[i];
+    double prev_half = stream_detail::sum_sq_span_f64_neon(samples + lo, half);
+    for (size_t at = lo; at + span <= hi; at += half) {
+        const double next_half = stream_detail::sum_sq_span_f64_neon(samples + at + half, half);
+        const double energy = prev_half + next_half;
+        prev_half = next_half;
         if (energy < least) {
             least = energy;
-            best = at + span / 2;
+            best = at + half;
         }
     }
     return best;
