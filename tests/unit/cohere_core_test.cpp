@@ -3180,6 +3180,12 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
               "e5rt: parallel warm load disabled below 1 GiB available memory");
         check(e5rt::should_use_parallel_warm_load(large_only, 3, /*had_stamp=*/true, 1024ULL << 20),
               "e5rt: parallel warm load enabled only with coherent cache + matching stamp + >= 1 GiB");
+        check(e5rt::should_use_parallel_cold_load(3, 1024ULL << 20),
+              "e5rt: parallel cold load allowed for multi-stage host with >= 1 GiB free");
+        check(!e5rt::should_use_parallel_cold_load(3, (1024ULL << 20) - 1),
+              "e5rt: parallel cold load denied below 1 GiB headroom (low-RAM appex stays serial)");
+        check(!e5rt::should_use_parallel_cold_load(1, 4096ULL << 20),
+              "e5rt: parallel cold load denied for single stage");
 
         // Round E1: cold t112 skips cold t32, and cold cpu_head overlaps only with >= 512 MiB headroom.
         check(e5rt::should_load_ios_small_bucket_on_cold_start(true, true, dual_warm, 6),

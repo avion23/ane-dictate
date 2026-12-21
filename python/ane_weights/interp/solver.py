@@ -281,7 +281,8 @@ def _decompose_nullspace_basis(
             raise ValueError(f"max_preserved_rank must be None or a non-negative int, got {max_preserved_rank!r}")
 
     spec = prepare_covariance(cov_preserve, need_eigh=True, name="c_preserve")
-    assert spec.eigvals is not None and spec.eigvecs is not None
+    if spec.eigvals is None or spec.eigvecs is None:
+        raise RuntimeError("prepare_covariance(need_eigh=True) returned missing eigendecomposition")
     eigvals = spec.eigvals
     eigvecs = spec.eigvecs
     d = spec.dim
@@ -586,7 +587,8 @@ def solve_rank1_concept_erasure(
         if cov_spec.dim != in_c:
             raise ValueError(f"cov_preserve must have shape {(in_c, in_c)}, got {cov_spec.matrix.shape}")
         nullspace_rank = -1
-        assert cov_spec.eigvals is not None
+        if cov_spec.eigvals is None:
+            raise RuntimeError("prepare_covariance(need_eigh=True) returned missing eigenvalues")
         # Spectral-norm scaling (strength / lambda_max) keeps peak penalty eigenvalue == strength independently of d.
         max_eig = float(cov_spec.eigvals[-1])
         if max_eig > 0.0 and strength > 0.0:

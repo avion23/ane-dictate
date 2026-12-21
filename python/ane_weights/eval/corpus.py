@@ -1209,7 +1209,8 @@ def run_corpus_args(args: argparse.Namespace) -> int:
             m_name = str(manifest.get("name") or fallback_name)
             spec = CorpusSpec(m_name, "local/manifest", "locked", str(manifest.get("split", "test")), "multi")
         else:
-            assert spec is not None
+            if spec is None:
+                raise RuntimeError("Corpus spec must be set when not loading a local manifest")
             items, manifest = prepare_corpus(
                 spec,
                 cache_root=pathlib.Path(args.cache_dir),

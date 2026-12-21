@@ -14,6 +14,8 @@ namespace dictate::cohere::e5rt_platform {
 
 void log_e5_purge(const char *reason) noexcept;
 uint64_t darwin_phys_footprint_bytes() noexcept;
+bool is_dead_pid_compiler_tmp_bundle(std::string_view name) noexcept;
+void reap_dead_compiler_tmp_bundles(const std::filesystem::path &cache_root, const std::filesystem::path &os_dir);
 
 #if TARGET_OS_IPHONE
 struct IosE5Env {
@@ -38,8 +40,6 @@ e5rt::E5CacheCounts count_e5_cache_entries(const std::string &os_ver);
 #if !TARGET_OS_SIMULATOR
 size_t count_compiled_e5_bundles(const std::string &os_ver);
 #endif
-bool is_dead_pid_compiler_tmp_bundle(std::string_view name) noexcept;
-void reap_dead_compiler_tmp_bundles(const std::filesystem::path &cache_root, const std::filesystem::path &os_dir);
 void sanitize_and_restore_e5_cache(bool reset_if_incomplete, const std::string &os_ver,
                                    const std::filesystem::path &vault_root, size_t min_coherent_entries = 1);
 void snapshot_e5_cache_to_vault(const std::string &os_ver, const std::filesystem::path &vault_root);
@@ -58,6 +58,7 @@ std::string stage_cache_fingerprint_for_env(const std::vector<std::filesystem::p
                                             const char *function_name = nullptr);
 void emit_ios_load_timing_log(const char *line) noexcept;
 #else
+std::filesystem::path macos_app_e5_bundle_cache_root_dir();
 std::filesystem::path macos_app_e5_bundle_cache_os_dir();
 bool has_prior_e5_artifacts_for_current_os();
 void purge_e5_cache_vault_and_stamps_for_current_os(const char *reason);

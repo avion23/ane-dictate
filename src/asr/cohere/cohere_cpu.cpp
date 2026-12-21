@@ -578,7 +578,6 @@ struct DecodeSession {
             ls = *precomputed;
             if (!ls.valid || !std::isfinite(ls.best_logit))
                 throw std::runtime_error("cohere: non-finite decoder logits");
-            assert(ls.best_id >= 0 && ls.z_sum >= 1.0);
             if (ls.best_id < 0 || !(ls.z_sum >= 1.0))
                 throw std::runtime_error("cohere: invalid logit summary");
         } else {

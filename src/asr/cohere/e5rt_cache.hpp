@@ -160,6 +160,18 @@ constexpr bool should_use_parallel_warm_load(const E5CacheCounts &c, size_t min_
     return is_coherent_warm_cache(c, min_entries) && had_stamp && avail_bytes >= kIosParallelWarmMinAvailBytes;
 }
 
+// On high-headroom hosts (>= 1 GiB free RAM), dispatching all cold stages concurrently overlaps client-side
+// MIL parsing/hashing (~1.0 s/stage) behind ANECompilerService's global serial queue while lowering steady-state
+// footprint; low-RAM app extensions (e.g. SilbaSpeechWorker's 35 MiB ceiling) stay strictly serialized.
+constexpr bool should_use_parallel_cold_load(size_t stage_count, uint64_t avail_bytes) noexcept {
+    return stage_count > 1 && avail_bytes >= kIosParallelWarmMinAvailBytes;
+}
+
+static_assert(should_use_parallel_cold_load(3, kIosParallelWarmMinAvailBytes));
+static_assert(!should_use_parallel_cold_load(3, kIosParallelWarmMinAvailBytes - 1));
+static_assert(!should_use_parallel_cold_load(1, 4ULL << 30));
+static_assert(!should_use_parallel_cold_load(0, 4ULL << 30));
+
 E5CacheCounts count_e5_cache_entries(const std::filesystem::path &os_dir);
 
 size_t count_compiled_e5_bundles(const std::filesystem::path &os_dir);

@@ -440,7 +440,8 @@ def paired_ratio_bootstrap(
             valid = s_da > 0.0
             if np.any(valid):
                 v_idx = idx[valid]
-                assert diff is not None
+                if diff is None:
+                    raise RuntimeError("same_den bootstrap requires non-null diff array")
                 s_diff = np.sum(diff[v_idx], axis=1)
                 s_dv = s_da[valid]
                 chunk_d = scale * (s_diff / s_dv)
@@ -522,7 +523,8 @@ def paired_ratio_bootstrap(
     ci_pct = [float(np.quantile(boot_sorted, lo_q)), float(np.quantile(boot_sorted, hi_q))]
 
     if same_den:
-        assert diff is not None
+        if diff is None:
+            raise RuntimeError("same_den jackknife requires non-null diff array")
         loo_deltas = scale * ((float(np.sum(diff)) - diff) / loo_da)
     else:
         loo_deltas = scale * ((tot_nb - nb) / loo_db - (tot_na - na) / loo_da)

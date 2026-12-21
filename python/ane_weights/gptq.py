@@ -714,7 +714,8 @@ def batched_greedy_d2_kmeans_1d_fp16(
                 b_w[g0:g1] = unif_w_val
                 b_wv[g0:g1] = v64 * unif_w_val
             else:
-                assert edges is not None and unif_w_red is not None
+                if edges is None or unif_w_red is None:
+                    raise RuntimeError("Compressed bin reduction requires initialized edges and uniform weights")
                 v_mid = vs_t[:, tail_k:-tail_k].astype(np.float64)
                 wv_red = np.add.reduceat(v_mid, edges[:-1], axis=1) * unif_w_val
                 v_red = np.clip(
@@ -734,7 +735,8 @@ def batched_greedy_d2_kmeans_1d_fp16(
             continue
 
         if use_u64_key_sort:
-            assert idx_u64 is not None
+            if idx_u64 is None:
+                raise RuntimeError("u64 key sort requires initialized idx_u64")
             vt = np.clip(raw_arr[g0:g1], -FP16_MAX, FP16_MAX).astype(np.float32, copy=True).reshape(tg, m_elems)
             u32 = vt.view(np.uint32)
             u32[u32 == np.uint32(0x80000000)] = np.uint32(0)
@@ -771,7 +773,8 @@ def batched_greedy_d2_kmeans_1d_fp16(
             b_w[g0:g1] = ws_t
             b_wv[g0:g1] = ws_t * v64
         else:
-            assert edges is not None
+            if edges is None:
+                raise RuntimeError("Compressed bin reduction requires initialized edges")
             v_mid = vs_f[:, tail_k:-tail_k].astype(np.float64, copy=False)
             w_mid = ws_t[:, tail_k:-tail_k]
             w_red = np.add.reduceat(w_mid, edges[:-1], axis=1)
@@ -1140,7 +1143,8 @@ def gptq_quantize_matrix(
     chol_key = (mode, h_key, float(damp_frac)) if sweep_cache is not None else None
     chol_entry = sweep_cache._chol_cache.get(chol_key) if (sweep_cache is not None and chol_key is not None) else None
     if chol_entry is not None:
-        assert sweep_cache is not None
+        if sweep_cache is None:
+            raise RuntimeError("chol_entry hit requires active sweep_cache")
         sweep_cache.chol_hits += 1
     else:
         if sweep_cache is not None:
@@ -1163,7 +1167,8 @@ def gptq_quantize_matrix(
                 and chol_info["method"] in ("cholesky", "cholesky_escalated")
             )
             if use_r:
-                assert r_reg is not None
+                if r_reg is None:
+                    raise RuntimeError("use_r requires non-null Cholesky factor r_reg")
                 r_sc = r_reg
                 r_sc *= 1.0 / math.sqrt(h_scale_v)
                 r_sc_f32 = np.ascontiguousarray(r_sc, dtype=np.float32)
@@ -1256,7 +1261,8 @@ def gptq_quantize_matrix(
                 dk = max(float(ub[kk, kk]), dk_f32)
                 col_grp = col_v.reshape(n_groups, group_size)
                 if use_bsearch16:
-                    assert mids_flat is not None and m7 is not None and g_m_off is not None
+                    if mids_flat is None or m7 is None or g_m_off is None:
+                        raise RuntimeError("use_bsearch16 requires initialized midpoint tables")
                     idx_c = (col_grp > m7).astype(np.int32) << 3
                     idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 3)]).astype(np.int32) << 2
                     idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 1)]).astype(np.int32) << 1
@@ -1284,7 +1290,8 @@ def gptq_quantize_matrix(
         )
 
     if mode == "q8":
-        assert chol_entry.u_inv is not None
+        if chol_entry.u_inv is None:
+            raise RuntimeError("q8 GPTQ requires cached u_inv")
         u_inv = chol_entry.u_inv
         w = w_orig.copy()
         peak_cols = np.argmax(np.abs(w), axis=1)
@@ -1295,7 +1302,8 @@ def gptq_quantize_matrix(
         pin_rows = np.argsort(peak_cols, kind="stable")
         pin_starts = np.searchsorted(peak_cols[pin_rows], np.arange(in_c + 1))
     else:
-        assert chol_entry.u_f32 is not None and chol_entry.u_f32_t is not None
+        if chol_entry.u_f32 is None or chol_entry.u_f32_t is None:
+            raise RuntimeError("q4 GPTQ requires cached u_f32 and u_f32_t")
         u_f32 = chol_entry.u_f32
         u_f32_t = chol_entry.u_f32_t
         n_groups = out_c // group_size
@@ -1327,7 +1335,8 @@ def gptq_quantize_matrix(
         )
         lut_entry = sweep_cache._lut_cache.get(lut_key) if (sweep_cache is not None and lut_key is not None) else None
         if lut_entry is not None:
-            assert sweep_cache is not None
+            if sweep_cache is None:
+                raise RuntimeError("lut_entry hit requires active sweep_cache")
             sweep_cache.lut_hits += 1
             c_mat = lut_entry.c_mat
             q_rtn0 = lut_entry.q_rtn0
@@ -1346,7 +1355,8 @@ def gptq_quantize_matrix(
 
         w_sort_t = np.ascontiguousarray(w_sort.T, dtype=np.float32)
         q_pass1, u_targets_f32, idx_pass1 = _run_q4_even_pass(w_sort_t, c_mat, u_f32, u_f32_t, need_targets=True)
-        assert u_targets_f32 is not None
+        if u_targets_f32 is None:
+            raise RuntimeError("_run_q4_even_pass(need_targets=True) returned None targets")
 
         u_norm = u_diag / max(u_diag_max, 1e-300)
         inv_d2 = 1.0 / (np.maximum(u_norm, 1e-6) ** 2)
@@ -1374,13 +1384,15 @@ def gptq_quantize_matrix(
             for ci, qc_f16 in enumerate(q_cands):
                 np.subtract(w_orig, qc_f16, out=diff_cat[ci * out_c : (ci + 1) * out_c], casting="unsafe")
             if use_r_eval:
-                assert r_scaled is not None
+                if r_scaled is None:
+                    raise RuntimeError("use_r_eval requires non-null r_scaled")
                 dr_cat = diff_cat @ r_scaled
                 quad = np.einsum("ij,ij->i", dr_cat, dr_cat).reshape(k_c, out_c)
                 if damp_scaled != 0.0:
                     quad -= damp_scaled * np.einsum("ij,ij->i", diff_cat, diff_cat).reshape(k_c, out_c)
             else:
-                assert h_eval is not None
+                if h_eval is None:
+                    raise RuntimeError("non-Cholesky eval requires non-null h_eval")
                 dh_cat = diff_cat @ h_eval
                 quad = np.einsum("ij,ij->i", dh_cat, diff_cat).reshape(k_c, out_c)
             weighted = (quad * eval_rw[None, :]).reshape(k_c, n_groups, group_size).sum(axis=2)
@@ -1406,7 +1418,8 @@ def gptq_quantize_matrix(
             sweep_cache._eval_cache.get(eval_key) if (sweep_cache is not None and eval_key is not None) else None
         )
         if eval_entry is not None:
-            assert sweep_cache is not None
+            if sweep_cache is None:
+                raise RuntimeError("eval_entry hit requires active sweep_cache")
             sweep_cache.eval_hits += 1
             w_h = eval_entry.w_h
             loss0 = eval_entry.loss0
@@ -1415,14 +1428,16 @@ def gptq_quantize_matrix(
             if sweep_cache is not None:
                 sweep_cache.eval_misses += 1
             if use_r_eval:
-                assert r_scaled is not None
+                if r_scaled is None:
+                    raise RuntimeError("use_r_eval requires non-null r_scaled")
                 w_r = w_orig @ r_scaled
                 w_h = w_r @ r_scaled.T
                 if damp_scaled != 0.0:
                     w_h -= damp_scaled * w_orig
                 del w_r
             else:
-                assert h_eval is not None
+                if h_eval is None:
+                    raise RuntimeError("non-Cholesky eval requires non-null h_eval")
                 w_h = w_orig @ h_eval
             loss0, loss1, loss2 = _group_loss_many((q_rtn0, q_pass1, q_pass2))
             if sweep_cache is not None and eval_key is not None:
@@ -1479,7 +1494,8 @@ def gptq_quantize_matrix(
         q_refit_f16 = np.empty_like(q_pass_f16)
         max_r_f32 = max(1, (16 * 1024 * 1024) // max(1, n_centroids * in_c * 4))
         if use_r_eval and group_size <= max_r_f32:
-            assert r_scaled_f32 is not None
+            if r_scaled_f32 is None:
+                raise RuntimeError("use_r_eval requires non-null r_scaled_f32")
             batch_g = max(1, min(n_groups, (32 * 1024 * 1024) // max(1, n_centroids * grp_elems * 4)))
             m_batch = np.empty((batch_g, n_centroids, group_size, in_c), dtype=np.float32)
             rc_idx = np.arange(grp_elems, dtype=np.int64)[None, :]
@@ -1532,7 +1548,8 @@ def gptq_quantize_matrix(
                     rw_c = rw_g[c0:c1]
                     rc_c = np.arange(cnt_r * in_c, dtype=np.int64)
                     if use_r_eval:
-                        assert r_scaled_f32 is not None
+                        if r_scaled_f32 is None:
+                            raise RuntimeError("use_r_eval requires non-null r_scaled_f32")
                         m_c32 = np.zeros((k_eff, cnt_r * in_c), dtype=np.float32)
                         m_c32.ravel()[inv_c.ravel().astype(np.int64) * (cnt_r * in_c) + rc_c] = np.repeat(
                             np.sqrt(rw_c).astype(np.float32), in_c
@@ -1540,7 +1557,8 @@ def gptq_quantize_matrix(
                         s_f = (m_c32.reshape(k_eff * cnt_r, in_c) @ r_scaled_f32).reshape(k_eff, cnt_r * in_c)
                         g_mat += (s_f @ s_f.T).astype(np.float64)
                     else:
-                        assert h_eval is not None
+                        if h_eval is None:
+                            raise RuntimeError("non-Cholesky eval requires non-null h_eval")
                         m_c = np.zeros((k_eff, cnt_r * in_c), dtype=np.float64)
                         m_c.ravel()[inv_c.ravel().astype(np.int64) * (cnt_r * in_c) + rc_c] = 1.0
                         t_c = (m_c.reshape(k_eff * cnt_r, in_c) @ h_eval).reshape(k_eff, cnt_r, in_c)

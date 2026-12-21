@@ -116,7 +116,11 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
 ) {
     const size_t k_cnt = stage_paths.size();
     bool did_cold_compile = false;
+#if TARGET_OS_IPHONE
     bool fast_warm = known_warm_cache;
+#else
+    (void)known_warm_cache;
+#endif
     bool self_healed_once = false;
     double rdadvise_ms = 0.0;
     if (out_stage_ms)
@@ -134,17 +138,9 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
     (void)prechecked_e5_bundles;
 #endif
 #endif
-    if (!fast_warm && k_cnt > 0) {
-        const auto t_ra0 = Clock::now();
-        (void)e5rt::advise_stage_readahead(stage_paths[0]);
-        rdadvise_ms += ms_since(t_ra0);
-    }
+    // Synchronous F_RDADVISE across 1.17 GB weight.bin stalls cold iOS loads by ~1.02 s with zero macOS gain
+    // because ANECompilerService mmaps weight.bin directly under its global serial queue.
     for (size_t k = 0; k < k_cnt;) {
-        if (!fast_warm && k + 1 < k_cnt) {
-            const auto t_ra0 = Clock::now();
-            (void)e5rt::advise_stage_readahead(stage_paths[k + 1]);
-            rdadvise_ms += ms_since(t_ra0);
-        }
 #if TARGET_OS_IPHONE
         if (before_last_stage && !fired_before_last && k + 1 == k_cnt) {
             fired_before_last = true;
@@ -184,13 +180,10 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
             initial_fp = darwin_phys_footprint_bytes();
             any_stage_fp_jump = false;
 #endif
-            if (k_cnt > 0) {
-                const auto t_ra0 = Clock::now();
-                (void)e5rt::advise_stage_readahead(stage_paths[0]);
-                rdadvise_ms += ms_since(t_ra0);
-            }
             did_cold_compile = true;
+#if TARGET_OS_IPHONE
             fast_warm = false;
+#endif
             k = 0;
             continue;
         }
@@ -202,7 +195,9 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
             (*out_stage_ms)[k] = stage_ms;
         if (stage_ms >= kColdCompileThresholdMs) {
             did_cold_compile = true;
+#if TARGET_OS_IPHONE
             fast_warm = false;
+#endif
             malloc_zone_pressure_relief(nullptr, 0);
         }
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
@@ -239,7 +234,7 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
 }
 
 CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, int cap, int enc_hidden,
-                                    bool allow_parallel_warm = true, const char *function_name = nullptr,
+                                    bool allow_parallel_stages = true, const char *function_name = nullptr,
                                     size_t min_coherent_entries = 0, std::vector<double> *out_stage_ms = nullptr,
                                     double *out_rdadvise_ms = nullptr
 #if TARGET_OS_IPHONE
@@ -259,11 +254,11 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     chain.enc_hidden = enc_hidden;
     const size_t k_cnt = stage_paths.size();
     chain.stages.resize(k_cnt);
-    // For parallel warm E5 loads, overlap IOSurface backing allocation concurrently with LPT MLModel stage loads
+    // For parallel E5 loads, overlap IOSurface backing allocation concurrently with LPT MLModel stage loads
     // on the calling thread instead of serializing 3-4 IOSurface kernel allocations on the critical path ahead of aned.
     bool deferred_backing_alloc = false;
 
-    size_t max_parallel_stages = allow_parallel_warm ? k_cnt : 1;
+    size_t max_parallel_stages = allow_parallel_stages ? k_cnt : 1;
 #if TARGET_OS_IPHONE
     bool needs_vault_snapshot = false;
     const IosE5Env local_env = ios_env ? *ios_env : make_ios_e5_env();
@@ -278,8 +273,11 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     const bool e5_warm = cache_coherent && had_stamp;
     verify_cold_e5_storage_or_throw(stage_paths, e5_warm);
     const size_t avail_bytes = os_proc_available_memory();
-    if (allow_parallel_warm &&
-        e5rt::should_use_parallel_warm_load(e5_counts, min_entries, had_stamp, static_cast<uint64_t>(avail_bytes))) {
+    const bool par_ok = e5_warm
+                            ? e5rt::should_use_parallel_warm_load(e5_counts, min_entries, had_stamp,
+                                                                 static_cast<uint64_t>(avail_bytes))
+                            : e5rt::should_use_parallel_cold_load(k_cnt, static_cast<uint64_t>(avail_bytes));
+    if (allow_parallel_stages && par_ok) {
         max_parallel_stages = k_cnt;
     } else {
         max_parallel_stages = 1;
@@ -442,7 +440,10 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
             const size_t after_par_e5 =
                 (par_compiled_cold || !had_stamp) ? count_compiled_e5_bundles(local_env.os_ver) : e5_counts.e5_bundles;
             const uint64_t after_par_fp = darwin_phys_footprint_bytes();
-            if (e5rt::did_stage_fall_back_to_cpu(e5_counts.e5_bundles, after_par_e5, before_par_fp, after_par_fp)) {
+            const bool par_fp_jump =
+                (before_par_fp > 0 && after_par_fp > before_par_fp + e5rt::kCpuFallbackFootprintDeltaBytes);
+            if (e5rt::did_chain_fall_back_to_cpu(e5_counts.e5_bundles, after_par_e5, k_cnt, before_par_fp, after_par_fp,
+                                                 par_fp_jump)) {
                 std::fprintf(stderr,
                              "ane-dictate: cohere-coreml parallel warm load hit CPU fallback (e5 %zu->%zu); retrying "
                              "sequentially\n",
@@ -524,14 +525,11 @@ bool prewarm_cohere_stages(const std::vector<fs::path> &stage_paths, const char 
     (void)reset_if_incomplete;
 #endif
     bool prewarm_self_healed = false;
-    (void)e5rt::advise_stage_readahead(stage_paths[0]);
     for (size_t k = 0; k < k_cnt;) {
 #if TARGET_OS_IPHONE
         if (k > 0)
             sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/false, ios_env.os_ver, ios_env.vault_root);
 #endif
-        if (k + 1 < k_cnt)
-            (void)e5rt::advise_stage_readahead(stage_paths[k + 1]);
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
         const size_t stage_before_e5 = count_compiled_e5_bundles(ios_env.os_ver);
         const uint64_t stage_before_fp = darwin_phys_footprint_bytes();
@@ -575,7 +573,6 @@ bool prewarm_cohere_stages(const std::vector<fs::path> &stage_paths, const char 
             any_stage_fp_jump = false;
 #endif
 #endif
-            (void)e5rt::advise_stage_readahead(stage_paths[0]);
             k = 0;
             continue;
         }
@@ -1120,13 +1117,13 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         const bool prewarm_team = (avail_bytes >= (64ULL << 20));
         const bool parallel_warm = e5rt::should_use_parallel_warm_load(
             e5_counts, min_e5_entries, had_large_stamp, static_cast<uint64_t>(avail_bytes));
-        // Cold CDHash compilations (!large_e5_warm) and ultra-tight (< 12 MiB headroom) environments serialize ANE
-        // stage compilation strictly before mapping cpu_head.safetensors so ANECompilerService gets 100% uncontended
-        // NVMe bandwidth and cold appex prewarms stay below Jetsam. During a cold t112 load, skip cold t32 so the
-        // user can dictate on t112 immediately, and when avail_bytes >= 512 MiB overlap vocab + cpu_head + LaneTeam
-        // behind the final cold stage s_{K-1}. When E5BundleCache is warm (large_e5_warm), even 35 MiB SpeechWorker
-        // appex overlaps CohereVocab + clean-mmap CohereCpuHead (~1.6 MiB dirty) behind sequential 1-at-a-time aned
-        // XPC stage loading, while high-headroom .app overlaps 3-way LPT stage loading + LaneTeam.
+        const bool parallel_cold =
+            !large_e5_warm &&
+            e5rt::should_use_parallel_cold_load(paths.t112_stages.size(), static_cast<uint64_t>(avail_bytes));
+        // On high-headroom hosts (>= 1 GiB free RAM), dispatch cold stages concurrently so client-side MIL parsing
+        // and weight mmap overlap behind ANECompilerService's global serial queue (saving ~1.8-2 s and ~40 MB peak
+        // on macOS vs serial, and dropping synchronous F_RDADVISE's ~1.02 s iOS stall). Low-RAM appex workers
+        // remain strictly serialized stage-by-stage ahead of cpu_head.safetensors.
         if (!large_e5_warm || avail_bytes < (12ULL << 20)) {
             bool load_small_now = load_small;
             bool t32_skipped_cold = false;
@@ -1148,11 +1145,14 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             }
             const bool overlap_head = e5rt::should_overlap_head_on_cold_final_stage(
                 large_e5_warm, paths.t112_stages.size(), static_cast<uint64_t>(avail_bytes));
+            const HeadOverlapMode head_mode =
+                parallel_cold ? HeadOverlapMode::immediate
+                              : (overlap_head ? HeadOverlapMode::on_last_large_stage : HeadOverlapMode::none);
+            const char *const cold_mode = parallel_cold ? "parallel_cold" : "serial";
             OverlappedLoadResult loaded = load_chains_overlapped(
-                paths, enc_hidden, preloaded_voc, prewarm_team, /*allow_parallel_large=*/false, load_small_now,
-                overlap_head ? HeadOverlapMode::on_last_large_stage : HeadOverlapMode::none, fn_large, fn_small,
-                min_e5_entries, ios_env, prechecked_large, prechecked_small ? &*prechecked_small : nullptr,
-                /*record_t32_stages=*/true);
+                paths, enc_hidden, preloaded_voc, prewarm_team, /*allow_parallel_large=*/parallel_cold, load_small_now,
+                head_mode, fn_large, fn_small, min_e5_entries, ios_env, prechecked_large,
+                prechecked_small ? &*prechecked_small : nullptr, /*record_t32_stages=*/true);
             const double total_ms = ms_since(t_load_all0);
             const double s0 = loaded.t112_ms.size() > 0 ? loaded.t112_ms[0] : -1.0;
             const double s1 = loaded.t112_ms.size() > 1 ? loaded.t112_ms[1] : -1.0;
@@ -1164,9 +1164,9 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             const double fp_mb = -1.0;
 #endif
             Transcriber::LoadTiming lt{};
-            populate_load_timing_stages(lt, "serial", loaded.t112_ms);
+            populate_load_timing_stages(lt, cold_mode, loaded.t112_ms);
             lt.e5_warm = large_e5_warm;
-            lt.head_overlapped = overlap_head;
+            lt.head_overlapped = parallel_cold || overlap_head;
             lt.t32_skipped_cold = t32_skipped_cold;
             lt.e5_hk_ms = e5_hk_ms;
             lt.rdadvise_ms = loaded.rdadvise_ms;
@@ -1179,12 +1179,12 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
 
             char line[384];
             std::snprintf(line, sizeof(line),
-                          "SILBA_LOAD_TIMING mode=serial warm=%d load_small=%d t32_skipped_cold=%d overlap_head=%d "
+                          "SILBA_LOAD_TIMING mode=%s warm=%d load_small=%d t32_skipped_cold=%d overlap_head=%d "
                           "avail_mb=%.1f fp_mb=%.1f e5_hk_ms=%.1f rdadvise_ms=%.1f "
                           "t112_ms=%.1f [s0=%.1f s1=%.1f s2=%.1f] t32_ms=%.1f head_ms=%.1f total_ms=%.1f",
-                          large_e5_warm ? 1 : 0, load_small_now ? 1 : 0, t32_skipped_cold ? 1 : 0, overlap_head ? 1 : 0,
-                          avail_mb, fp_mb, e5_hk_ms, loaded.rdadvise_ms, loaded.t112_total_ms, s0, s1, s2,
-                          loaded.t32_total_ms, loaded.head_ms, total_ms);
+                          cold_mode, large_e5_warm ? 1 : 0, load_small_now ? 1 : 0, t32_skipped_cold ? 1 : 0,
+                          (parallel_cold || overlap_head) ? 1 : 0, avail_mb, fp_mb, e5_hk_ms, loaded.rdadvise_ms,
+                          loaded.t112_total_ms, s0, s1, s2, loaded.t32_total_ms, loaded.head_ms, total_ms);
             emit_ios_load_timing_log(line);
             return LoadedCohereCoreML{std::move(loaded.head), std::move(loaded.small), std::move(loaded.large), lt};
         }
@@ -1226,10 +1226,11 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
 
         return LoadedCohereCoreML{std::move(loaded.head), std::move(loaded.small), std::move(loaded.large), lt};
 #else
-        // Sequential CoreML stage load avoids 3-way E5 temporary heap spikes on macOS while still overlapping
-        // vocabulary + cpu_head.safetensors prefaulting + LaneTeam creation on a concurrent P-core.
+        // Reap crashed-PID compiler temp bundles on macOS (e.g. ~315 MiB leaked .tmp.<pid>_*.bundle) and dispatch
+        // stages concurrently so client-side MIL parsing/mmap overlap behind ANECompilerService's serial queue.
+        reap_dead_compiler_tmp_bundles(macos_app_e5_bundle_cache_root_dir(), macos_app_e5_bundle_cache_os_dir());
         OverlappedLoadResult loaded = load_chains_overlapped(
-            paths, enc_hidden, preloaded_voc, /*prewarm_team=*/true, /*allow_parallel_large=*/false, load_small,
+            paths, enc_hidden, preloaded_voc, /*prewarm_team=*/true, /*allow_parallel_large=*/true, load_small,
             HeadOverlapMode::immediate, fn_large, fn_small, min_e5_entries);
         bool any_cold_stage = false;
         for (const double sm : loaded.t112_ms) {
@@ -1337,6 +1338,9 @@ double prewarm_coreml_e5_cache(const std::string &model_dir, Precision precision
                             paths.multifunction);
         malloc_zone_pressure_relief(nullptr, 0);
         const char *const fn_large = paths.multifunction ? "t112" : nullptr;
+#if !TARGET_OS_IPHONE
+        reap_dead_compiler_tmp_bundles(macos_app_e5_bundle_cache_root_dir(), macos_app_e5_bundle_cache_os_dir());
+#endif
         yielded_early =
             prewarm_cohere_stages(paths.t112_stages, fn_large, paths.t112_stages.size(), /*reset_if_incomplete=*/true);
     }

@@ -4,6 +4,8 @@
 
 #import <Foundation/Foundation.h>
 #include <algorithm>
+#include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -11,16 +13,14 @@
 #include <os/log.h>
 #include <stdexcept>
 #include <sys/sysctl.h>
+#include <unistd.h>
 #if TARGET_OS_IPHONE
 #include <CommonCrypto/CommonDigest.h>
-#include <cerrno>
-#include <csignal>
 #include <mach-o/ldsyms.h>
 #include <mach-o/loader.h>
 #if !TARGET_OS_SIMULATOR
 #include <sys/statvfs.h>
 #endif
-#include <unistd.h>
 #endif
 
 namespace dictate::cohere::e5rt_platform {
@@ -43,6 +43,60 @@ uint64_t darwin_phys_footprint_bytes() noexcept {
     if (::task_info(::mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info), &count) != KERN_SUCCESS)
         return 0;
     return static_cast<uint64_t>(vm_info.phys_footprint);
+}
+
+bool is_dead_pid_compiler_tmp_bundle(std::string_view name) noexcept {
+    if (!e5rt::is_compiler_tmp_bundle_name(name))
+        return false;
+    const size_t pos = name.find(".tmp.");
+    if (pos == std::string_view::npos)
+        return false;
+    const std::string_view rest = name.substr(pos + 5);
+    size_t digits = 0;
+    long pid_val = 0;
+    while (digits < rest.size() && rest[digits] >= '0' && rest[digits] <= '9') {
+        pid_val = pid_val * 10 + long(rest[digits] - '0');
+        if (pid_val > 10000000L)
+            return false;
+        ++digits;
+    }
+    if (digits == 0 || pid_val <= 0)
+        return false;
+    if (pid_val == static_cast<long>(::getpid()))
+        return false;
+    return !(::kill(static_cast<pid_t>(pid_val), 0) == 0 || errno == EPERM);
+}
+
+void reap_dead_compiler_tmp_bundles(const fs::path &cache_root, const fs::path &os_dir) {
+    std::error_code ec;
+    if (!cache_root.empty() && fs::is_directory(cache_root, ec)) {
+        for (fs::directory_iterator it(cache_root, ec), end; !ec && it != end; it.increment(ec)) {
+            if (is_dead_pid_compiler_tmp_bundle(it->path().filename().string())) {
+                std::error_code rm_ec;
+                fs::remove_all(it->path(), rm_ec);
+            }
+        }
+    }
+    if (!os_dir.empty() && fs::is_directory(os_dir, ec)) {
+        for (fs::directory_iterator it(os_dir, ec), end; !ec && it != end; it.increment(ec)) {
+            if (!it->is_directory(ec))
+                continue;
+            const std::string hname = it->path().filename().string();
+            if (is_dead_pid_compiler_tmp_bundle(hname)) {
+                std::error_code rm_ec;
+                fs::remove_all(it->path(), rm_ec);
+                continue;
+            }
+            std::error_code sub_ec;
+            for (fs::directory_iterator sub_it(it->path(), sub_ec), sub_end; !sub_ec && sub_it != sub_end;
+                 sub_it.increment(sub_ec)) {
+                if (is_dead_pid_compiler_tmp_bundle(sub_it->path().filename().string())) {
+                    std::error_code rm_ec;
+                    fs::remove_all(sub_it->path(), rm_ec);
+                }
+            }
+        }
+    }
 }
 
 #if TARGET_OS_IPHONE
@@ -208,60 +262,6 @@ e5rt::E5CacheCounts count_e5_cache_entries(const std::string &os_ver) {
 size_t count_compiled_e5_bundles(const std::string &os_ver) { return count_e5_cache_entries(os_ver).e5_bundles; }
 #endif
 
-bool is_dead_pid_compiler_tmp_bundle(std::string_view name) noexcept {
-    if (!e5rt::is_compiler_tmp_bundle_name(name))
-        return false;
-    const size_t pos = name.find(".tmp.");
-    if (pos == std::string_view::npos)
-        return false;
-    const std::string_view rest = name.substr(pos + 5);
-    size_t digits = 0;
-    long pid_val = 0;
-    while (digits < rest.size() && rest[digits] >= '0' && rest[digits] <= '9') {
-        pid_val = pid_val * 10 + long(rest[digits] - '0');
-        if (pid_val > 10000000L)
-            return false;
-        ++digits;
-    }
-    if (digits == 0 || pid_val <= 0)
-        return false;
-    if (pid_val == static_cast<long>(::getpid()))
-        return false;
-    return !(::kill(static_cast<pid_t>(pid_val), 0) == 0 || errno == EPERM);
-}
-
-void reap_dead_compiler_tmp_bundles(const fs::path &cache_root, const fs::path &os_dir) {
-    std::error_code ec;
-    if (!cache_root.empty() && fs::is_directory(cache_root, ec)) {
-        for (fs::directory_iterator it(cache_root, ec), end; !ec && it != end; it.increment(ec)) {
-            if (is_dead_pid_compiler_tmp_bundle(it->path().filename().string())) {
-                std::error_code rm_ec;
-                fs::remove_all(it->path(), rm_ec);
-            }
-        }
-    }
-    if (!os_dir.empty() && fs::is_directory(os_dir, ec)) {
-        for (fs::directory_iterator it(os_dir, ec), end; !ec && it != end; it.increment(ec)) {
-            if (!it->is_directory(ec))
-                continue;
-            const std::string hname = it->path().filename().string();
-            if (is_dead_pid_compiler_tmp_bundle(hname)) {
-                std::error_code rm_ec;
-                fs::remove_all(it->path(), rm_ec);
-                continue;
-            }
-            std::error_code sub_ec;
-            for (fs::directory_iterator sub_it(it->path(), sub_ec), sub_end; !sub_ec && sub_it != sub_end;
-                 sub_it.increment(sub_ec)) {
-                if (is_dead_pid_compiler_tmp_bundle(sub_it->path().filename().string())) {
-                    std::error_code rm_ec;
-                    fs::remove_all(sub_it->path(), rm_ec);
-                }
-            }
-        }
-    }
-}
-
 void sanitize_and_restore_e5_cache(bool reset_if_incomplete, const std::string &os_ver, const fs::path &vault_root,
                                    size_t min_coherent_entries) {
     const fs::path cache_root = e5_bundle_cache_root_dir();
@@ -357,19 +357,26 @@ void emit_ios_load_timing_log(const char *line) noexcept {
     std::fflush(stdout);
 }
 #else
-fs::path macos_app_e5_bundle_cache_os_dir() {
+fs::path macos_app_e5_bundle_cache_root_dir() {
     NSString *bundle_id = NSBundle.mainBundle.bundleIdentifier;
     if (!bundle_id.length)
         return {};
     NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
     if (dirs.count == 0)
         return {};
+    return fs::path(dirs.firstObject.UTF8String) / bundle_id.UTF8String / "com.apple.e5rt.e5bundlecache";
+}
+
+fs::path macos_app_e5_bundle_cache_os_dir() {
+    const fs::path root = macos_app_e5_bundle_cache_root_dir();
+    if (root.empty())
+        return {};
     char buf[128]{};
     size_t sz = sizeof(buf) - 1;
     if (sysctlbyname("kern.osversion", buf, &sz, nullptr, 0) != 0 || sz == 0)
         return {};
     buf[sz] = '\0';
-    return fs::path(dirs.firstObject.UTF8String) / bundle_id.UTF8String / "com.apple.e5rt.e5bundlecache" / buf;
+    return root / buf;
 }
 
 bool has_prior_e5_artifacts_for_current_os() {

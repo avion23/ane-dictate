@@ -969,7 +969,6 @@ LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
     LogitSummary out = summarize_logits_chunk_neon(logits, n_vocab, 0);
     if (n_vocab <= 0 || !std::isfinite(out.best_logit))
         return out;
-    assert(out.best_id >= 0 && out.z_sum >= 1.0);
     if (out.best_id < 0 || !(out.z_sum >= 1.0))
         throw std::runtime_error("cohere: invalid logit summary");
     return out;
@@ -1029,7 +1028,6 @@ LogitSummary summarize_logits_chunked(const float *logits, int n_vocab, int chun
     }
     if (!merged.valid || !std::isfinite(merged.best_logit))
         return merged;
-    assert(merged.best_id >= 0 && merged.z_sum >= 1.0);
     if (merged.best_id < 0 || !(merged.z_sum >= 1.0))
         throw std::runtime_error("cohere: invalid logit summary");
     return merged;
