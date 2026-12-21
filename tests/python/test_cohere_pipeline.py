@@ -2419,8 +2419,14 @@ def test_matrix8_zero_materialization_vitality_and_l1_bitset_q4_lut_packer() -> 
     w_f16[0, 0] = np.float16(-0.0)
     w_f16[0, 1] = np.float16(+0.0)
     w_f16[32:, :] = np.float16(-0.25)
+    assert exporter._is_pre_palettized_q4(w_f16, group_size=32, n_centroids=16) is True
     store = exporter._PackedQ4Weights()
     store.set_packed("op0", w_f16, group_size=32, n_centroids=16)
+    lut_u, idx_u = store.unpack_lut_and_indices("op0")
+    for gi in range(2):
+        ref_lut, ref_idx = exporter._exact_q4_lut_fn(w_f16[gi * 32 : (gi + 1) * 32])
+        np.testing.assert_array_equal(lut_u[gi], ref_lut)
+        np.testing.assert_array_equal(idx_u[gi], ref_idx)
     roundtrip = store["op0"]
     np.testing.assert_array_equal(roundtrip, np.where(w_f16 == np.float16(0.0), np.float16(0.0), w_f16))
 

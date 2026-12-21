@@ -1398,7 +1398,15 @@ def export_cohere_bundle(
                     )
                     tmp_s = tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix=f"cohere_{stage_stem}_mf_"))
                     desc = ct.utils.MultiFunctionDescriptor()
-                    cached_luts: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
+                    cached_luts: dict[str, tuple[np.ndarray, np.ndarray]] | None = (
+                        {op: override_linear_ops.unpack_lut_and_indices(op) for op in stage_pre_pal_ops}
+                        if (
+                            precision == "q4"
+                            and stage_pre_pal_ops
+                            and isinstance(override_linear_ops, _PackedQ4Weights)
+                        )
+                        else None
+                    )
                     for b_idx, t_cap in enumerate(sorted_buckets):
                         print(
                             f"[cohere_coreml] Building shared-weight {stage_stem}:t{t_cap} L{l_lo}..L{l_hi - 1}...",
@@ -1492,6 +1500,7 @@ def export_cohere_bundle(
                 )
         else:
             job_meta: list[tuple[str, int, int, int, float, Path]] = []
+            cached_luts_by_stage: dict[int, dict[str, tuple[np.ndarray, np.ndarray]]] = {}
             with ExitStack() as tmp_stack:
                 for t_cap in buckets:
                     for s_idx, (l_lo, l_hi) in enumerate(stage_ranges):
@@ -1539,6 +1548,16 @@ def export_cohere_bundle(
                             f"[cohere_coreml] Compressing {stem} (precision={precision}, T={t_cap})...",
                             flush=True,
                         )
+                        stage_cached_luts = cached_luts_by_stage.get(s_idx)
+                        if (
+                            stage_cached_luts is None
+                            and precision == "q4"
+                            and stage_pre_pal_ops
+                            and isinstance(override_linear_ops, _PackedQ4Weights)
+                        ):
+                            stage_cached_luts = {
+                                op: override_linear_ops.unpack_lut_and_indices(op) for op in stage_pre_pal_ops
+                            }
                         compressed = compress_cohere_encoder(
                             fp16_model,
                             cfg,
@@ -1548,7 +1567,10 @@ def export_cohere_bundle(
                             q8_protected_ops=stage_q8_ops,
                             fp16_protected_ops=stage_fp16_ops,
                             pre_palettized_ops=stage_pre_pal_ops,
+                            cached_q4_luts=stage_cached_luts,
                         )
+                        if precision == "q4" and s_idx not in cached_luts_by_stage:
+                            cached_luts_by_stage[s_idx] = extract_compressed_q4_luts(compressed)
                         tmp_s = tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix=f"cohere_{stem}_"))
                         pkg_path = Path(tmp_s) / f"{stem}.mlpackage"
                         compressed.save(str(pkg_path))

@@ -45,12 +45,15 @@ def _expected_encoder_linear_ops(cfg: CohereConfig) -> frozenset[str]:
 
 def _is_pre_palettized_q4(w: np.ndarray, *, group_size: int = 32, n_centroids: int = 16) -> bool:
     """Returns True when every `group_size`-row block already has <= `n_centroids` unique FP16 values."""
-    arr = np.asarray(w, dtype=np.float32).reshape(w.shape[0], -1)
-    out_c = arr.shape[0]
+    raw = np.asarray(w)
+    if raw.ndim == 0:
+        return False
+    out_c = int(raw.shape[0])
     if out_c == 0 or (out_c % group_size) != 0:
         return False
     n_groups = out_c // group_size
-    grp = arr.astype(np.float16).reshape(n_groups, -1)
+    f16 = raw if raw.dtype == np.float16 else np.asarray(raw, dtype=np.float32).astype(np.float16)
+    grp = f16.reshape(n_groups, -1)
     if grp.shape[1] <= n_centroids:
         return True
     u = grp.view(np.uint16)
@@ -164,7 +167,8 @@ class _PackedQ4Weights(Mapping[str, np.ndarray]):
     def set_packed(self, op_name: str, w_f16: np.ndarray, *, group_size: int = 32, n_centroids: int = 16) -> None:
         self._entries[op_name] = _pack_q4_lut_tensor(w_f16, group_size=group_size, n_centroids=n_centroids)
 
-    def __getitem__(self, op_name: str) -> np.ndarray:
+    def unpack_lut_and_indices(self, op_name: str) -> tuple[np.ndarray, np.ndarray]:
+        """Returns `(lut_f16 [G, 16], idx_u8 [G, group_size * in_c])` directly for zero-scan CoreML replay."""
         lut_f16, packed_u4, shape, group_size = self._entries[op_name]
         out_c, in_c = shape
         n_groups = out_c // group_size
@@ -172,8 +176,12 @@ class _PackedQ4Weights(Mapping[str, np.ndarray]):
         unpacked = np.empty(packed_u4.size * 2, dtype=np.uint8)
         unpacked[0::2] = packed_u4 & np.uint8(0x0F)
         unpacked[1::2] = packed_u4 >> np.uint8(4)
-        idx = unpacked[:n_elems].reshape(n_groups, group_size * in_c)
-        g_idx = np.arange(n_groups)[:, None]
+        return lut_f16, np.ascontiguousarray(unpacked[:n_elems].reshape(n_groups, group_size * in_c))
+
+    def __getitem__(self, op_name: str) -> np.ndarray:
+        lut_f16, idx = self.unpack_lut_and_indices(op_name)
+        shape = self._entries[op_name][2]
+        g_idx = np.arange(lut_f16.shape[0])[:, None]
         return np.ascontiguousarray(lut_f16[g_idx, idx].reshape(shape))
 
     def __contains__(self, op_name: object) -> bool:
