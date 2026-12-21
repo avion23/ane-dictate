@@ -138,6 +138,17 @@ using namespace cohere;
 constexpr const char *kTag = "cohere-coreml";
 constexpr double kColdCompileThresholdMs = 1500.0;
 
+void log_e5_purge(const char *reason) noexcept {
+    const char *msg = (reason && reason[0] != '\0') ? reason : "CoreML load failure";
+    std::fprintf(stderr,
+                 "cohere-coreml: purged corrupted E5 cache after load failure; retrying cold ANE compile once (%s)\n",
+                 msg);
+    os_log_error(OS_LOG_DEFAULT,
+                 "cohere-coreml: purged corrupted E5 cache after load failure; retrying cold ANE compile once "
+                 "(%{public}s)",
+                 msg);
+}
+
 uint64_t darwin_phys_footprint_bytes() noexcept {
     task_vm_info_data_t vm_info{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -578,21 +589,6 @@ fs::path ensure_e5_vault_root_dir() {
     return root;
 }
 
-std::string stage_cache_fingerprint(const std::vector<fs::path> &stage_paths, const std::string &os_ver,
-                                    const char *function_name = nullptr) {
-    const std::string_view fn =
-        (function_name && function_name[0] != '\0') ? std::string_view(function_name) : std::string_view{};
-    return e5rt::stage_cache_fingerprint(stage_paths, os_ver, fn);
-}
-
-fs::path warm_stamp_path(const fs::path &vault_root, const std::string &fingerprint) {
-    return e5rt::warm_stamp_path(vault_root, fingerprint);
-}
-
-fs::path plan_cache_path(const fs::path &vault_root, const std::string &fingerprint, const std::string &bucket) {
-    return e5rt::plan_cache_path(vault_root, fingerprint, bucket);
-}
-
 e5rt::E5CacheCounts count_e5_cache_entries(const std::string &os_ver) {
     return e5rt::count_e5_cache_entries(e5_bundle_cache_os_dir(os_ver));
 }
@@ -686,14 +682,7 @@ void purge_e5_cache_vault_and_stamps_for_current_os(const std::string &os_ver, c
                                                     const char *reason) {
     const fs::path os_dir = e5_bundle_cache_os_dir(os_ver);
     (void)e5rt::purge_e5_cache_vault_and_stamps(os_dir, vault_root, os_ver);
-    const char *msg = (reason && reason[0] != '\0') ? reason : "CoreML load failure";
-    std::fprintf(stderr,
-                 "cohere-coreml: purged corrupted E5 cache after load failure; retrying cold ANE compile once (%s)\n",
-                 msg);
-    os_log_error(OS_LOG_DEFAULT,
-                 "cohere-coreml: purged corrupted E5 cache after load failure; retrying cold ANE compile once "
-                 "(%{public}s)",
-                 msg);
+    log_e5_purge(reason);
 }
 
 #if !TARGET_OS_SIMULATOR
@@ -707,8 +696,6 @@ uint64_t unreserved_caches_free_bytes() noexcept {
     const uint64_t block_sz = svfs.f_frsize ? static_cast<uint64_t>(svfs.f_frsize) : static_cast<uint64_t>(svfs.f_bsize);
     return static_cast<uint64_t>(svfs.f_bavail) * block_sz;
 }
-
-uint64_t current_phys_footprint_bytes() noexcept { return darwin_phys_footprint_bytes(); }
 
 [[noreturn]] void throw_ane_cpu_fallback_error() {
     const uint64_t avail = unreserved_caches_free_bytes();
@@ -834,16 +821,36 @@ bool has_prior_e5_artifacts_for_current_os() {
 void purge_e5_cache_vault_and_stamps_for_current_os(const char *reason) {
     const fs::path os_dir = macos_app_e5_bundle_cache_os_dir();
     (void)e5rt::purge_e5_cache_vault_and_stamps(os_dir);
-    const char *msg = (reason && reason[0] != '\0') ? reason : "CoreML load failure";
-    std::fprintf(stderr,
-                 "cohere-coreml: purged corrupted E5 cache after load failure; retrying cold ANE compile once (%s)\n",
-                 msg);
-    os_log_error(OS_LOG_DEFAULT,
-                 "cohere-coreml: purged corrupted E5 cache after load failure; retrying cold ANE compile once "
-                 "(%{public}s)",
-                 msg);
+    log_e5_purge(reason);
 }
 #endif
+
+// Checks prior E5 artifacts and, if a one-time cold retry is allowed, releases allocator pressure,
+// purges stale cache/vault/stamps, and verifies iOS cold storage headroom.
+bool begin_cold_retry_after_stage_failure(const std::vector<fs::path> &stage_paths, const char *reason,
+                                          bool allow_self_heal, bool already_retried
+#if TARGET_OS_IPHONE
+                                          ,
+                                          const std::string &os_ver, const fs::path &vault_root
+#endif
+) {
+#if TARGET_OS_IPHONE
+    const bool had_prior = has_prior_e5_artifacts_for_current_os(os_ver, vault_root);
+#else
+    const bool had_prior = has_prior_e5_artifacts_for_current_os();
+#endif
+    if (!e5rt::should_retry_cold_after_failure(allow_self_heal, already_retried, had_prior))
+        return false;
+    malloc_zone_pressure_relief(nullptr, 0);
+#if TARGET_OS_IPHONE
+    purge_e5_cache_vault_and_stamps_for_current_os(os_ver, vault_root, reason);
+    verify_cold_e5_storage_or_throw(stage_paths, false);
+#else
+    (void)stage_paths;
+    purge_e5_cache_vault_and_stamps_for_current_os(reason);
+#endif
+    return true;
+}
 
 #if TARGET_OS_IPHONE
 struct IosE5Env {
@@ -909,7 +916,7 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
 #if !TARGET_OS_SIMULATOR
     size_t initial_e5 =
         fast_warm ? k_cnt : (prechecked_e5_bundles ? *prechecked_e5_bundles : count_compiled_e5_bundles(os_ver));
-    uint64_t initial_fp = current_phys_footprint_bytes();
+    uint64_t initial_fp = darwin_phys_footprint_bytes();
     bool any_stage_fp_jump = false;
 #else
     (void)prechecked_e5_bundles;
@@ -932,7 +939,7 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
             before_last_stage(before_last_ctx);
         }
 #if !TARGET_OS_SIMULATOR
-        const uint64_t stage_before_fp = current_phys_footprint_bytes();
+        const uint64_t stage_before_fp = darwin_phys_footprint_bytes();
 #endif
 #endif
         double stage_ms = 0.0;
@@ -944,33 +951,26 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
                 stage_ms = ms_since(t0);
             }
         } catch (const std::exception &e) {
-#if TARGET_OS_IPHONE
-            const bool had_prior = has_prior_e5_artifacts_for_current_os(os_ver, vault_root);
-#else
-            const bool had_prior = has_prior_e5_artifacts_for_current_os();
-#endif
-            if (!e5rt::should_retry_cold_after_failure(allow_self_heal, self_healed_once, had_prior))
-                throw;
-            self_healed_once = true;
-            if (out_purged_e5)
-                *out_purged_e5 = true;
             @autoreleasepool {
                 chain.stages.assign(k_cnt, CohereStageUnit{});
                 chain.any_attn_mask = false;
             }
-            malloc_zone_pressure_relief(nullptr, 0);
+            if (!begin_cold_retry_after_stage_failure(stage_paths, e.what(), allow_self_heal, self_healed_once
+#if TARGET_OS_IPHONE
+                                                      ,
+                                                      os_ver, vault_root
+#endif
+                                                      ))
+                throw;
+            self_healed_once = true;
+            if (out_purged_e5)
+                *out_purged_e5 = true;
             if (out_stage_ms)
                 out_stage_ms->assign(k_cnt, 0.0);
-#if TARGET_OS_IPHONE
-            purge_e5_cache_vault_and_stamps_for_current_os(os_ver, vault_root, e.what());
-#if !TARGET_OS_SIMULATOR
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
             initial_e5 = 0;
-            initial_fp = current_phys_footprint_bytes();
+            initial_fp = darwin_phys_footprint_bytes();
             any_stage_fp_jump = false;
-#endif
-            verify_cold_e5_storage_or_throw(stage_paths, false);
-#else
-            purge_e5_cache_vault_and_stamps_for_current_os(e.what());
 #endif
             if (k_cnt > 0) {
                 const auto t_ra0 = Clock::now();
@@ -994,7 +994,7 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
             malloc_zone_pressure_relief(nullptr, 0);
         }
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
-        const uint64_t stage_loaded_fp = current_phys_footprint_bytes();
+        const uint64_t stage_loaded_fp = darwin_phys_footprint_bytes();
         if (stage_before_fp > 0 && stage_loaded_fp > stage_before_fp + e5rt::kCpuFallbackFootprintDeltaBytes)
             any_stage_fp_jump = true;
 #endif
@@ -1006,7 +1006,7 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
 #if !TARGET_OS_SIMULATOR
     if (!fast_warm) {
         const size_t final_e5 = count_compiled_e5_bundles(os_ver);
-        const uint64_t final_fp = current_phys_footprint_bytes();
+        const uint64_t final_fp = darwin_phys_footprint_bytes();
         if (e5rt::did_chain_fall_back_to_cpu(initial_e5, final_e5, k_cnt, initial_fp, final_fp, any_stage_fp_jump)) {
             @autoreleasepool {
                 chain.stages.clear();
@@ -1059,7 +1059,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     const std::string stamp_fp =
         prechecked ? prechecked->stamp_fp
                    : stage_cache_fingerprint_for_env(stage_paths, local_env, function_name);
-    const fs::path stamp_file = prechecked ? prechecked->stamp_file : warm_stamp_path(local_env.vault_root, stamp_fp);
+    const fs::path stamp_file = prechecked ? prechecked->stamp_file : e5rt::warm_stamp_path(local_env.vault_root, stamp_fp);
     bool had_stamp = prechecked ? prechecked->had_stamp : e5rt::has_warm_stamp(stamp_file, stamp_fp);
     const size_t min_entries = std::max(k_cnt, min_coherent_entries);
     const bool cache_coherent = e5rt::is_coherent_warm_cache(e5_counts, min_entries);
@@ -1098,7 +1098,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
 #endif
     } else {
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
-        const uint64_t before_par_fp = current_phys_footprint_bytes();
+        const uint64_t before_par_fp = darwin_phys_footprint_bytes();
 #endif
         if (out_stage_ms)
             out_stage_ms->assign(k_cnt, 0.0);
@@ -1191,13 +1191,6 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
         if (first_err) {
             for (size_t k = 0; k < k_cnt; ++k)
                 loaded_models[k] = nil;
-#if TARGET_OS_IPHONE
-            const bool had_prior = has_prior_e5_artifacts_for_current_os(local_env.os_ver, local_env.vault_root);
-#else
-            const bool had_prior = has_prior_e5_artifacts_for_current_os();
-#endif
-            if (!e5rt::should_retry_cold_after_failure(true, false, had_prior))
-                std::rethrow_exception(first_err);
             std::string first_what = "parallel stage load failed";
             try {
                 std::rethrow_exception(first_err);
@@ -1205,17 +1198,20 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
                 first_what = e.what();
             } catch (...) {
             }
-            malloc_zone_pressure_relief(nullptr, 0);
+            if (!begin_cold_retry_after_stage_failure(stage_paths, first_what.c_str(), true, false
 #if TARGET_OS_IPHONE
-            purge_e5_cache_vault_and_stamps_for_current_os(local_env.os_ver, local_env.vault_root, first_what.c_str());
+                                                      ,
+                                                      local_env.os_ver, local_env.vault_root
+#endif
+                                                      ))
+                std::rethrow_exception(first_err);
+#if TARGET_OS_IPHONE
             had_stamp = false;
-            verify_cold_e5_storage_or_throw(stage_paths, false);
             const size_t zero_e5 = 0;
             (void)load_stages_sequential(stage_paths, chain, function_name, /*known_warm_cache=*/false,
                                          /*allow_self_heal=*/false, nullptr, out_stage_ms, out_rdadvise_ms, &local_env,
                                          &zero_e5, nullptr, nullptr, &needs_vault_snapshot);
 #else
-            purge_e5_cache_vault_and_stamps_for_current_os(first_what.c_str());
             (void)load_stages_sequential(stage_paths, chain, function_name, /*known_warm_cache=*/false,
                                          /*allow_self_heal=*/false, nullptr, out_stage_ms, out_rdadvise_ms);
 #endif
@@ -1233,7 +1229,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
 #if !TARGET_OS_SIMULATOR
             const size_t after_par_e5 =
                 (par_compiled_cold || !had_stamp) ? count_compiled_e5_bundles(local_env.os_ver) : e5_counts.e5_bundles;
-            const uint64_t after_par_fp = current_phys_footprint_bytes();
+            const uint64_t after_par_fp = darwin_phys_footprint_bytes();
             if (e5rt::did_stage_fall_back_to_cpu(e5_counts.e5_bundles, after_par_e5, before_par_fp, after_par_fp)) {
                 std::fprintf(stderr,
                              "ane-dictate: cohere-coreml parallel warm load hit CPU fallback (e5 %zu->%zu); retrying "
@@ -1352,7 +1348,7 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         const IosE5Env ios_env = make_ios_e5_env();
         const std::string large_stamp_fp =
             stage_cache_fingerprint_for_env(paths.t112_stages, ios_env, fn_large);
-        const fs::path large_stamp_file = warm_stamp_path(ios_env.vault_root, large_stamp_fp);
+        const fs::path large_stamp_file = e5rt::warm_stamp_path(ios_env.vault_root, large_stamp_fp);
         const bool had_large_stamp = e5rt::has_warm_stamp(large_stamp_file, large_stamp_fp);
         e5rt::E5CacheCounts e5_counts = count_e5_cache_entries(ios_env.os_ver);
         const bool initial_coherent = e5rt::is_coherent_warm_cache(e5_counts, min_e5_entries);
@@ -1392,7 +1388,7 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             if (!large_e5_warm && load_small) {
                 const std::string small_stamp_fp =
                     stage_cache_fingerprint_for_env(paths.t32_stages, ios_env, fn_small);
-                const fs::path small_stamp_file = warm_stamp_path(ios_env.vault_root, small_stamp_fp);
+                const fs::path small_stamp_file = e5rt::warm_stamp_path(ios_env.vault_root, small_stamp_fp);
                 const bool had_small_stamp = e5rt::has_warm_stamp(small_stamp_file, small_stamp_fp);
                 const size_t min_dual_entries = min_e5_entries + paths.t32_stages.size();
                 if (e5rt::should_load_ios_small_bucket_on_cold_start(load_small, had_small_stamp, e5_counts,
@@ -1496,7 +1492,7 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             const double s2 = t112_ms.size() > 2 ? t112_ms[2] : -1.0;
             const double avail_mb = double(avail_bytes) / double(1ULL << 20);
 #if !TARGET_OS_SIMULATOR
-            const double fp_mb = double(current_phys_footprint_bytes()) / double(1ULL << 20);
+            const double fp_mb = double(darwin_phys_footprint_bytes()) / double(1ULL << 20);
 #else
             const double fp_mb = -1.0;
 #endif
@@ -1585,7 +1581,7 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         const double total_ms = ms_since(t_load_all0);
         const double avail_mb = double(avail_bytes) / double(1ULL << 20);
 #if !TARGET_OS_SIMULATOR
-        const double fp_mb = double(current_phys_footprint_bytes()) / double(1ULL << 20);
+        const double fp_mb = double(darwin_phys_footprint_bytes()) / double(1ULL << 20);
 #else
         const double fp_mb = -1.0;
 #endif
@@ -2198,7 +2194,7 @@ bool prewarm_cohere_stages(const std::vector<fs::path> &stage_paths, const char 
 #if TARGET_OS_IPHONE
     const IosE5Env ios_env = make_ios_e5_env();
     const std::string stamp_fp = stage_cache_fingerprint_for_env(stage_paths, ios_env, fn_name);
-    const fs::path stamp_file = warm_stamp_path(ios_env.vault_root, stamp_fp);
+    const fs::path stamp_file = e5rt::warm_stamp_path(ios_env.vault_root, stamp_fp);
     bool had_stamp = e5rt::has_warm_stamp(stamp_file, stamp_fp);
     e5rt::E5CacheCounts e5_counts = count_e5_cache_entries(ios_env.os_ver);
     if (had_stamp && e5rt::is_coherent_warm_cache(e5_counts, min_coherent_entries))
@@ -2211,7 +2207,7 @@ bool prewarm_cohere_stages(const std::vector<fs::path> &stage_paths, const char 
     verify_cold_e5_storage_or_throw(stage_paths, false);
 #if !TARGET_OS_SIMULATOR
     size_t initial_e5 = e5_counts.e5_bundles;
-    uint64_t initial_fp = current_phys_footprint_bytes();
+    uint64_t initial_fp = darwin_phys_footprint_bytes();
     uint64_t peak_stage_fp = initial_fp;
     bool any_stage_fp_jump = false;
 #endif
@@ -2230,7 +2226,7 @@ bool prewarm_cohere_stages(const std::vector<fs::path> &stage_paths, const char 
             (void)e5rt::advise_stage_readahead(stage_paths[k + 1]);
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
         const size_t stage_before_e5 = count_compiled_e5_bundles(ios_env.os_ver);
-        const uint64_t stage_before_fp = current_phys_footprint_bytes();
+        const uint64_t stage_before_fp = darwin_phys_footprint_bytes();
 #endif
         bool fell_back = false;
         bool did_cold_compile = false;
@@ -2242,7 +2238,7 @@ bool prewarm_cohere_stages(const std::vector<fs::path> &stage_paths, const char 
                 snapshot_e5_cache_to_vault(ios_env.os_ver, ios_env.vault_root);
 #if !TARGET_OS_SIMULATOR
                 const size_t stage_after_e5 = count_compiled_e5_bundles(ios_env.os_ver);
-                const uint64_t stage_loaded_fp = current_phys_footprint_bytes();
+                const uint64_t stage_loaded_fp = darwin_phys_footprint_bytes();
                 did_cold_compile = (stage_after_e5 > stage_before_e5);
                 fell_back = e5rt::did_stage_fall_back_to_cpu(stage_before_e5, stage_after_e5, stage_before_fp,
                                                              stage_loaded_fp);
@@ -2254,27 +2250,22 @@ bool prewarm_cohere_stages(const std::vector<fs::path> &stage_paths, const char 
                 model = nil;
             }
         } catch (const std::exception &e) {
+            if (!begin_cold_retry_after_stage_failure(stage_paths, e.what(), true, prewarm_self_healed
 #if TARGET_OS_IPHONE
-            const bool had_prior = has_prior_e5_artifacts_for_current_os(ios_env.os_ver, ios_env.vault_root);
-#else
-            const bool had_prior = has_prior_e5_artifacts_for_current_os();
+                                                      ,
+                                                      ios_env.os_ver, ios_env.vault_root
 #endif
-            if (!e5rt::should_retry_cold_after_failure(true, prewarm_self_healed, had_prior))
+                                                      ))
                 throw;
             prewarm_self_healed = true;
-            malloc_zone_pressure_relief(nullptr, 0);
 #if TARGET_OS_IPHONE
-            purge_e5_cache_vault_and_stamps_for_current_os(ios_env.os_ver, ios_env.vault_root, e.what());
             had_stamp = false;
 #if !TARGET_OS_SIMULATOR
             initial_e5 = 0;
-            initial_fp = current_phys_footprint_bytes();
+            initial_fp = darwin_phys_footprint_bytes();
             peak_stage_fp = initial_fp;
             any_stage_fp_jump = false;
 #endif
-            verify_cold_e5_storage_or_throw(stage_paths, false);
-#else
-            purge_e5_cache_vault_and_stamps_for_current_os(e.what());
 #endif
             (void)e5rt::advise_stage_readahead(stage_paths[0]);
             k = 0;
@@ -2344,8 +2335,9 @@ CoreMLPlanStats inspect_coreml_plan(const std::string &model_dir, Precision prec
     const char *const plan_fn = paths.multifunction ? (bucket == "encoder_t32" ? "t32" : "t112") : nullptr;
 #if TARGET_OS_IPHONE
     const IosE5Env ios_env = make_ios_e5_env();
-    const std::string plan_fp = stage_cache_fingerprint(stages, ios_env.os_ver, plan_fn);
-    const fs::path plan_file = plan_cache_path(ios_env.vault_root, plan_fp, bucket);
+    const std::string plan_fp =
+        e5rt::stage_cache_fingerprint(stages, ios_env.os_ver, plan_fn ? std::string_view(plan_fn) : std::string_view{});
+    const fs::path plan_file = e5rt::plan_cache_path(ios_env.vault_root, plan_fp, bucket);
     if (const auto cached = e5rt::read_cached_plan_stats(plan_file, plan_fp))
         return *cached;
     std::unordered_set<std::string> pre_plan_dirs;

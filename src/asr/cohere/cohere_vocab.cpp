@@ -1,6 +1,7 @@
 #include "asr/cohere/cohere_internal.hpp"
 
 #include "core/json.hpp"
+#include "core/types.hpp"
 #include "core/utf8.hpp"
 
 #include <algorithm>
@@ -79,54 +80,6 @@ void validate_cohere_vocab(const CohereVocab &v) {
             throw std::runtime_error("cohere: vocabulary piece at nospeech_id is not <|nospeech|>");
     }
 }
-
-template <typename Vec> inline size_t vec_capacity_bytes(const Vec &v) noexcept {
-    return v.capacity() * sizeof(typename Vec::value_type);
-}
-
-template <typename T> inline size_t vec_capacity_bytes(const SharedScratchVec<T> &v) noexcept {
-    return v.capacity_bytes();
-}
-
-template <typename Vec> inline void release_vector(Vec &v) noexcept { Vec().swap(v); }
-
-template <typename T> inline void release_vector(SharedScratchVec<T> &v) noexcept {
-    ScratchVec<uint8_t>().swap(v.raw);
-}
-
-template <typename ScratchT, typename Fn> inline void visit_decoder_scratch(ScratchT &sc, Fn &&fn) noexcept {
-    fn(sc.cross_k);
-    fn(sc.cross_v);
-    fn(sc.self_k);
-    fn(sc.self_v);
-    fn(sc.logits);
-    fn(sc.scores);
-    fn(sc.cross_scores);
-    fn(sc.cos_tab);
-    fn(sc.q_buf);
-    fn(sc.xp_buf);
-    fn(sc.pf_s);
-    fn(sc.pf_b8);
-    fn(sc.pf_x);
-    fn(sc.attn_cat);
-    fn(sc.pf_gu);
-    fn(sc.token_attn);
-    fn(sc.history);
-    fn(sc.gen_ids);
-    fn(sc.gen_probs);
-    fn(sc.gen_margins);
-    fn(sc.dp);
-    fn(sc.back);
-    fn(sc.onset_f);
-    fn(sc.frame_attn);
-    fn(sc.l0_prompt_x);
-    fn(sc.l0_prompt_k);
-    fn(sc.l0_prompt_v);
-    fn(sc.logit_tiles);
-}
-
-
-
 
 } // namespace dictate::cohere_detail
 
@@ -299,16 +252,8 @@ CohereVocab load_cohere_vocab(const std::string &json_path) {
 
 namespace {
 
-constexpr std::string_view trim_ascii_ws(std::string_view s) noexcept {
-    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
-        s.remove_prefix(1);
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
-        s.remove_suffix(1);
-    return s;
-}
-
 void add_replacement_entry(VocabConfig &cfg, std::string_view spoken, std::string_view canonical) {
-    const std::string_view rhs = trim_ascii_ws(canonical);
+    const std::string_view rhs = trim(canonical);
     auto pat = split_words(spoken);
     for (auto &tok : pat) {
         const std::string_view st = detail::stem(tok);
@@ -321,7 +266,7 @@ void add_replacement_entry(VocabConfig &cfg, std::string_view spoken, std::strin
 }
 
 void add_hotword_entry(VocabConfig &cfg, std::string_view phrase, float boost) {
-    const std::string_view clean = trim_ascii_ws(phrase);
+    const std::string_view clean = trim(phrase);
     if (clean.empty())
         return;
     if (!std::isfinite(boost) || boost < 0.f || boost > 20.f)
@@ -333,7 +278,7 @@ void add_hotword_entry(VocabConfig &cfg, std::string_view phrase, float boost) {
 
 VocabConfig parse_vocab_config(std::string_view content, std::string_view origin) {
     VocabConfig cfg{};
-    const std::string_view trimmed = trim_ascii_ws(content);
+    const std::string_view trimmed = trim(content);
     if (trimmed.empty())
         return cfg;
 
@@ -379,7 +324,7 @@ VocabConfig parse_vocab_config(std::string_view content, std::string_view origin
     size_t pos = 0;
     while (pos < content.size()) {
         const size_t eol = std::min(content.find('\n', pos), content.size());
-        std::string_view line = trim_ascii_ws(content.substr(pos, eol - pos));
+        std::string_view line = trim(content.substr(pos, eol - pos));
         pos = eol < content.size() ? (eol + 1) : content.size();
         if (line.empty() || line.front() == '#')
             continue;
@@ -388,7 +333,7 @@ VocabConfig parse_vocab_config(std::string_view content, std::string_view origin
             continue;
         }
         if (const size_t tab = line.rfind('\t'); tab != std::string_view::npos) {
-            const std::string_view rhs = trim_ascii_ws(line.substr(tab + 1));
+            const std::string_view rhs = trim(line.substr(tab + 1));
             if (!rhs.empty() && ((rhs.front() >= '0' && rhs.front() <= '9') || rhs.front() == '.')) {
                 JsonReader num_reader(rhs, origin);
                 const float b = float(num_reader.read_double());
@@ -427,7 +372,7 @@ std::vector<int> CohereHotwordTrie::encode_phrase(std::string_view phrase, const
         return {};
     std::string normalized;
     for (const auto &w : words) {
-        const std::string_view clean = trim_ascii_ws(w);
+        const std::string_view clean = trim(w);
         if (!clean.empty()) {
             normalized.push_back(' ');
             normalized.append(clean);

@@ -14,18 +14,28 @@ def rmsnorm(x: np.ndarray, weight: np.ndarray, eps: float = 2.44140625e-10) -> n
     return (x64 * inv_rms * w64).astype(np.float32)
 
 
+def rope_cos_sin_1d(
+    t_len: int,
+    head_dim: int,
+    *,
+    theta: float = 10000.0,
+    offset: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Computes FP64 `(cos, sin)` tables of shape `[t_len, head_dim // 2]` for 1D RoPE."""
+    if head_dim % 2 != 0:
+        raise ValueError(f"RoPE head_dim must be even, got {head_dim}")
+    inv_freq = theta ** (-np.arange(0, head_dim, 2, dtype=np.float64) / float(head_dim))
+    positions = np.arange(offset, offset + t_len, dtype=np.float64)
+    angles = positions[:, None] * inv_freq[None, :]
+    return np.cos(angles), np.sin(angles)
+
+
 def apply_rope_1d(x: np.ndarray, *, theta: float = 10000.0, offset: int = 0) -> np.ndarray:
     """Applies 1D Rotary Position Embedding to `[..., T, head_dim]` with planar half-split pairs `(x_i, x_{i+D/2})`."""
     arr = np.asarray(x, dtype=np.float64)
     t_len, head_dim = arr.shape[-2], arr.shape[-1]
-    if head_dim % 2 != 0:
-        raise ValueError(f"RoPE head_dim must be even, got {head_dim}")
+    cos, sin = rope_cos_sin_1d(t_len, head_dim, theta=theta, offset=offset)
     half = head_dim // 2
-    inv_freq = theta ** (-np.arange(0, head_dim, 2, dtype=np.float64) / float(head_dim))
-    positions = np.arange(offset, offset + t_len, dtype=np.float64)
-    angles = positions[:, None] * inv_freq[None, :]
-    cos = np.cos(angles)
-    sin = np.sin(angles)
     x1 = arr[..., :half]
     x2 = arr[..., half:]
     out = np.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=-1)

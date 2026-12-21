@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 
 import numpy as np
@@ -482,6 +483,90 @@ def psd_gram_factor(moment: np.ndarray, *, rel_neg_tol: float = 1e-6) -> np.ndar
     return np.sqrt(float(dim)) * chol.T
 
 
+@dataclass(frozen=True)
+class AneEncoderGaugeContext:
+    """Shared ANE RMSNorm exponent gauge, residual scales, and FP16-rounded RoPE tables for encoder calibration."""
+
+    res_scale: float
+    lifted_eps: float
+    eps_f16: float
+    guarded: bool
+    inv_swiglu_gauge: np.float32
+    inv_pw2_gauge: np.float32
+    ff_res_scale: float
+    ff_down_weight_scale: float
+    att_res_scale: float
+    conv_res_scale: float
+    pw2_weight_scale: float
+    inv_sqrt_d: float
+    cos_tab_f32: np.ndarray
+    sin_tab_f32: np.ndarray
+    half_d: int
+
+    def apply_rope_f16(self, xh: np.ndarray, t_len: int) -> np.ndarray:
+        xh_f16 = _checked_f16(xh, "qk_rmsnorm").astype(np.float32)
+        c = self.cos_tab_f32[:, :t_len, :]
+        s = self.sin_tab_f32[:, :t_len, :]
+        x1 = xh_f16[:, :, : self.half_d]
+        x2 = xh_f16[:, :, self.half_d :]
+        r1 = _checked_f16(x1 * c - x2 * s, "rope_r1").astype(np.float32)
+        r2 = _checked_f16(x2 * c + x1 * s, "rope_r2").astype(np.float32)
+        return np.concatenate([r1, r2], axis=-1)
+
+
+def build_ane_encoder_gauge_context(
+    cfg: CohereConfig,
+    max_t: int,
+    *,
+    use_peak_guard: bool | None = None,
+) -> AneEncoderGaugeContext:
+    """Constructs the shared ANE gauge and RoPE context matching exported encoder MIL ops."""
+    res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
+    eps_f16 = float(np.float16(max(lifted_eps, 9.536743e-7)))
+    guarded = (cfg.enc_layers >= 48) if use_peak_guard is None else bool(use_peak_guard)
+    ff_res_scale = float(cfg.ffn_residual_scale) * float(res_scale)
+    att_res_scale = float(res_scale)
+    conv_res_scale = float(res_scale)
+    cos_full_f16, sin_full_f16 = rope_cos_sin_tables(max_t, cfg.enc_head_dim, cfg.rope_theta)
+    return AneEncoderGaugeContext(
+        res_scale=res_scale,
+        lifted_eps=lifted_eps,
+        eps_f16=eps_f16,
+        guarded=guarded,
+        inv_swiglu_gauge=np.float32(1.0 / SWIGLU_DOWN_GAUGE),
+        inv_pw2_gauge=np.float32(1.0 / PW2_DOWN_GAUGE),
+        ff_res_scale=ff_res_scale,
+        ff_down_weight_scale=ff_res_scale * float(SWIGLU_DOWN_GAUGE),
+        att_res_scale=att_res_scale,
+        conv_res_scale=conv_res_scale,
+        pw2_weight_scale=conv_res_scale * float(PW2_DOWN_GAUGE),
+        inv_sqrt_d=float(np.float16(1.0 / math.sqrt(cfg.enc_head_dim))),
+        cos_tab_f32=cos_full_f16[0, 0].T[None, :, :].astype(np.float32),
+        sin_tab_f32=sin_full_f16[0, 0].T[None, :, :].astype(np.float32),
+        half_d=cfg.enc_head_dim // 2,
+    )
+
+
+def validate_encoder_hidden_clips(
+    initial_hidden_states: Sequence[np.ndarray],
+    enc_hidden: int,
+    *,
+    require_finite: bool = False,
+) -> list[np.ndarray]:
+    """Validates and FP16-checks encoder calibration clip arrays `[T, enc_hidden]`."""
+    h_clips: list[np.ndarray] = []
+    for idx, h in enumerate(initial_hidden_states):
+        arr = np.asarray(h, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] != enc_hidden:
+            raise ValueError(
+                f"initial_hidden_states[{idx}] shape {arr.shape} incompatible with enc_hidden={enc_hidden}"
+            )
+        if require_finite and not np.all(np.isfinite(arr)):
+            raise ValueError(f"initial_hidden_states[{idx}] contains non-finite activations")
+        h_clips.append(_checked_f16(arr, "encoder input").astype(np.float32))
+    return h_clips
+
+
 def profile_cohere_pw2_fp8_scales(
     weights: Mapping[str, np.ndarray],
     cfg: CohereConfig,
@@ -499,44 +584,24 @@ def profile_cohere_pw2_fp8_scales(
     if not (0 <= l_lo <= l_hi <= cfg.enc_layers):
         raise ValueError(f"Invalid layer range [{l_lo}, {l_hi}) for enc_layers={cfg.enc_layers}")
 
-    h_clips: list[np.ndarray] = []
-    for idx, h in enumerate(initial_hidden_states):
-        arr = np.asarray(h, dtype=np.float32)
-        if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] != cfg.enc_hidden:
-            raise ValueError(
-                f"initial_hidden_states[{idx}] shape {arr.shape} incompatible with enc_hidden={cfg.enc_hidden}"
-            )
-        h_clips.append(_checked_f16(arr, "encoder input").astype(np.float32))
-
-    res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
-    eps_f16 = float(np.float16(max(lifted_eps, 9.536743e-7)))
-    guarded = (cfg.enc_layers >= 48) if use_peak_guard is None else bool(use_peak_guard)
-    inv_swiglu_gauge = np.float32(1.0 / SWIGLU_DOWN_GAUGE)
-    inv_pw2_gauge = np.float32(1.0 / PW2_DOWN_GAUGE)
-    ff_res_scale = float(cfg.ffn_residual_scale) * float(res_scale)
-    ff_down_weight_scale = ff_res_scale * float(SWIGLU_DOWN_GAUGE)
-    att_res_scale = float(res_scale)
-    conv_res_scale = float(res_scale)
-    pw2_weight_scale = conv_res_scale * float(PW2_DOWN_GAUGE)
-    inv_sqrt_d = float(np.float16(1.0 / math.sqrt(cfg.enc_head_dim)))
+    h_clips = validate_encoder_hidden_clips(initial_hidden_states, cfg.enc_hidden)
     max_t = max(int(hc.shape[0]) for hc in h_clips)
-    cos_full_f16, sin_full_f16 = rope_cos_sin_tables(max_t, cfg.enc_head_dim, cfg.rope_theta)
-    cos_tab_f32 = cos_full_f16[0, 0].T[None, :, :].astype(np.float32)
-    sin_tab_f32 = sin_full_f16[0, 0].T[None, :, :].astype(np.float32)
-    half_d = cfg.enc_head_dim // 2
+    gctx = build_ane_encoder_gauge_context(cfg, max_t, use_peak_guard=use_peak_guard)
+    eps_f16 = gctx.eps_f16
+    guarded = gctx.guarded
+    inv_swiglu_gauge = gctx.inv_swiglu_gauge
+    inv_pw2_gauge = gctx.inv_pw2_gauge
+    ff_res_scale = gctx.ff_res_scale
+    ff_down_weight_scale = gctx.ff_down_weight_scale
+    att_res_scale = gctx.att_res_scale
+    conv_res_scale = gctx.conv_res_scale
+    pw2_weight_scale = gctx.pw2_weight_scale
+    inv_sqrt_d = gctx.inv_sqrt_d
+    _rope = gctx.apply_rope_f16
 
     def _lin(x: np.ndarray, w: np.ndarray, b: np.ndarray | None) -> np.ndarray:
         y = x.astype(np.float32) @ w.astype(np.float32).T
         return y if b is None else (y + b.astype(np.float32)[None, :])
-
-    def _rope(xh: np.ndarray, t_len: int) -> np.ndarray:
-        xh_f16 = _checked_f16(xh, "qk_rmsnorm").astype(np.float32)
-        c = cos_tab_f32[:, :t_len, :]
-        s = sin_tab_f32[:, :t_len, :]
-        x1, x2 = xh_f16[:, :, :half_d], xh_f16[:, :, half_d:]
-        r1 = _checked_f16(x1 * c - x2 * s, "rope_r1").astype(np.float32)
-        r2 = _checked_f16(x2 * c + x1 * s, "rope_r2").astype(np.float32)
-        return np.concatenate([r1, r2], axis=-1)
 
     clip_bounds: list[tuple[int, int]] = []
     _cur = 0

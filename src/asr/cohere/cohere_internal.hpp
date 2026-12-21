@@ -53,6 +53,51 @@ constexpr bool is_word_space_byte(char ch) noexcept {
     return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
 }
 
+template <typename Vec> inline size_t vec_capacity_bytes(const Vec &v) noexcept {
+    return v.capacity() * sizeof(typename Vec::value_type);
+}
+
+template <typename T> inline size_t vec_capacity_bytes(const SharedScratchVec<T> &v) noexcept {
+    return v.capacity_bytes();
+}
+
+template <typename Vec> inline void release_vector(Vec &v) noexcept { Vec().swap(v); }
+
+template <typename T> inline void release_vector(SharedScratchVec<T> &v) noexcept {
+    ScratchVec<uint8_t>().swap(v.raw);
+}
+
+template <typename ScratchT, typename Fn> inline void visit_decoder_scratch(ScratchT &sc, Fn &&fn) noexcept {
+    fn(sc.cross_k);
+    fn(sc.cross_v);
+    fn(sc.self_k);
+    fn(sc.self_v);
+    fn(sc.logits);
+    fn(sc.scores);
+    fn(sc.cross_scores);
+    fn(sc.cos_tab);
+    fn(sc.q_buf);
+    fn(sc.xp_buf);
+    fn(sc.pf_s);
+    fn(sc.pf_b8);
+    fn(sc.pf_x);
+    fn(sc.attn_cat);
+    fn(sc.pf_gu);
+    fn(sc.token_attn);
+    fn(sc.history);
+    fn(sc.gen_ids);
+    fn(sc.gen_probs);
+    fn(sc.gen_margins);
+    fn(sc.dp);
+    fn(sc.back);
+    fn(sc.onset_f);
+    fn(sc.frame_attn);
+    fn(sc.l0_prompt_x);
+    fn(sc.l0_prompt_k);
+    fn(sc.l0_prompt_v);
+    fn(sc.logit_tiles);
+}
+
 template <typename Fn> void parallel_for_heads(simd::LaneTeam &team, int n_heads, bool enable_parallel, Fn &&fn) {
     if (enable_parallel && team.lanes() > 1 && n_heads > 1) {
         struct HeadJob {

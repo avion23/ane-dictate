@@ -14,14 +14,6 @@ constexpr bool is_horizontal_space(char c) noexcept {
     return c == ' ' || c == '\t';
 }
 
-constexpr bool is_ascii_letter(unsigned char c) noexcept {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-
-
-
-
-
 constexpr bool is_closing_wrapper_cp(uint32_t cp) noexcept {
     return cp == '"' || cp == '\'' || cp == ')' || cp == ']' || cp == '}' ||
            cp == 0x00ABu || cp == 0x00BBu ||

@@ -384,6 +384,7 @@ class LiveStream {
     bool recover_anchor(const float *window, size_t window_len, const std::vector<Word> &timed);
     void record_mid_speech_cut_guard() noexcept;
     void clear_cut_echo_guard() noexcept;
+    void reset_finish_state(const std::string &typed);
     void absorb_cut_boundary_echo(const std::vector<Word> &timed);
     bool rest_quiet(const float *window, size_t window_len) const;
     bool unheard_quiet(const float *window, size_t window_len) const;

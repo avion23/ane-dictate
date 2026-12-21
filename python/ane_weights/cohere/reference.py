@@ -19,7 +19,15 @@ from pathlib import Path
 
 import numpy as np
 
-from ane_weights.cohere.model import _conv2d_3x3_s2_pad1, _silu_f64, apply_rope_1d, fold_depthwise_bn, rmsnorm, swiglu
+from ane_weights.cohere.model import (
+    _conv2d_3x3_s2_pad1,
+    _silu_f64,
+    apply_rope_1d,
+    fold_depthwise_bn,
+    rmsnorm,
+    rope_cos_sin_1d,
+    swiglu,
+)
 from ane_weights.cohere.spec import CohereConfig, PromptSpec, TranscriptMode
 from ane_weights.interp.protocol import ActivationPatch, DecoderSpec, SubblockCotangents
 from ane_weights.safetensors_io import (
@@ -92,14 +100,8 @@ def _apply_rope_1d_typed(
         return apply_rope_1d(x, theta=theta, offset=offset)
     arr = np.asarray(x, dtype=np.float64)
     t_len, head_dim = arr.shape[-2], arr.shape[-1]
-    if head_dim % 2 != 0:
-        raise ValueError(f"RoPE head_dim must be even, got {head_dim}")
+    cos, sin = rope_cos_sin_1d(t_len, head_dim, theta=theta, offset=offset)
     half = head_dim // 2
-    inv_freq = theta ** (-np.arange(0, head_dim, 2, dtype=np.float64) / float(head_dim))
-    positions = np.arange(offset, offset + t_len, dtype=np.float64)
-    angles = positions[:, None] * inv_freq[None, :]
-    cos = np.cos(angles)
-    sin = np.sin(angles)
     x1 = arr[..., :half]
     x2 = arr[..., half:]
     return np.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=-1).astype(out_dtype)
@@ -132,14 +134,8 @@ def apply_rope_1d_vjp(grad_out: np.ndarray, *, theta: float = 10000.0, offset: i
     if g64.ndim < 2:
         raise ValueError(f"apply_rope_1d_vjp requires >=2D [..., T, D], got {g64.shape}")
     t_len, head_dim = g64.shape[-2], g64.shape[-1]
-    if head_dim % 2 != 0:
-        raise ValueError(f"RoPE head_dim must be even, got {head_dim}")
+    cos, sin = rope_cos_sin_1d(t_len, head_dim, theta=theta, offset=offset)
     half = head_dim // 2
-    inv_freq = theta ** (-np.arange(0, head_dim, 2, dtype=np.float64) / float(head_dim))
-    positions = np.arange(offset, offset + t_len, dtype=np.float64)
-    angles = positions[:, None] * inv_freq[None, :]
-    cos = np.cos(angles)
-    sin = np.sin(angles)
     g1 = g64[..., :half]
     g2 = g64[..., half:]
     return np.concatenate([g1 * cos + g2 * sin, g2 * cos - g1 * sin], axis=-1)

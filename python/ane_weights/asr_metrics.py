@@ -222,10 +222,11 @@ _KEEP_OPEN_ASR_MARKS: frozenset[str] = frozenset({"\u3099", "\u309a"})
 
 
 _ASCII_WORD_RE = re.compile(r"[A-Za-z0-9']+")
-_WORD_CHAR_OK_CACHE: dict[str, bool] = {
-    chr(c): (chr(c) == "'" or unicodedata.category(chr(c))[0] in ("L", "M", "N"))
-    for c in range(256)
-}
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_word_char(ch: str) -> bool:
+    return ch == "'" or unicodedata.category(ch)[0] in ("L", "M", "N")
 
 
 def _extract_word_tokens(text: str, *, strip_edge_apostrophe: bool = True) -> list[str]:
@@ -237,15 +238,8 @@ def _extract_word_tokens(text: str, *, strip_edge_apostrophe: bool = True) -> li
         return [t for tok in raw if (t := tok.strip("'"))]
     tokens: list[str] = []
     buf: list[str] = []
-    cache = _WORD_CHAR_OK_CACHE
-    cat_fn = unicodedata.category
     for ch in text:
-        ok = cache.get(ch)
-        if ok is None:
-            ok = cat_fn(ch)[0] in ("L", "M", "N")
-            if len(cache) < 4096:
-                cache[ch] = ok
-        if ok:
+        if _is_word_char(ch):
             buf.append(ch)
         elif buf:
             tok = "".join(buf)

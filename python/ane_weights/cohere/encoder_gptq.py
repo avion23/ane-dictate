@@ -26,8 +26,9 @@ from ane_weights.cohere.quant_pack import (
     _sigmoid_np,
     _silu_np,
     _simulate_q8_per_channel,
+    build_ane_encoder_gauge_context,
     cohere_ane_rmsnorm,
-    rope_cos_sin_tables,
+    validate_encoder_hidden_clips,
 )
 from ane_weights.cohere.spec import (
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
@@ -36,7 +37,6 @@ from ane_weights.cohere.spec import (
     SWIGLU_DOWN_GAUGE,
     CohereConfig,
     PrecisionTier,
-    ane_rmsnorm_exponent_gauge,
     cohere_ane_residual_scale,
     qk_subnormal_lift_scale,
     resolve_encoder_op_fp8_scales,
@@ -542,21 +542,13 @@ def run_sequential_cohere_gptq_w4(
     else:
         res_chan_w = np.ones(cfg.enc_hidden, dtype=np.float64)
 
-    h_clips: list[np.ndarray] = []
+    h_clips = validate_encoder_hidden_clips(initial_hidden_states, cfg.enc_hidden, require_finite=True)
     c_priors: list[float] = []
     total_frames = 0
-    for idx, h in enumerate(initial_hidden_states):
-        arr = np.asarray(h, dtype=np.float32)
-        if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] != cfg.enc_hidden:
-            raise ValueError(
-                f"initial_hidden_states[{idx}] shape {arr.shape} incompatible with enc_hidden={cfg.enc_hidden}"
-            )
-        if not np.all(np.isfinite(arr)):
-            raise ValueError(f"initial_hidden_states[{idx}] contains non-finite activations")
+    for idx, arr in enumerate(h_clips):
         pw = 1.0 if clip_weights is None else float(clip_weights[idx])
         if not (math.isfinite(pw) and pw > 0.0):
             raise ValueError(f"clip_weights[{idx}] must be finite and > 0, got {pw}")
-        h_clips.append(_checked_f16(arr, "encoder input").astype(np.float32))
         c_priors.append(pw)
         total_frames += int(arr.shape[0])
 
@@ -589,32 +581,20 @@ def run_sequential_cohere_gptq_w4(
         )
         validate_encoder_op_precision_tiers(op_tiers, resolved_fp8, precision="q4")
 
-    res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
-    eps_f16 = float(np.float16(max(lifted_eps, 9.536743e-7)))
-    guarded = (cfg.enc_layers >= 48) if use_peak_guard is None else bool(use_peak_guard)
-    inv_swiglu_gauge = np.float32(1.0 / SWIGLU_DOWN_GAUGE)
-    inv_pw2_gauge = np.float32(1.0 / PW2_DOWN_GAUGE)
-    ff_res_scale = float(cfg.ffn_residual_scale) * float(res_scale)
-    ff_down_weight_scale = ff_res_scale * float(SWIGLU_DOWN_GAUGE)
-    att_res_scale = float(res_scale)
-    conv_res_scale = float(res_scale)
-    pw2_weight_scale = conv_res_scale * float(PW2_DOWN_GAUGE)
-    inv_sqrt_d = float(np.float16(1.0 / math.sqrt(cfg.enc_head_dim)))
     max_t = max(int(hc.shape[0]) for hc in h_clips)
-    cos_full_f16, sin_full_f16 = rope_cos_sin_tables(max_t, cfg.enc_head_dim, cfg.rope_theta)
-    cos_tab_f32 = cos_full_f16[0, 0].T[None, :, :].astype(np.float32)
-    sin_tab_f32 = sin_full_f16[0, 0].T[None, :, :].astype(np.float32)
-    half_d = cfg.enc_head_dim // 2
-
-    def _ane_rope_f16(xh: np.ndarray, t_len: int) -> np.ndarray:
-        xh_f16 = _checked_f16(xh, "qk_rmsnorm").astype(np.float32)
-        c = cos_tab_f32[:, :t_len, :]
-        s = sin_tab_f32[:, :t_len, :]
-        x1 = xh_f16[:, :, :half_d]
-        x2 = xh_f16[:, :, half_d:]
-        r1 = _checked_f16(x1 * c - x2 * s, "rope_r1").astype(np.float32)
-        r2 = _checked_f16(x2 * c + x1 * s, "rope_r2").astype(np.float32)
-        return np.concatenate([r1, r2], axis=-1)
+    gctx = build_ane_encoder_gauge_context(cfg, max_t, use_peak_guard=use_peak_guard)
+    res_scale = gctx.res_scale
+    eps_f16 = gctx.eps_f16
+    guarded = gctx.guarded
+    inv_swiglu_gauge = gctx.inv_swiglu_gauge
+    inv_pw2_gauge = gctx.inv_pw2_gauge
+    ff_res_scale = gctx.ff_res_scale
+    ff_down_weight_scale = gctx.ff_down_weight_scale
+    att_res_scale = gctx.att_res_scale
+    conv_res_scale = gctx.conv_res_scale
+    pw2_weight_scale = gctx.pw2_weight_scale
+    inv_sqrt_d = gctx.inv_sqrt_d
+    _ane_rope_f16 = gctx.apply_rope_f16
 
     override_linear_ops = _PackedQ4Weights()
     override_biases: dict[str, np.ndarray] = {}

@@ -25,6 +25,7 @@ from ane_weights.interp.attribution import (
     LayerTrajectory,
     StepTrace,
     _call_decoder_vjp,
+    format_trace_summary,
 )
 from ane_weights.interp.attribution import (
     compute_component_attributions as _interp_compute_component_attributions,
@@ -38,7 +39,6 @@ from ane_weights.interp.protocol import (
     SubblockCotangents,
     argmax_excluding_set,
     kl_divergence_from_logits_f64,
-    log_softmax_f64,
 )
 
 
@@ -149,14 +149,6 @@ def _as_adapter(model: CohereReferenceProtocol | AsrDecoderAdapter | Any) -> Asr
 def rmsnorm_vjp_local(x: np.ndarray, weight: np.ndarray, grad_out: np.ndarray, eps: float) -> np.ndarray:
     """Exact analytical FP64 VJP of `y = RMSNorm(x; weight, eps)` delegating to `reference.rmsnorm_vjp`."""
     return rmsnorm_vjp(x, weight, grad_out, eps)
-
-
-def _log_softmax(logits: np.ndarray) -> np.ndarray:
-    return log_softmax_f64(logits)
-
-
-def _argmax_excluding_set(logits: np.ndarray, excluded: frozenset[int]) -> int:
-    return argmax_excluding_set(logits, excluded)
 
 
 def _silence_token_ids(tokenizer: TokenizerProtocol) -> frozenset[int]:
@@ -409,29 +401,7 @@ class TranscriptionTraceReport:
         }
 
     def format_summary(self) -> str:
-        lines = [
-            f"Transcription: {self.text!r} ({len(self.generated_ids)} tokens, prompt_len={self.prompt_len})",
-            f"Telescoping max |err|: {self.telescoping_max_abs_err:.3e} | CTC tokens: {len(self.ctc_tokens)}"
-            + ("" if self.mean_boundary_prob is None else f" | Mean boundary prob: {self.mean_boundary_prob:.4f}"),
-        ]
-        for step in self.steps:
-            top_pos = sorted(step.attributions, key=lambda a: a.jdla, reverse=True)[:3]
-            top_str = ", ".join(
-                f"{a.kind}:L{a.layer}" + (f"H{a.head}" if a.head >= 0 else "") + f"={a.jdla:+.3f}"
-                for a in top_pos
-            )
-            vjp_note = ""
-            if step.encoder_frame_vjp_norm:
-                peak_f = int(np.argmax(step.encoder_frame_vjp_norm))
-                peak_v = step.encoder_frame_vjp_norm[peak_f]
-                vjp_note = f" | peak_vjp=f{peak_f}({peak_v:.3f})"
-            lines.append(
-                f"  step {step.step_idx} (pos {step.pos}): {step.predicted_token!r} "
-                f"p={step.predicted_prob:.3f} eos={step.eos_prob:.3f} margin={step.margin_vs_eos:+.3f} "
-                f"xattn_H={step.cross_attn_entropy:.2f} centroid={step.cross_attn_centroid_frame:.1f}"
-                f"{vjp_note} | top J-DLA: [{top_str}]"
-            )
-        return "\n".join(lines)
+        return format_trace_summary(self, contrast_label="eos", include_jdla_mode=False)
 
 
 def compute_component_attributions(

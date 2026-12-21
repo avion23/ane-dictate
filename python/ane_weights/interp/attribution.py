@@ -176,30 +176,49 @@ class TranscriptionTrace:
         }
 
     def format_summary(self) -> str:
-        lines = [
-            f"[{self.model_family}] Transcription: {self.text!r} "
-            f"({len(self.generated_ids)} tokens, prompt_len={self.prompt_len})",
-            f"Telescoping max |err|: {self.telescoping_max_abs_err:.3e} | CTC tokens: {len(self.ctc_tokens)}"
-            + ("" if self.mean_boundary_prob is None else f" | Mean boundary prob: {self.mean_boundary_prob:.4f}"),
-        ]
-        for step in self.steps:
-            top_pos = sorted(step.attributions, key=lambda a: a.jdla, reverse=True)[:3]
-            top_str = ", ".join(
-                f"{a.kind}:L{a.layer}" + (f"H{a.head}" if a.head >= 0 else "") + f"={a.jdla:+.3f}"
-                for a in top_pos
-            )
-            vjp_note = ""
-            if step.encoder_frame_vjp_norm:
-                peak_f = int(np.argmax(step.encoder_frame_vjp_norm))
-                peak_v = step.encoder_frame_vjp_norm[peak_f]
-                vjp_note = f" | peak_vjp=f{peak_f}({peak_v:.3f})"
-            lines.append(
-                f"  step {step.step_idx} (pos {step.pos}): {step.predicted_token!r} "
-                f"p={step.predicted_prob:.3f} contrast_p={step.contrast_prob:.3f} margin={step.margin:+.3f} "
-                f"xattn_H={step.cross_attn_entropy:.2f} centroid={step.cross_attn_centroid_frame:.1f}"
-                f"{vjp_note} | top J-DLA ({step.jdla_mode}): [{top_str}]"
-            )
-        return "\n".join(lines)
+        return format_trace_summary(
+            self,
+            header_prefix=f"[{self.model_family}] ",
+            contrast_label="contrast_p",
+            include_jdla_mode=True,
+        )
+
+
+def format_trace_summary(
+    report: Any,
+    *,
+    header_prefix: str = "",
+    contrast_label: str = "contrast_p",
+    include_jdla_mode: bool = False,
+) -> str:
+    """Formats a `TranscriptionTraceReport` summary block shared by `interp` and `cohere.trace`."""
+    lines = [
+        f"{header_prefix}Transcription: {report.text!r} "
+        f"({len(report.generated_ids)} tokens, prompt_len={report.prompt_len})",
+        f"Telescoping max |err|: {report.telescoping_max_abs_err:.3e} | CTC tokens: {len(report.ctc_tokens)}"
+        + ("" if report.mean_boundary_prob is None else f" | Mean boundary prob: {report.mean_boundary_prob:.4f}"),
+    ]
+    for step in report.steps:
+        top_pos = sorted(step.attributions, key=lambda a: a.jdla, reverse=True)[:3]
+        top_str = ", ".join(
+            f"{a.kind}:L{a.layer}" + (f"H{a.head}" if a.head >= 0 else "") + f"={a.jdla:+.3f}"
+            for a in top_pos
+        )
+        vjp_note = ""
+        if step.encoder_frame_vjp_norm:
+            peak_f = int(np.argmax(step.encoder_frame_vjp_norm))
+            peak_v = step.encoder_frame_vjp_norm[peak_f]
+            vjp_note = f" | peak_vjp=f{peak_f}({peak_v:.3f})"
+        contrast_val = step.eos_prob if contrast_label == "eos" else step.contrast_prob
+        margin_val = step.margin_vs_eos if contrast_label == "eos" else step.margin
+        jdla_tag = f" ({step.jdla_mode})" if include_jdla_mode else ""
+        lines.append(
+            f"  step {step.step_idx} (pos {step.pos}): {step.predicted_token!r} "
+            f"p={step.predicted_prob:.3f} {contrast_label}={contrast_val:.3f} margin={margin_val:+.3f} "
+            f"xattn_H={step.cross_attn_entropy:.2f} centroid={step.cross_attn_centroid_frame:.1f}"
+            f"{vjp_note} | top J-DLA{jdla_tag}: [{top_str}]"
+        )
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True)

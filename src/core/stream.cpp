@@ -14,46 +14,19 @@ namespace dictate {
 using namespace stream_detail;
 
 namespace {
-constexpr double cos_pi_ratio(size_t i, size_t n) noexcept {
-    constexpr double pi = 3.141592653589793238462643383279502884;
-    const double theta = pi * double(i) / double(n);
-    const bool upper_half = theta > (0.5 * pi);
-    const double u = upper_half ? (pi - theta) : theta;
-    const double u2 = u * u;
-    double term = 1.0;
-    double sum = 1.0;
-    for (int k = 1; k <= 8; ++k) {
-        term *= -u2 / double((2 * k - 1) * (2 * k));
-        sum += term;
-    }
-    return upper_half ? -sum : sum;
+template <typename WordSeq>
+bool held_tail_is_omission(const Words &pending, const WordSeq &words, std::optional<size_t> resume,
+                           bool new_speech) noexcept {
+    if (!resume)
+        return true;
+    const size_t rest = words.size() - std::min(*resume, words.size());
+    if (new_speech || rest >= pending.size())
+        return false;
+    for (size_t i = 0; i < rest; ++i)
+        if (!same_word(words.text(*resume + i), pending[i]))
+            return false; // it replaces a held word: a revision, not an omission
+    return true;
 }
-
-// Raised-cosine gain i of an n-sample fade: rising from 0 (`sign` -1) or falling from 1 (`sign` +1).
-
-constexpr float fade_gain(size_t i, size_t n, float sign) noexcept {
-    return float(0.5 * (1.0 + double(sign) * cos_pi_ratio(i, n)));
-}
-
-template <size_t N> constexpr std::array<float, N> fade_table(float sign) noexcept {
-    std::array<float, N> gains{};
-    for (size_t i = 0; i < N; ++i)
-        gains[i] = fade_gain(i, N, sign);
-    return gains;
-}
-
-// Multiplies x[0, n) by an n-sample fade: from the table when it is the full-length one, computed for a window
-// shorter than the fade.
-template <size_t N> void apply_fade(float *x, size_t n, const std::array<float, N> &full, float sign) {
-    if (n == N) {
-        for (size_t i = 0; i < N; ++i)
-            x[i] *= full[i];
-        return;
-    }
-    for (size_t i = 0; i < n; ++i)
-        x[i] *= fade_gain(i, n, sign);
-}
-
 
 double sustained_ac_level(const float *samples, size_t n) {
     constexpr size_t cell = stream_rate / 100; // 10 ms (160 samples)
@@ -1087,6 +1060,14 @@ bool LiveStream::needs_finish_asr(const float *tail, size_t tail_len) const {
     return !(eval_rel > 0 && agreement_.pending.empty() && !tail_dropped_ && unheard_quiet(tail, tail_len));
 }
 
+void LiveStream::reset_finish_state(const std::string &typed) {
+    append_hud_committed(typed);
+    last_words_.clear();
+    decidedness_ = 1.f;
+    punct_pass_attempted_ = false;
+    clear_cut_echo_guard();
+}
+
 std::string LiveStream::finish(std::optional<std::string_view> final_text, bool new_speech) {
     std::string typed;
     const bool held = !agreement_.pending.empty() && !last_words_.empty();
@@ -1096,16 +1077,9 @@ std::string LiveStream::finish(std::optional<std::string_view> final_text, bool 
     // omits a last word the window stops right behind). The held words then settle from that transcript instead.
     const auto says_nothing = [&](std::string_view text) {
         const auto words = split_words(text);
-        const auto resume = words.empty() ? std::nullopt : resume_point_plain(agreement_, PlainWords{words});
-        if (!resume)
-            return true;
-        const size_t rest = words.size() - std::min(*resume, words.size());
-        if (new_speech || rest >= agreement_.pending.size())
-            return false;
-        for (size_t i = 0; i < rest; ++i)
-            if (!same_word(words[*resume + i], agreement_.pending[i]))
-                return false; // it replaces a held word: a revision, not an omission
-        return true;
+        const PlainWords plain{words};
+        const auto resume = words.empty() ? std::nullopt : resume_point_plain(agreement_, plain);
+        return held_tail_is_omission(agreement_.pending, plain, resume, new_speech);
     };
     if (final_text.has_value() && !(held && says_nothing(*final_text))) {
         const auto words = split_words(*final_text);
@@ -1122,11 +1096,7 @@ std::string LiveStream::finish(std::optional<std::string_view> final_text, bool 
         typed = settle_from_cache(agreement_, last_words_);
         clear_words(agreement_);
     }
-    append_hud_committed(typed);
-    last_words_.clear();
-    decidedness_ = 1.f;
-    punct_pass_attempted_ = false;
-    clear_cut_echo_guard();
+    reset_finish_state(typed);
     return typed;
 }
 
@@ -1188,11 +1158,7 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
             out.typed_word_end = timed.size();
             out.typed = emit_timed(agreement_, timed, from, timed.size(), Tail::close);
             clear_words(agreement_);
-            clear_cut_echo_guard();
-            append_hud_committed(out.typed);
-            last_words_.clear();
-            decidedness_ = 1.f;
-            punct_pass_attempted_ = false;
+            reset_finish_state(out.typed);
         };
         const bool held = !agreement_.pending.empty() && !last_words_.empty();
         if ((held || agreement_.open_tail) && matches_words_suffix(last_words_, agreement_.pending) &&
@@ -1201,16 +1167,7 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
             return out;
         }
         const auto says_nothing = [&] {
-            const auto resume = resume_point_timed(agreement_, timed);
-            if (!resume)
-                return true;
-            const size_t rest = timed.size() - std::min(*resume, timed.size());
-            if (new_speech || rest >= agreement_.pending.size())
-                return false;
-            for (size_t i = 0; i < rest; ++i)
-                if (!same_word(timed.text(*resume + i), agreement_.pending[i]))
-                    return false;
-            return true;
+            return held_tail_is_omission(agreement_.pending, timed, resume_point_timed(agreement_, timed), new_speech);
         };
         if (!(held && says_nothing())) {
             const size_t frontier =

@@ -5,6 +5,7 @@
 #include "core/utf8.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -105,6 +106,47 @@ constexpr size_t uncertain_decay_step = back_time_slack;         // +320 ms per 
 constexpr float uncertain_confidence = 0.65f;
 constexpr float uncertain_margin_conf = 0.80f;
 constexpr float uncertain_margin = 0.15f;
+
+// Compile-time cos(pi * i / n) for 0 <= i <= n using symmetry onto [0, pi/2] and a 9-term FP64 Maclaurin series
+// (max error < 4.1e-13 in double -> < 0.5 ULP in float, eliminating runtime Magic Static locks on fade tables).
+inline constexpr double cos_pi_ratio(size_t i, size_t n) noexcept {
+    constexpr double pi = 3.141592653589793238462643383279502884;
+    const double theta = pi * double(i) / double(n);
+    const bool upper_half = theta > (0.5 * pi);
+    const double u = upper_half ? (pi - theta) : theta;
+    const double u2 = u * u;
+    double term = 1.0;
+    double sum = 1.0;
+    for (int k = 1; k <= 8; ++k) {
+        term *= -u2 / double((2 * k - 1) * (2 * k));
+        sum += term;
+    }
+    return upper_half ? -sum : sum;
+}
+
+// Raised-cosine gain i of an n-sample fade: rising from 0 (`sign` -1) or falling from 1 (`sign` +1).
+inline constexpr float fade_gain(size_t i, size_t n, float sign) noexcept {
+    return float(0.5 * (1.0 + double(sign) * cos_pi_ratio(i, n)));
+}
+
+template <size_t N> inline constexpr std::array<float, N> fade_table(float sign) noexcept {
+    std::array<float, N> gains{};
+    for (size_t i = 0; i < N; ++i)
+        gains[i] = fade_gain(i, N, sign);
+    return gains;
+}
+
+// Multiplies x[0, n) by an n-sample fade: from the table when it is the full-length one, computed for a window
+// shorter than the fade.
+template <size_t N> inline void apply_fade(float *x, size_t n, const std::array<float, N> &full, float sign) {
+    if (n == N) {
+        for (size_t i = 0; i < N; ++i)
+            x[i] *= full[i];
+        return;
+    }
+    for (size_t i = 0; i < n; ++i)
+        x[i] *= fade_gain(i, n, sign);
+}
 
 
 using MinRunsFn = size_t (*)(const void *ctx, size_t idx);

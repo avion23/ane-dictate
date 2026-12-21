@@ -26,7 +26,7 @@ from ane_weights.policy import (
     Q8_OUTLIER_REL_L2,
 )
 
-# Legacy Parakeet-TDT-0.6B-v3 architectural constants (historical; C++ implementation removed).
+# Legacy Parakeet-TDT-0.6B-v3 (24L) audio constants still reused by audio.py / encoder_gptq.py / safetensors_io.py.
 RATE = 16000
 MELS = 128
 N_FFT = 512
@@ -35,21 +35,10 @@ HOP = 160
 BINS = N_FFT // 2 + 1
 PREEMPHASIS = 0.97
 LOG_GUARD = 1e-5
-D_MODEL = 1024
-HEADS = 8
-HEAD_DIM = D_MODEL // HEADS
-LAYERS = 24
-FF_DIM = 4 * D_MODEL
-KERNEL = 9
-SUB_CHANNELS = 256
-SUB_FREQ = MELS // 8
-PRED_DIM = 640
-JOINT_DIM = 640
 VOCAB = 8192
 BLANK_ID = VOCAB
 DURATIONS = (0, 1, 2, 3, 4)
 OUTPUTS = VOCAB + 1 + len(DURATIONS)
-MAX_SYMBOLS = 10
 
 # Standalone hesitation pieces of parakeet-tdt-0.6b-v3, audited against its 8,192-piece SentencePiece model.
 # A candidate must (a) exist in tokenizer.vocab and (b) not be a piece ordinary English words start with or are
@@ -214,37 +203,26 @@ __all__ = [
     "DURATIONS",
     "DW_CONV_L1_PRESCALE_THRESHOLD",
     "DW_CONV_PRESCALE",
-    "D_MODEL",
-    "FF_DIM",
     "FILLER_CANDIDATES",
     "FILLER_WORDS",
     "FP16_MAX",
     "FP16_MIN_NORMAL",
     "FP16_MIN_SUBNORMAL",
-    "HEADS",
-    "HEAD_DIM",
     "HOP",
-    "JOINT_DIM",
-    "KERNEL",
-    "LAYERS",
     "LINEAR2_PRE_SCALE",
     "LN_EPS_FP16",
     "LN_PEAK_GUARD_FLOOR",
     "LN_PEAK_GUARD_SCALE",
     "LOG_GUARD",
-    "MAX_SYMBOLS",
     "MELS",
     "NORM_EPS",
     "N_FFT",
     "OUTPUTS",
-    "PRED_DIM",
     "PREEMPHASIS",
     "Q4_OUTLIER_UNI_REL",
     "Q8_FP16_SCALE_FLOOR",
     "Q8_OUTLIER_REL_L2",
     "RATE",
-    "SUB_CHANNELS",
-    "SUB_FREQ",
     "VOCAB",
     "WINDOW",
     "Arch",
