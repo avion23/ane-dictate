@@ -77,6 +77,7 @@ def build_stage_mil_program(
     single_output: bool = False,
     override_linear_ops: Mapping[str, np.ndarray] | None = None,
     override_biases: Mapping[str, np.ndarray] | None = None,
+    w4_row_scales: Mapping[str, np.ndarray] | None = None,
     fold_qnorm_scale: bool = False,
     use_rcp_guard: bool = False,
     use_split: bool = True,
@@ -152,7 +153,13 @@ def build_stage_mil_program(
                 else cand.reshape(expected_2d.shape).astype(np.float16)
             )
         else:
-            w_f16 = expected_2d.astype(np.float16)
+            w_src = expected_2d
+            if w4_row_scales is not None and op_name in w4_row_scales:
+                r64 = np.asarray(w4_row_scales[op_name], dtype=np.float64).reshape(-1)
+                if r64.shape != (expected_2d.shape[0],) or not np.all(np.isfinite(r64)) or np.any(r64 <= 0.0):
+                    raise ValueError(f"{op_name}: invalid w4_row_scales entry shape={r64.shape}")
+                w_src = expected_2d.astype(np.float64) / r64[:, None]
+            w_f16 = w_src.astype(np.float16)
         if not np.all(np.isfinite(w_f16)):
             raise ValueError(f"{op_name}: FP16 weight overflowed to non-finite")
         return w_f16[:, :, None, None]
@@ -167,9 +174,16 @@ def build_stage_mil_program(
                 )
             if not np.all(np.isfinite(cand)):
                 raise ValueError(f"{op_name}: override bias contains non-finite entries")
-            b_f16 = cand.astype(np.float16)
+            b_src: np.ndarray = cand
         else:
-            b_f16 = expected_1d.astype(np.float16)
+            b_src = expected_1d
+        if w4_row_scales is not None and op_name in w4_row_scales:
+            r64 = np.asarray(w4_row_scales[op_name], dtype=np.float64).reshape(-1)
+            if r64.shape != expected_1d.shape or not np.all(np.isfinite(r64)) or np.any(r64 <= 0.0):
+                raise ValueError(f"{op_name}: invalid w4_row_scales entry for bias shape={r64.shape}")
+            b_f16 = checked_f16(b_src.astype(np.float64) / r64, f"{op_name}: bias/r_rel")
+        else:
+            b_f16 = b_src.astype(np.float16)
         if not np.all(np.isfinite(b_f16)):
             raise ValueError(f"{op_name}: FP16 bias overflowed to non-finite")
         return b_f16
@@ -549,6 +563,54 @@ def make_replay_q4_lut_fn(op_name: str, lut_mat: np.ndarray, idx_mat: np.ndarray
     return _replay
 
 
+def inject_post_conv_row_scales(mlmodel, row_scales: Mapping[str, np.ndarray]):
+    """Inserts post-conv FP16 `mul(y, r_rel)` after palettization so coremltools cannot re-fuse it into conv.
+
+    Must re-serialize through `ct.convert(..., pass_pipeline=ct.PassPipeline.EMPTY)` because `MLModel.save()`
+    otherwise writes the stale pre-mutation protobuf `_spec` and silently drops inserted MIL ops.
+    """
+    import coremltools as ct
+    from coremltools.converters.mil import Builder as mb
+
+    if not row_scales:
+        return mlmodel
+    block = mlmodel._mil_program.functions["main"]
+    ops_by_name = {op.name: op for op in block.operations if op.name}
+    expected_sc_names: list[str] = []
+    for op_name, rs_raw in row_scales.items():
+        if op_name not in ops_by_name or ops_by_name[op_name].op_type != "conv":
+            raise ValueError(f"inject_post_conv_row_scales: missing conv op {op_name!r}")
+        conv_op = ops_by_name[op_name]
+        old_var = conv_op.outputs[0]
+        consumers = list(old_var.child_ops)
+        if not consumers:
+            raise ValueError(f"inject_post_conv_row_scales: conv op {op_name!r} has zero consumers")
+        out_c = int(old_var.shape[1])
+        rs_f16 = checked_f16(np.asarray(rs_raw, dtype=np.float32).reshape(-1), f"{op_name}.row_scale")
+        if rs_f16.shape != (out_c,) or np.any(rs_f16 <= np.float16(0.0)):
+            raise ValueError(f"inject_post_conv_row_scales: invalid scale for {op_name!r} shape={rs_f16.shape}")
+        rs_4d = rs_f16.reshape(1, out_c, 1, 1)
+        sc_name = f"{op_name}_sc"
+        with block:
+            sc_var = mb.mul(x=old_var, y=rs_4d, name=sc_name, before_op=consumers[0])
+            block.replace_uses_of_var_after_op(anchor_op=sc_var.op, old_var=old_var, new_var=sc_var)
+        expected_sc_names.append(sc_name)
+
+    rebuilt = ct.convert(
+        mlmodel._mil_program,
+        convert_to="mlprogram",
+        compute_precision=ct.precision.FLOAT16,
+        minimum_deployment_target=ct.target.iOS18,
+        skip_model_load=True,
+        pass_pipeline=ct.PassPipeline.EMPTY,
+    )
+    rebuilt_ops = {op.name: op.op_type for op in rebuilt._mil_program.functions["main"].operations if op.name}
+    missing = [nm for nm in expected_sc_names if rebuilt_ops.get(nm) != "mul"]
+    if missing:
+        raise RuntimeError(f"inject_post_conv_row_scales: missing mul op(s) after PassPipeline.EMPTY: {missing[:5]}")
+    return rebuilt
+
+
 def compress_cohere_encoder(
     mlmodel,
     cfg: CohereConfig,
@@ -560,6 +622,7 @@ def compress_cohere_encoder(
     fp16_protected_ops: set[str] | None = None,
     pre_palettized_ops: set[str] | None = None,
     cached_q4_luts: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
+    w4_row_scales: Mapping[str, np.ndarray] | None = None,
 ):
     """Applies W4 group-32 palettization to general body ops, Q8 to low-activation protected ops, and FP16 to
     high-activation ops (`fp8_scale >= 150`) so ANE INT8 convs obey both the `|x_j| < 4096.0` (`2^12`, 16x
@@ -590,8 +653,8 @@ def compress_cohere_encoder(
     pre_pal_ops = set(pre_palettized_ops) if pre_palettized_ops is not None else set()
 
     if precision == "q8":
-        if pre_pal_ops:
-            raise ValueError("pre_palettized_ops is only valid when precision='q4'")
+        if pre_pal_ops or w4_row_scales:
+            raise ValueError("pre_palettized_ops/w4_row_scales are only valid when precision='q4'")
         unknown_ops = sorted(fp16_ops - valid_all_linear_ops)
         if unknown_ops:
             raise ValueError(f"fp16_protected_ops contains unknown Cohere linear op(s): {unknown_ops[:5]}")
@@ -643,20 +706,41 @@ def compress_cohere_encoder(
             enable_per_channel_scale=False,
             weight_threshold=2048,
         )
+        kmeans_pt_cfg = ct.optimize.coreml.OpPalettizerConfig(
+            nbits=4,
+            mode="kmeans",
+            granularity="per_tensor",
+            enable_per_channel_scale=False,
+            num_kmeans_workers=min(os.cpu_count() or 4, 8),
+            weight_threshold=2048,
+        )
+        custom_pt_cfg = ct.optimize.coreml.OpPalettizerConfig(
+            mode="custom",
+            lut_function=exact_q4_lut_fn,
+            granularity="per_tensor",
+            enable_per_channel_scale=False,
+            weight_threshold=2048,
+        )
+        stage_row_scales: dict[str, np.ndarray] = {}
         pal_configs: dict[str, object] = {}
         for op_name in stage_linear_ops:
             if op_name in fp16_ops or op_name in q8_ops:
                 continue
+            use_pt = w4_row_scales is not None and op_name in w4_row_scales
+            if use_pt:
+                stage_row_scales[op_name] = w4_row_scales[op_name]
             if cached_q4_luts is not None and op_name in cached_q4_luts:
                 lm, im = cached_q4_luts[op_name]
                 pal_configs[op_name] = ct.optimize.coreml.OpPalettizerConfig(
                     mode="custom",
                     lut_function=make_replay_q4_lut_fn(op_name, lm, im),
-                    granularity="per_grouped_channel",
+                    granularity="per_tensor" if use_pt else "per_grouped_channel",
                     group_size=32,
                     enable_per_channel_scale=False,
                     weight_threshold=2048,
                 )
+            elif use_pt:
+                pal_configs[op_name] = custom_pt_cfg if op_name in pre_pal_ops else kmeans_pt_cfg
             else:
                 pal_configs[op_name] = custom_cfg if op_name in pre_pal_ops else kmeans_cfg
         if pal_configs:
@@ -684,6 +768,8 @@ def compress_cohere_encoder(
         else:
             compressed = palettized
         audit_compressed_encoder_mil(compressed, cfg, layer_start=layer_start, layer_end=hi)
+        if stage_row_scales:
+            compressed = inject_post_conv_row_scales(compressed, stage_row_scales)
         return compressed
 
     raise ValueError(f"Unsupported precision {precision!r}")

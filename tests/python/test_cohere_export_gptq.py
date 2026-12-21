@@ -1406,3 +1406,124 @@ def test_build_stage_mil_use_split_and_use_sdpa(tmp_path: Path) -> None:
         assert float(diff_sdpa.mean()) <= 1e-2 and float(diff_sdpa.max()) <= 0.05, (
             f"use_sdpa drifted on CPU: max={float(diff_sdpa.max())}"
         )
+
+
+def test_w4_per_tensor_row_scale_gptq_and_compiled_parity(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    from ane_weights.cohere.quant_pack import compute_w4_row_scales
+
+    exp = _load_cohere_exporter()
+    rng = np.random.default_rng(20261221)
+
+    # 1. compute_w4_row_scales: zero rows stay scale 1.0, positive heterogeneous rows normalize to median RMS.
+    w_het = rng.normal(0.0, 0.05, size=(64, 64)).astype(np.float32)
+    w_het[:16] *= 0.2
+    w_het[48:] *= 5.0
+    w_het[0] = 0.0
+    b_het = rng.normal(0.0, 0.02, size=(64,)).astype(np.float32)
+    rs = compute_w4_row_scales(w_het, bias=b_het, name="het")
+    assert rs.dtype == np.float16 and rs.shape == (64,)
+    assert float(rs[0]) == 1.0
+    assert float(rs[1:16].mean()) < 0.35 and float(rs[48:].mean()) > 3.5
+
+    # Overflow guard: tiny positive row norm that forces b / r > FP16_MAX fails loudly.
+    w_ovf = np.ones((8, 16), dtype=np.float32)
+    w_ovf[0] *= 1e-3
+    b_ovf = np.zeros(8, dtype=np.float32)
+    b_ovf[0] = 100.0
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_w4_row_scales(w_ovf, bias=b_ovf, name="ovf")
+
+    # 2. GPTQ with per_tensor_row_scale=True packs 1 global LUT + positive row_scale per W4_LUT op.
+    cfg, weights = _make_synthetic_cohere_encoder(enc_hidden=64, enc_layers=1, enc_heads=4, enc_ffn=128, seed=20261221)
+    # Force heterogeneous Q/K vs V magnitudes like 2.0B (Q/K ~0.02 vs V ~0.10).
+    weights["encoder.layers.0.self_attn.linear_q.weight"] *= 0.2
+    weights["encoder.layers.0.self_attn.linear_k.weight"] *= 0.2
+    h0 = [rng.normal(0.0, 0.5, size=(16, cfg.enc_hidden)).astype(np.float32) for _ in range(3)]
+    override_ops, override_biases, rep = exp.run_sequential_cohere_gptq_w4(
+        weights,
+        cfg,
+        initial_hidden_states=h0,
+        q4_plan={},
+        per_tensor_row_scale=True,
+        compute_rtn_baseline=False,
+        gptaq_alpha=0.0,
+    )
+    assert rep["per_tensor_row_scale"] is True
+    assert len(override_ops) == 8
+    row_scales: dict[str, np.ndarray] = {}
+    for op_name in override_ops:
+        rs_op = override_ops.row_scale(op_name)
+        assert rs_op is not None and rs_op.dtype == np.float16
+        assert override_ops.group_size(op_name) == override_ops[op_name].shape[0]
+        lut_m, idx_m = override_ops.unpack_lut_and_indices(op_name)
+        assert lut_m.shape == (1, 16) and idx_m.shape[0] == 1
+        row_scales[op_name] = rs_op
+
+    # 3. CoreML export + post-palettize row-scale injection preserves [1,1,1,1,16,1] LUT + _sc muls + parity.
+    ct = pytest.importorskip("coremltools")
+    m_pt = exp.build_stage_mil_program(
+        weights,
+        cfg,
+        layer_start=0,
+        layer_end=1,
+        t_frames=16,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        override_linear_ops=override_ops,
+        override_biases=override_biases,
+        w4_row_scales=row_scales,
+    )
+    cm_pt = exp.compress_cohere_encoder(
+        m_pt,
+        cfg,
+        "q4",
+        layer_start=0,
+        layer_end=1,
+        pre_palettized_ops=set(override_ops),
+        w4_row_scales=row_scales,
+    )
+    # Build explicit unscaled reference MIL using exact effective weights (Q_f16 * r_f16).
+    eff_ops = {
+        op_name: (override_ops[op_name].astype(np.float32) * row_scales[op_name].astype(np.float32)[:, None])
+        for op_name in override_ops
+    }
+    m_ref = exp.build_stage_mil_program(
+        weights,
+        cfg,
+        layer_start=0,
+        layer_end=1,
+        t_frames=16,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        override_linear_ops=eff_ops,
+        override_biases=override_biases,
+    )
+    if shutil.which("xcrun") is not None:
+        x_in = rng.standard_normal((1, cfg.enc_hidden, 1, 16)).astype(np.float16)
+        am_in = np.zeros((1, 1, 1, 16), dtype=np.float16)
+        vm_in = np.ones((1, 1, 1, 16), dtype=np.float16)
+        outs = {}
+        for tag, model in (("pt", cm_pt), ("ref", m_ref)):
+            pkg = tmp_path / f"g1rs_{tag}.mlpackage"
+            model.save(str(pkg))
+            subprocess.run(
+                ["xcrun", "coremlcompiler", "compile", str(pkg), str(tmp_path)],
+                check=True,
+                capture_output=True,
+            )
+            cm = ct.models.CompiledMLModel(
+                str(tmp_path / f"g1rs_{tag}.mlmodelc"), compute_units=ct.ComputeUnit.CPU_ONLY
+            )
+            outs[tag] = cm.predict({"x": x_in, "attn_mask": am_in, "valid_mask": vm_in})["enc_final"]
+        mil_txt = (tmp_path / "g1rs_pt.mlmodelc" / "model.mil").read_text()
+        assert mil_txt.count("[1, 1, 1, 1, 16, 1]") == 8
+        assert mil_txt.count("_sc = mul(") == 8
+        diff = np.abs(outs["pt"].astype(np.float32) - outs["ref"].astype(np.float32))
+        assert float(diff.mean()) < 1e-2 and float(diff.max()) < 0.08, (
+            f"g1rs drift: mean={diff.mean()} max={diff.max()}"
+        )

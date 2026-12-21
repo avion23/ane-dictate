@@ -724,6 +724,7 @@ def run_cohere_pipeline(
     multifunction: bool = False,
     decoder_q4: bool = False,
     decoder_q4_policy: DecoderQ4Policy | str | None = None,
+    w4_per_tensor_row_scale: bool = False,
     dry_run: bool = False,
     allow_derived_source: bool = False,
     allow_missing_fp8_scales: bool = False,
@@ -917,6 +918,8 @@ def run_cohere_pipeline(
         }
         if multifunction:
             export_kwargs["multifunction"] = True
+        if w4_per_tensor_row_scale:
+            export_kwargs["w4_per_tensor_row_scale"] = True
         if eff_dec_policy is not DecoderQ4Policy.NONE:
             export_kwargs["decoder_q4_policy"] = eff_dec_policy.value
         if allow_missing_fp8_scales:
@@ -1240,6 +1243,11 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         default=0.15,
         help="Teacher-student GPTAQ residual error cancellation gain in [0, 1] for --gptq-w4.",
     )
+    parser.add_argument(
+        "--w4-per-tensor-row-scale",
+        action="store_true",
+        help="Use per-tensor 4-bit LUT + post-conv FP16 relative row RMS scale (g1_row_scale) for faster E5 compile.",
+    )
     parser.add_argument("--eval-stream", type=Path, default=None, help="eval-stream binary for quality gate.")
     parser.add_argument(
         "--skip-eval-gates",
@@ -1370,6 +1378,7 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
         multifunction=bool(getattr(args, "multifunction", False)),
         decoder_q4=bool(getattr(args, "decoder_q4", False)),
         decoder_q4_policy=getattr(args, "decoder_q4_policy", None),
+        w4_per_tensor_row_scale=bool(getattr(args, "w4_per_tensor_row_scale", False)),
         dry_run=bool(args.dry_run),
         allow_derived_source=bool(args.allow_derived_source),
         allow_missing_fp8_scales=bool(args.allow_missing_fp8_scales),

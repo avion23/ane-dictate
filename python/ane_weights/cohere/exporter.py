@@ -71,6 +71,7 @@ from ane_weights.cohere.quant_pack import (  # noqa: F401
     cohere_ane_rmsnorm,
     cohere_conv_dw_silu_gauged,
     cohere_q8_sym_codes,
+    compute_w4_row_scales,
     dequantize_matrix4_b64,
     exact_q4_lut_fn,
     expected_encoder_linear_ops,
@@ -94,12 +95,14 @@ from ane_weights.cohere.spec import (
     CohereConfig,
     DecoderQ4Policy,
     PrecisionTier,
+    ane_rmsnorm_exponent_gauge,
     build_encoder_q4_protection_plan,
     classify_tensor_role,
     cohere_ane_residual_scale,
     cpu_head_schema_for_policy,
     estimate_bundle_footprint_bytes,
     plan_runtime_ane_stages,
+    qk_subnormal_lift_scale,
     resolve_decoder_q4_policy,
     resolve_encoder_op_fp8_scales,
     validate_bundle_jetsam_budget,
@@ -192,6 +195,89 @@ def _compile_mlpackages(pkg_paths: Sequence[Path], out_dir: Path) -> list[float]
         return list(pool.map(_compile_one, pkg_paths))
 
 
+def _resolve_stage_w4_row_scales(
+    weights: Mapping[str, np.ndarray],
+    cfg: CohereConfig,
+    *,
+    l_lo: int,
+    l_hi: int,
+    stage_fp16_ops: set[str],
+    stage_q8_ops: set[str],
+    override_linear_ops: Mapping[str, np.ndarray] | None,
+    override_biases: Mapping[str, np.ndarray] | None,
+    w4_per_tensor_row_scale: bool,
+) -> dict[str, np.ndarray] | None:
+    if not w4_per_tensor_row_scale:
+        return None
+    if isinstance(override_linear_ops, PackedQ4Weights):
+        scales: dict[str, np.ndarray] = {}
+        for l_idx in range(l_lo, l_hi):
+            for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES:
+                op_name = f"l{l_idx}_{suffix}"
+                if op_name in stage_fp16_ops or op_name in stage_q8_ops:
+                    continue
+                rs = override_linear_ops.row_scale(op_name)
+                if rs is None:
+                    raise RuntimeError(f"{op_name}: missing PackedQ4Weights row_scale under w4_per_tensor_row_scale")
+                scales[op_name] = rs
+        return scales
+    res_scale, _ = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
+    ff_res_scale = float(cfg.ffn_residual_scale) * float(res_scale)
+    ff_down_scale = ff_res_scale * float(SWIGLU_DOWN_GAUGE)
+    pw2_scale = float(res_scale) * float(PW2_DOWN_GAUGE)
+    out: dict[str, np.ndarray] = {}
+    for l_idx in range(l_lo, l_hi):
+        p = f"encoder.layers.{l_idx}."
+        for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES:
+            op_name = f"l{l_idx}_{suffix}"
+            if op_name in stage_fp16_ops or op_name in stage_q8_ops:
+                continue
+            b_arr: np.ndarray | None
+            if suffix == "ff1_gu":
+                w_arr = np.concatenate(
+                    [weights[p + "feed_forward1.gate_proj.weight"], weights[p + "feed_forward1.up_proj.weight"]],
+                    axis=0,
+                )
+                b_arr = np.concatenate(
+                    [weights[p + "feed_forward1.gate_proj.bias"], weights[p + "feed_forward1.up_proj.bias"]], axis=0
+                )
+            elif suffix == "ff2_gu":
+                w_arr = np.concatenate(
+                    [weights[p + "feed_forward2.gate_proj.weight"], weights[p + "feed_forward2.up_proj.weight"]],
+                    axis=0,
+                )
+                b_arr = np.concatenate(
+                    [weights[p + "feed_forward2.gate_proj.bias"], weights[p + "feed_forward2.up_proj.bias"]], axis=0
+                )
+            elif suffix == "ff1_down":
+                w_arr = weights[p + "feed_forward1.down_proj.weight"] * ff_down_scale
+                b_arr = weights[p + "feed_forward1.down_proj.bias"] * ff_res_scale
+            elif suffix == "ff2_down":
+                w_arr = weights[p + "feed_forward2.down_proj.weight"] * ff_down_scale
+                b_arr = weights[p + "feed_forward2.down_proj.bias"] * ff_res_scale
+            elif suffix == "qkv":
+                wq = weights[p + "self_attn.linear_q.weight"]
+                wk = weights[p + "self_attn.linear_k.weight"]
+                lift = qk_subnormal_lift_scale(wq, wk)
+                w_arr = np.concatenate([wq * lift, wk * lift, weights[p + "self_attn.linear_v.weight"]], axis=0)
+                b_arr = None
+            elif suffix == "att_out":
+                w_arr = weights[p + "self_attn.linear_out.weight"] * float(res_scale)
+                b_arr = weights[p + "self_attn.linear_out.bias"] * float(res_scale)
+            elif suffix == "pw1":
+                w_arr = weights[p + "conv.pointwise_conv1.weight"].reshape(2 * cfg.enc_hidden, cfg.enc_hidden)
+                b_arr = weights[p + "conv.pointwise_conv1.bias"]
+            elif suffix == "pw2":
+                w_arr = weights[p + "conv.pointwise_conv2.weight"].reshape(cfg.enc_hidden, cfg.enc_hidden) * pw2_scale
+                b_arr = weights[p + "conv.pointwise_conv2.bias"] * float(res_scale)
+            else:
+                raise ValueError(f"Unexpected suffix {suffix!r}")
+            if override_biases is not None and op_name in override_biases:
+                b_arr = override_biases[op_name]
+            out[op_name] = compute_w4_row_scales(w_arr, bias=b_arr, name=op_name)
+    return out
+
+
 def _build_and_compress_stage(
     weights: Mapping[str, np.ndarray],
     cfg: CohereConfig,
@@ -207,6 +293,7 @@ def _build_and_compress_stage(
     stage_q8_ops: set[str],
     stage_pre_pal_ops: set[str] | None,
     cached_q4_luts: Mapping[str, tuple[np.ndarray, np.ndarray]] | None,
+    stage_w4_row_scales: Mapping[str, np.ndarray] | None = None,
 ):
     fp16_model = build_stage_mil_program(
         weights,
@@ -219,6 +306,7 @@ def _build_and_compress_stage(
         single_output=True,
         override_linear_ops=override_linear_ops,
         override_biases=override_biases,
+        w4_row_scales=stage_w4_row_scales,
     )
     compressed = compress_cohere_encoder(
         fp16_model,
@@ -230,6 +318,7 @@ def _build_and_compress_stage(
         fp16_protected_ops=stage_fp16_ops,
         pre_palettized_ops=stage_pre_pal_ops,
         cached_q4_luts=cached_q4_luts,
+        w4_row_scales=stage_w4_row_scales,
     )
     del fp16_model
     return compressed
@@ -294,6 +383,7 @@ def export_cohere_bundle(
     gptq_gptaq_alpha: float = 0.15,
     decoder_q4: bool = False,
     decoder_q4_policy: DecoderQ4Policy | str | None = None,
+    w4_per_tensor_row_scale: bool = False,
     multifunction: bool = False,
     ignore_weight_edit_manifest: bool = False,
     allow_missing_fp8_scales: bool = False,
@@ -309,6 +399,8 @@ def export_cohere_bundle(
         raise ValueError(f"Duplicate bucket capacities are not allowed: {buckets!r}")
     if multifunction and len(buckets) < 2:
         raise ValueError(f"multifunction=True requires at least 2 distinct buckets, got {buckets!r}")
+    if w4_per_tensor_row_scale and precision != "q4":
+        raise ValueError(f"--w4-per-tensor-row-scale requires precision='q4', got {precision!r}")
 
     clean_calib_audio: list[np.ndarray] | None = None
     loaded_calib_audio: list[np.ndarray] | None = None
@@ -491,6 +583,7 @@ def export_cohere_bundle(
                 "split_qkv_fisher": gptq_split_qkv_fisher,
                 "wk_obc": gptq_wk_obc,
                 "wk_use_col_weights": gptq_wk_use_col_weights,
+                "per_tensor_row_scale": w4_per_tensor_row_scale,
                 "gptaq_alpha": gptq_gptaq_alpha,
                 "progress": True,
             }
@@ -598,6 +691,7 @@ def export_cohere_bundle(
             "decoder_q4": policy is not DecoderQ4Policy.NONE,
             "decoder_q4_policy": policy.value,
             "multifunction": bool(multifunction),
+            "w4_per_tensor_row_scale": bool(w4_per_tensor_row_scale),
             "cpu_head_bytes": cpu_head_bytes,
             "cpu_head_reconciliation": reconcile_report,
             "ane_residual_scale": cohere_ane_residual_scale(cfg),
@@ -628,6 +722,17 @@ def export_cohere_bundle(
                     stage_fp16_ops, stage_q8_ops, stage_pre_pal_ops = _stage_op_sets(
                         q4_plan_use, override_linear_ops, l_lo, l_hi
                     )
+                    stage_row_scales = _resolve_stage_w4_row_scales(
+                        weights,
+                        cfg,
+                        l_lo=l_lo,
+                        l_hi=l_hi,
+                        stage_fp16_ops=stage_fp16_ops,
+                        stage_q8_ops=stage_q8_ops,
+                        override_linear_ops=override_linear_ops,
+                        override_biases=override_biases,
+                        w4_per_tensor_row_scale=w4_per_tensor_row_scale,
+                    )
                     tmp_s = tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix=f"cohere_{stage_stem}_mf_"))
                     desc = ct.utils.MultiFunctionDescriptor()
                     cached_luts = _initial_cached_q4_luts(precision, stage_pre_pal_ops, override_linear_ops)
@@ -650,6 +755,7 @@ def export_cohere_bundle(
                             stage_q8_ops=stage_q8_ops,
                             stage_pre_pal_ops=stage_pre_pal_ops,
                             cached_q4_luts=cached_luts,
+                            stage_w4_row_scales=stage_row_scales,
                         )
                         if b_idx == 0 and precision == "q4":
                             cached_luts = extract_compressed_q4_luts(compressed)
@@ -715,6 +821,17 @@ def export_cohere_bundle(
                         stage_fp16_ops, stage_q8_ops, stage_pre_pal_ops = _stage_op_sets(
                             q4_plan_use, override_linear_ops, l_lo, l_hi
                         )
+                        stage_row_scales = _resolve_stage_w4_row_scales(
+                            weights,
+                            cfg,
+                            l_lo=l_lo,
+                            l_hi=l_hi,
+                            stage_fp16_ops=stage_fp16_ops,
+                            stage_q8_ops=stage_q8_ops,
+                            override_linear_ops=override_linear_ops,
+                            override_biases=override_biases,
+                            w4_per_tensor_row_scale=w4_per_tensor_row_scale,
+                        )
                         print(
                             f"[cohere_coreml] Building {stem} L{l_lo}..L{l_hi - 1} "
                             f"(T={t_cap}, FP16_ops={len(stage_fp16_ops)}, Q8_ops={len(stage_q8_ops)}, "
@@ -744,6 +861,7 @@ def export_cohere_bundle(
                             stage_q8_ops=stage_q8_ops,
                             stage_pre_pal_ops=stage_pre_pal_ops,
                             cached_q4_luts=stage_cached_luts,
+                            stage_w4_row_scales=stage_row_scales,
                         )
                         if precision == "q4" and s_idx not in cached_luts_by_stage:
                             cached_luts_by_stage[s_idx] = extract_compressed_q4_luts(compressed)
@@ -826,6 +944,11 @@ def main() -> None:
         choices=("none", "all", "keep_ffn_down_i8"),
         default=None,
         help="Decoder quantization policy: none (v2 I8), all (v3 Q4), or keep_ffn_down_i8 (v3_hybrid Q4 + ffn.down I8)",
+    )
+    ap.add_argument(
+        "--w4-per-tensor-row-scale",
+        action="store_true",
+        help="Use per-tensor 4-bit LUT + post-conv FP16 relative row RMS scale (g1_row_scale) for faster E5 compile",
     )
     ap.add_argument(
         "--gptq-w4",
@@ -991,6 +1114,7 @@ def main() -> None:
         gptq_gptaq_alpha=args.gptq_gptaq_alpha,
         decoder_q4=args.decoder_q4,
         decoder_q4_policy=args.decoder_q4_policy,
+        w4_per_tensor_row_scale=args.w4_per_tensor_row_scale,
         multifunction=args.multifunction,
         allow_missing_fp8_scales=args.allow_missing_fp8_scales,
     )

@@ -159,14 +159,77 @@ def pack_q4_lut_tensor(
     return np.ascontiguousarray(lut_f16), packed_u4, (out_c, in_c), group_size
 
 
+def compute_w4_row_scales(
+    w_mat: np.ndarray,
+    *,
+    bias: np.ndarray | None = None,
+    name: str = "w4",
+) -> np.ndarray:
+    """Computes positive FP16 relative output-row RMS scales `r_rel = row_rms / median(row_rms[>0])`.
+
+    Keeps weights and optional fused bias in well-conditioned FP16 range (never amplifies tiny rows by 1/raw_rms)
+    so a single per-tensor 16-entry LUT matches per-row magnitudes across heterogeneous projections (e.g. Q/K vs V).
+    """
+    w64 = np.asarray(w_mat, dtype=np.float64)
+    if w64.ndim < 2 or w64.shape[0] == 0 or w64.size == 0:
+        raise ValueError(f"{name}: expected non-empty >=2D weight matrix, got shape {w64.shape}")
+    w2d = w64.reshape(w64.shape[0], -1)
+    if not np.all(np.isfinite(w2d)):
+        raise ValueError(f"{name}: weight matrix contains non-finite values")
+    row_rms = np.sqrt(np.mean(w2d * w2d, axis=1))
+    pos = row_rms > 0.0
+    med = float(np.median(row_rms[pos])) if np.any(pos) else 1.0
+    if not (math.isfinite(med) and med > 0.0):
+        raise ValueError(f"{name}: invalid median row RMS {med}")
+    r_rel = np.where(pos, row_rms / med, 1.0)
+    r_f16 = checked_f16(r_rel, f"{name}.row_scale")
+    if np.any(pos & (r_f16 <= np.float16(0.0))):
+        raise ValueError(f"{name}: non-zero row RMS underflowed FP16 relative scale to zero")
+    r64 = r_f16.astype(np.float64)
+    checked_f16(w2d / r64[:, None], f"{name}.w_div_row_scale")
+    if bias is not None:
+        b64 = np.asarray(bias, dtype=np.float64).reshape(-1)
+        if b64.shape != (w2d.shape[0],) or not np.all(np.isfinite(b64)):
+            raise ValueError(f"{name}: invalid bias shape/values {b64.shape} for out_c={w2d.shape[0]}")
+        checked_f16(b64 / r64, f"{name}.b_div_row_scale")
+    return np.ascontiguousarray(r_f16, dtype=np.float16)
+
+
 class PackedQ4Weights(Mapping[str, np.ndarray]):
-    """Compact uint4+FP16-LUT Mapping[str, np.ndarray] (~4x smaller than retaining dense FP16 across 48L)."""
+    """Compact uint4+FP16-LUT Mapping[str, np.ndarray] (~4x smaller than retaining dense FP16 across 48L).
+
+    When `row_scale` is attached (`g1_row_scale`), `__getitem__` and `unpack_lut_and_indices` return the raw
+    pre-scaled `Q ~= W / row_scale` tensor matching the `conv` weight, while `row_scale(op_name)` supplies the
+    exact post-conv FP16 multiplier `r_rel`.
+    """
 
     def __init__(self) -> None:
         self._entries: dict[str, tuple[np.ndarray, np.ndarray, tuple[int, int], int]] = {}
+        self._row_scales: dict[str, np.ndarray] = {}
 
-    def set_packed(self, op_name: str, w_f16: np.ndarray, *, group_size: int = 32, n_centroids: int = 16) -> None:
+    def set_packed(
+        self,
+        op_name: str,
+        w_f16: np.ndarray,
+        *,
+        group_size: int = 32,
+        n_centroids: int = 16,
+        row_scale: np.ndarray | None = None,
+    ) -> None:
+        if row_scale is not None:
+            rs = np.asarray(row_scale, dtype=np.float16).reshape(-1)
+            if rs.shape != (int(w_f16.shape[0]),) or not np.all(np.isfinite(rs)) or np.any(rs <= np.float16(0.0)):
+                raise ValueError(f"{op_name}: row_scale must be finite > 0 FP16 shape {(int(w_f16.shape[0]),)}")
+            self._row_scales[op_name] = np.ascontiguousarray(rs, dtype=np.float16)
+        else:
+            self._row_scales.pop(op_name, None)
         self._entries[op_name] = pack_q4_lut_tensor(w_f16, group_size=group_size, n_centroids=n_centroids)
+
+    def row_scale(self, op_name: str) -> np.ndarray | None:
+        return self._row_scales.get(op_name)
+
+    def group_size(self, op_name: str) -> int:
+        return int(self._entries[op_name][3])
 
     def unpack_lut_and_indices(self, op_name: str) -> tuple[np.ndarray, np.ndarray]:
         """Returns `(lut_f16 [G, 16], idx_u8 [G, group_size * in_c])` directly for zero-scan CoreML replay."""

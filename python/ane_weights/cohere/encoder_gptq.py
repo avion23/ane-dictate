@@ -19,6 +19,7 @@ from ane_weights.cohere.quant_pack import (
     cohere_ane_rmsnorm,
     cohere_conv_dw_silu_gauged,
     cohere_q8_sym_codes,
+    compute_w4_row_scales,
     sigmoid_np,
     silu_np,
     simulate_q8_per_channel,
@@ -157,6 +158,7 @@ class _GptqLayerContext:
     wk_obc: bool
     wk_use_col_weights: bool
     balanced_lut: bool
+    per_tensor_row_scale: bool
     gptaq_alpha: float
     use_gptaq: bool
     res_chan_w: np.ndarray
@@ -199,6 +201,8 @@ def _solve_w4_matrix(
     *,
     has_bias: bool,
     row_weights: np.ndarray | None = None,
+    group_rows_override: int | None = None,
+    force_row_weights: bool = False,
     precomputed_moments: tuple[np.ndarray, np.ndarray, float, bool] | None = None,
 ) -> tuple[np.ndarray, float, float, np.ndarray]:
     from ane_weights.cohere.healing import solve_moment_gptq_w4
@@ -219,11 +223,12 @@ def _solve_w4_matrix(
         covariance_is_psd=cov_is_psd,
     )
 
-    eff_rw = row_weights if ctx.jlens_weighting else None
+    eff_rw = row_weights if (ctx.jlens_weighting or force_row_weights) else None
+    eff_group_rows = ctx.group_rows if group_rows_override is None else int(group_rows_override)
     w_q, mse_gptq, mse_rtn = solve_moment_gptq_w4(
         w_f32,
         moment,
-        group_rows=ctx.group_rows,
+        group_rows=eff_group_rows,
         n_centroids=ctx.n_centroids,
         damp_rel=ctx.damp_rel,
         block_cols=ctx.block_cols,
@@ -274,19 +279,52 @@ def _solve_op(
 
     if hess_acc is None:
         raise RuntimeError(f"{op_name}: missing StreamingHessian for W4_LUT op")
-    w_solve = w_f32 if target_w_override is None else np.asarray(target_w_override, dtype=np.float32)
+    w_solve_base = w_f32 if target_w_override is None else np.asarray(target_w_override, dtype=np.float32)
+    r_f16: np.ndarray | None = None
+    eff_group_rows = ctx.group_rows
+    eff_row_weights = row_weights
+    force_rw = False
+    if ctx.per_tensor_row_scale:
+        out_c = int(w_f32.shape[0])
+        r_f16 = compute_w4_row_scales(w_f32, bias=b_f32, name=op_name)
+        r64 = r_f16.astype(np.float64)
+        w_solve = (w_solve_base.astype(np.float64) / r64[:, None]).astype(np.float32)
+        if not np.all(np.isfinite(w_solve)):
+            raise ValueError(f"{op_name}: row-scaled target weight contains non-finite values")
+        r2 = r64 * r64
+        if ctx.jlens_weighting and row_weights is not None:
+            eff_row_weights = np.asarray(row_weights, dtype=np.float64) * r2
+        else:
+            eff_row_weights = r2
+        eff_group_rows = out_c
+        force_rw = True
+    else:
+        w_solve = w_solve_base
     w_q, mse_gptq, mse_rtn, mu = _solve_w4_matrix(
         ctx,
         op_name,
         w_solve,
         hess_acc,
         has_bias=(b_f32 is not None),
-        row_weights=row_weights,
+        row_weights=eff_row_weights,
+        group_rows_override=eff_group_rows,
+        force_row_weights=force_rw,
         precomputed_moments=precomputed_moments,
     )
     w_q_f16 = np.ascontiguousarray(checked_f16(w_q, f"{op_name}.weight"))
-    ctx.override_linear_ops.set_packed(op_name, w_q_f16, group_size=ctx.group_rows, n_centroids=ctx.n_centroids)
-    w_q_f32 = w_q_f16.astype(np.float32)
+    ctx.override_linear_ops.set_packed(
+        op_name,
+        w_q_f16,
+        group_size=eff_group_rows,
+        n_centroids=ctx.n_centroids,
+        row_scale=r_f16,
+    )
+    if r_f16 is not None:
+        w_q_f32 = checked_f16(
+            w_q_f16.astype(np.float64) * r_f16.astype(np.float64)[:, None], f"{op_name}.eff_weight"
+        ).astype(np.float32)
+    else:
+        w_q_f32 = w_q_f16.astype(np.float32)
     b_prop = None if b_f32 is None else checked_f16(b_f32, f"{op_name}.bias").astype(np.float32)
     if b_f32 is not None and ctx.bias_correction:
         b_out = gptq_bias_correction(w_f32, w_q_f32, b_f32, mu, weight_scale=1.0)
@@ -529,6 +567,7 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
         ctx.op_tiers[op_qkv] is PrecisionTier.W4_LUT
         and ctx.jlens_weighting
         and ctx.split_qkv_fisher
+        and not ctx.per_tensor_row_scale
         and (cfg.enc_hidden % ctx.group_rows == 0)
     ):
         need_hess_k = bool(ctx.wk_obc or ctx.wk_use_col_weights or ctx.compute_rtn_baseline)
@@ -950,6 +989,7 @@ def run_sequential_cohere_gptq_w4(
     jlens_weighting: bool = True,
     residual_channel_weights: np.ndarray | None = None,
     balanced_lut: bool = False,
+    per_tensor_row_scale: bool = False,
     split_qkv_fisher: bool = True,
     wk_obc: bool = False,
     wk_use_col_weights: bool = False,
@@ -1059,6 +1099,7 @@ def run_sequential_cohere_gptq_w4(
         wk_obc=wk_obc,
         wk_use_col_weights=wk_use_col_weights,
         balanced_lut=balanced_lut,
+        per_tensor_row_scale=per_tensor_row_scale,
         gptaq_alpha=gptaq_alpha,
         use_gptaq=use_gptaq,
         res_chan_w=res_chan_w,
@@ -1103,6 +1144,7 @@ def run_sequential_cohere_gptq_w4(
         "jlens_weighting": bool(jlens_weighting),
         "gptaq_alpha": float(gptaq_alpha) if use_gptaq else 0.0,
         "balanced_lut": bool(balanced_lut),
+        "per_tensor_row_scale": bool(per_tensor_row_scale),
         "used_peak_guard": gctx.guarded,
         "res_scale": float(gctx.res_scale),
         "swiglu_down_gauge": float(SWIGLU_DOWN_GAUGE),
