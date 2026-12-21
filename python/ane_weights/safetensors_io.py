@@ -291,7 +291,7 @@ def load_vocab(model_dir: str | Path) -> list[str]:
     vocab_path = base / "tokenizer.vocab"
     if not vocab_path.is_file():
         raise FileNotFoundError(f"Missing tokenizer.vocab in {base}")
-    # Split on "\n" only, like std::getline in read_pieces (common.cpp): str.splitlines() also breaks on
+    # Split on "\n" only (like std::getline): str.splitlines() also breaks on
     # \r, \v, \f, \x1c-\x1e, \x85, U+2028 and U+2029, any of which can be (part of) a SentencePiece piece.
     lines = vocab_path.read_bytes().decode("utf-8").split("\n")
     if lines and lines[-1] == "":
@@ -331,12 +331,12 @@ _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
 def _is_control_piece(raw: str) -> bool:
-    """<unk>, <pad> and <|...|> control pieces never reach the transcript (detokenize_words in common.cpp)."""
+    """<unk>, <pad> and <|...|> control pieces never reach the transcript."""
     return raw in ("<unk>", "<pad>") or (len(raw) >= 4 and raw.startswith("<|") and raw.endswith("|>"))
 
 
 def detokenize_words(pieces: list[str], tokens: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Groups SentencePiece tokens into words with end timestamps, matching src/asr/parakeet/common.cpp.
+    """Groups SentencePiece tokens into words with end timestamps.
 
     Like the C++ decoder this works on UTF-8 bytes: control pieces are skipped, and <0xNN> byte-fallback
     pieces contribute the raw byte NN, so a character split over several byte pieces decodes correctly.

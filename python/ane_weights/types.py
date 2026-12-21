@@ -26,7 +26,7 @@ from ane_weights.policy import (
     Q8_OUTLIER_REL_L2,
 )
 
-# Parakeet-TDT-0.6B-v3 architectural constants (matches src/asr/parakeet/common.hpp).
+# Legacy Parakeet-TDT-0.6B-v3 architectural constants (historical; C++ implementation removed).
 RATE = 16000
 MELS = 128
 N_FFT = 512

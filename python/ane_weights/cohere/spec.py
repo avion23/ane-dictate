@@ -553,7 +553,7 @@ def _top1_singular_energy_ratio(arr: np.ndarray, *, n_iters: int = 16) -> float:
 
 
 def expected_cpu_head_v2_keys(cfg: CohereConfig) -> frozenset[str]:
-    """Exact tensor allowlist consumed by `src/asr/cohere/cohere_cpu.cpp::load_cohere_cpu_head` (v2 Matrix8).
+    """Exact tensor allowlist consumed by `src/asr/cohere/cohere_loader.cpp::load_cohere_cpu_head` (v2 Matrix8).
 
     Eternal Law: any dead/unreferenced weight (e.g. `aux_ctc`, duplicate FP16 embeddings) or missing key fails
     loudly before `cpu_head.safetensors` is written.

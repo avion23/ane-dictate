@@ -428,7 +428,7 @@ TRAIN_PROMPTS: tuple[tuple[str, str], ...] = (
 # ---------------------------------------------------------------------------
 # 64-clip held-out test bank (58 unique speech prompts + 6 non-speech clips)
 # Completely disjoint from TRAIN_PROMPTS, eval/quality.py, bench/latency.py,
-# gptq.py, distill_ane.py, and librispeech_human.
+# gptq.py and librispeech_human.
 # ---------------------------------------------------------------------------
 TECHNICAL_TEST_PROMPTS: tuple[str, ...] = (
     "Inspect the quantization scale vector before exporting the compiled neural graph.",

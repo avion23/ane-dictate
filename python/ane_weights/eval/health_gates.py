@@ -33,7 +33,7 @@ from ane_weights.types import RATE
 
 CLI_DESCRIPTION = "Run the 5 immutable merge-blocking ASR health gates (multilingual, cafe, multi-piece, silence, RTF)"
 
-# Strictly disjoint health-gate sentences (zero overlap with gptq.py, distill_ane.py, tts_corpus.py, quality.py).
+# Strictly disjoint health-gate sentences (zero overlap with gptq.py, tts_corpus.py, quality.py).
 GATE_EN_CLAUSES: tuple[tuple[str, str], ...] = (
     ("Samantha", "Morning espresso machines rattle loudly beside the window table."),
     ("Daniel", "Every streaming chunk boundary preserves the final spoken consonant."),

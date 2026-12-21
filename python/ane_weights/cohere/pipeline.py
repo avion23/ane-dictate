@@ -4,8 +4,8 @@ Drives an explicit, introspectable FSM from an immutable `model.stock.safetensor
   1. Clean stock verification (`inspect_cohere_checkpoint`)
   2. Control-token vitality (norm floor + unused `<|spltoken*|>` centroid cosine) and data-driven 3-tier
      `FP16`/`Q8`/`W4_LUT` outlier/kurtosis/rank-1 protection planning (`build_encoder_q4_protection_plan`)
-  3. Staged CoreML ANE export enforcing exact `cpu_head_v2` allowlist, 100% ANE placement (`cpu_ops == 0`),
-     and hard iOS Jetsam byte ceilings (`<= 1,280 MiB` for `q4`, `<= 2,400 MiB` for `q8`)
+  3. Staged CoreML ANE export enforcing exact `cpu_head_v2`/`v3`/`v3_hybrid` allowlist, 100% ANE placement
+     (`cpu_ops == 0`), and hard iOS Jetsam byte ceilings (`<= 1,280 MiB` for `q4`, `<= 2,400 MiB` for `q8`)
   4. Optional paired quality (`eval quality` + `eval compare --gate`) and daemon latency (`bench/latency.py --baseline`)
      non-inferiority gates
   5. Atomic promotion to `--out` ONLY when every requested gate passes (existing bundle stays untouched on failure).
@@ -1274,7 +1274,7 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
     p_ver = sub.add_parser(
         CoherePipelineSubcommand.VERIFY.value,
         help=(
-            "Audit an already-exported Cohere .mlmodelc + cpu_head_v2 bundle directly from disk "
+            "Audit an already-exported Cohere .mlmodelc + cpu_head_v2/v3/v3_hybrid bundle directly from disk "
             "(ANE Q8 fp8<150 MAC law, vitality, allowlist, Jetsam budget; no re-export)."
         ),
     )

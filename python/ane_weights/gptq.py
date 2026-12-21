@@ -131,7 +131,7 @@ CALIBRATION_PROMPTS: tuple[tuple[str, int, str], ...] = (
 
 
 # Calibration prompts in the six languages the health gates hold a WER ceiling for, three each. Disjoint from
-# CALIBRATION_PROMPTS, distill_ane.DISTILL_PROMPTS, tts_corpus, bench/latency.py and every evaluation set
+# CALIBRATION_PROMPTS, tts_corpus, bench/latency.py and every evaluation set
 # (eval/quality.py, eval/multilingual.py, eval/health_gates.py): (language, words per minute, text).
 MULTILINGUAL_CALIBRATION_PROMPTS: tuple[tuple[str, int, str], ...] = (
     ("en", 175, "The lighthouse keeper logged seventeen passing freighters before the fog rolled in."),

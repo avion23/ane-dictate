@@ -37,7 +37,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "coremltools", marker = "extra == 'coreml'", specifier = ">=9.0" },
+    { name = "coremltools", marker = "extra == 'coreml'", specifier = ">=9.0,<10.0" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "pyarrow", marker = "extra == 'corpus'", specifier = ">=15.0" },
     { name = "safetensors", specifier = ">=0.4" },

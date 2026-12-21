@@ -935,7 +935,7 @@ void LiveStream::trim_if_needed(const float *window, size_t window_len) {
     if (window_len <= timed_window_limit)
         return;
 
-    // Adjacent TDT words can share one 80 ms encoder boundary frame (`start_next` up to 1 frame before `end_i`).
+    // Adjacent words can share one 80 ms encoder boundary frame (`start_next` up to 1 frame before `end_i`).
     // Never search or cut past `start_next`: the next anchor word's onset may be an unvoiced consonant
     // (f, s, p, t, k, h) quieter than the room, and because `boundary_slack` (80 ms) < `quietest_point`'s 100 ms
     // window, searching up to `end_i > start_next` falls back to `end_i` and clips <= 80 ms off word i + 1.

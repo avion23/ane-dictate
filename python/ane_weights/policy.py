@@ -29,14 +29,14 @@ Q8_INT8_MAX: float = 127.0
 Q4_OUTLIER_UNI_REL: float = 2.0
 LINEAR2_PRE_SCALE: float = 0.5
 
-# Hybrid Q4 policy: keep early/late layers {0, 1, 2, 22, 23}, joint.enc, and all attention/conv projections
-# in Q8/FP16; quantize only middle-layer (L3..L21) Macaron FFN blocks (ff1/ff2) to 4-bit LUTs.
+# Legacy Parakeet-TDT-0.6B-v3 (24L) Q4 policy constants (historical;
+# Cohere uses build_encoder_q4_protection_plan in cohere/spec.py).
 Q4_HYBRID_PROTECTED_LAYERS: frozenset[int] = frozenset({0, 1, 2, 22, 23})
 Q4_HYBRID_MACARON_SUFFIXES: frozenset[str] = frozenset({"ff1_up", "ff1_down", "ff2_up", "ff2_down"})
 
 
 class Q4Policy(StrEnum):
-    """Which Cohere Transcribe 2.0 linear ops stay Q8/FP16 vs. 4-bit LUT when exporting `--precision q4`."""
+    """Legacy Parakeet Q4 policy selector (retained for policy/test compatibility)."""
 
     LEGACY = "legacy"
     HYBRID = "hybrid"
@@ -45,7 +45,7 @@ class Q4Policy(StrEnum):
 LN_PEAK_GUARD_SCALE: float = 0.25
 LN_PEAK_GUARD_FLOOR: float = 1.0
 LN_EPS_FP16: float = FP16_MIN_NORMAL
-# FP32 reference epsilon of LayerNorm and of the BatchNorm folded into the depthwise conv (common.hpp).
+# FP32 reference epsilon of LayerNorm and of the BatchNorm folded into the depthwise conv.
 NORM_EPS: float = 1e-5
 # Largest LN_EPS_FP16 / min centered variance the residual gauge may leave at a LayerNorm input of L1..L23,
 # i.e. min_var >= 500 * LN_EPS_FP16 after scaling. LayerNorm(alpha x; eps) == LayerNorm(x; eps / alpha^2), so
@@ -112,7 +112,7 @@ def default_model_dir(name: str = "cohere") -> Path:
 
 
 def conformer_bn_scale(gamma: np.ndarray, var: np.ndarray, eps: float = NORM_EPS) -> np.ndarray:
-    """Per-channel FP32 BatchNorm scale gamma / sqrt(var + eps), the arithmetic of load_ane (cohere_ane.cpp).
+    """Per-channel FP32 BatchNorm scale gamma / sqrt(var + eps).
 
     Singular at var + eps <= 0 (the square root leaves the reals) and unbounded as it approaches 0 from above,
     so non-finite inputs, var + eps <= 0 and a non-finite result all raise instead of propagating NaN/Inf.

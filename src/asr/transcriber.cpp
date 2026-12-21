@@ -626,7 +626,7 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
 }
 
 bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool overlaps_next, bool has_model_timestamps) {
-    constexpr size_t cut_echo_window = sample_rate * 12 / 100; // 120 ms (~1.5 FastConformer 80 ms frames)
+    constexpr size_t cut_echo_window = sample_rate * 12 / 100; // 120 ms (~1.5 encoder 80 ms frames)
     bool merged = false;
     if (seam.overlap_end != 0) {
         const size_t overlap_start = seam.overlap_end - Transcriber::piece_overlap;

@@ -263,7 +263,7 @@ class LiveStream {
     static constexpr float fast_confidence = 0.90f;
     static constexpr float fast_margin = 0.35f;
     static constexpr float follower_confidence = 0.90f;
-    static constexpr size_t live_tick_ms = audio::live_tick_ms; // 80 ms = 1 FastConformer 8x frame
+    static constexpr size_t live_tick_ms = audio::live_tick_ms; // 80 ms = 1 8x-subsampled encoder frame
     static constexpr size_t next_tick_sample(size_t scheduled, size_t total_samples) {
         return std::max(scheduled + audio::live_tick_samples, total_samples + audio::live_tick_samples / 2);
     }

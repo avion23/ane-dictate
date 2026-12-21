@@ -46,7 +46,7 @@ def _slaney_edges_hz() -> np.ndarray:
 
 
 def slaney_filterbank() -> np.ndarray:
-    """Librosa Slaney mel filterbank [128, 257] matching src/asr/parakeet/common.cpp."""
+    """Librosa Slaney mel filterbank [128, 257]."""
     edges = _slaney_edges_hz()
     freqs = np.arange(BINS, dtype=np.float64) * (16000.0 / N_FFT)
     bank = np.zeros((MELS, BINS), dtype=np.float32)
@@ -54,7 +54,7 @@ def slaney_filterbank() -> np.ndarray:
         lo, mid, hi = edges[m], edges[m + 1], edges[m + 2]
         rising = (freqs - lo) / (mid - lo)
         falling = (hi - freqs) / (hi - mid)
-        # common.cpp rounds the triangle weight to FP32 before applying the Slaney area normalization.
+        # Round the triangle weight to FP32 before applying the Slaney area normalization.
         w = np.maximum(0.0, np.minimum(rising, falling)).astype(np.float32).astype(np.float64)
         bank[m] = (w * (2.0 / (hi - lo))).astype(np.float32)
     return bank
@@ -81,7 +81,7 @@ def compute_mel(
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
     """Normalized log-mel [1, frames, 128] float32 plus raw log-mel diagnostics.
 
-    mag_mode='l2' uses re^2 + im^2 (NeMo standard); 'l1' uses (|re| + |im|)^2 (parakeet_mlx.cpp).
+    mag_mode='l2' uses re^2 + im^2 (NeMo standard); 'l1' uses (|re| + |im|)^2.
     """
     mode = mag_mode if isinstance(mag_mode, MagMode) else MagMode(mag_mode)
     x = np.asarray(samples, dtype=np.float32)

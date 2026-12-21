@@ -13,7 +13,7 @@
 namespace dictate {
 namespace {
 // 10 x 16 ms (256 samples). MacBook Pro CoreAudio DMA bursts arrive in 64 ms (1,024-sample = 4 x 256) quanta and
-// FastConformer frames span 80 ms (1,280 = 5 x 256), so 256-sample buffers flush every burst with zero remainder.
+// Encoder frames span 80 ms (1,280 = 5 x 256), so 256-sample buffers flush every burst with zero remainder.
 constexpr size_t buffers = audio::capture_buffer_count, buffer_samples = audio::capture_buffer_samples;
 constexpr auto route_retry_interval = std::chrono::milliseconds(150);
 constexpr auto route_recovery_grace = std::chrono::milliseconds(5000);

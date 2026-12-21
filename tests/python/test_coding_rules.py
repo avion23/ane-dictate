@@ -2339,6 +2339,8 @@ def test_markdown_relative_links_and_assets_exist() -> None:
         *(p.resolve() for p in SRC_ROOT.rglob("README.md")),
         (PYTHON_ROOT / "ane_weights" / "README.md").resolve(),
         (BENCH_ROOT / "README.md").resolve(),
+        (REPO_ROOT / "docs" / "cohere-transcribe-architecture.md").resolve(),
+        (REPO_ROOT / "docs" / "homebrew-2026.md").resolve(),
     }
     violations: list[str] = []
     slug_cache: dict[Path, set[str]] = {}

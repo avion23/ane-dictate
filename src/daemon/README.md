@@ -22,6 +22,6 @@ Loading a warm CoreML ANE encoder takes ~89–194 ms (`cohere-coreml`). Keeping 
   - Kernel `EOF` / `ECONNRESET` detects crashed clients/daemons immediately without heartbeat polling.
 
 ## Constraints & Invariants
-- **Unbounded `START`/`STOP` duration:** Removed the 5-minute `max_record_samples` cap; socket recordings use `SampleWindow::Mode::unbounded`, while live dictation bounds unread memory via `sliding_window` (`60 s`).
+- **Unbounded `START`/`STOP` duration:** No 5-minute recording cap; socket recordings use `SampleWindow::Mode::unbounded`, while live dictation bounds unread memory via `sliding_window` (`60 s`).
 - **RAII resource lifetimes:** File descriptors (`ipc::Fd`, `WakeSignal`), `Listener` socket/lock cleanup, and hotkey/recorder scopes tie cleanup directly to destructors.
 - **No silent hotkey/recorder races:** All `SessionState` transitions execute on the single `EngineActor` thread through `Engine::transition` with zero locks.

@@ -462,12 +462,12 @@ def render_cohere_hf_model_card(
     ]
 
     cli_hint = {
-        "coreml_q8": "`ane-dictate download --model cohere` (or `--model cohere-q8`)",
-        "coreml_q4": "`ane-dictate download --model cohere-q4`",
+        "coreml_q8": "*(retired; `ane-dictate download` ships unified `coreml_q4`)*",
+        "coreml_q4": "`ane-dictate download --model cohere` (alias: `--model cohere-q4`)",
     }
     target_hint = {
-        "coreml_q8": "macOS (Apple silicon, optimal accuracy)",
-        "coreml_q4": "iOS (`>= 6 GB` RAM) & macOS",
+        "coreml_q8": "Retired historical ref. (macOS)",
+        "coreml_q4": "macOS (Apple silicon) & iOS (`>= 6 GB` RAM)",
     }
 
     for subdir in ordered_keys:
