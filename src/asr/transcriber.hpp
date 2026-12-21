@@ -142,9 +142,8 @@ class Transcriber {
 
 // Whether the piece samples[0, cut) of samples[0, n) ends inside speech, so that the next piece has to start
 // `overlap` samples before `cut`. False for the last piece (cut >= n), for a piece of no more than two overlaps, and
-// when the audio around the cut is silent: the 100 ms centered at the cut (the window of quietest_point()) are below
-// the level of speech (-60 dBFS), or is_silent() holds for the shortest span it judges, those 100 ms widened by
-// 25 ms on each side.
+// when `cut` lies inside a contiguous >= 600 ms inter-utterance pause (below speech/room-floor threshold); brief
+// <= 300 ms breaths keep overlap for bidirectional sentence context.
 bool cut_needs_overlap(const float *samples, size_t n, size_t cut, size_t overlap);
 
 // Gives the words of a piece of `size` samples that have no timestamp one by their share of its characters.

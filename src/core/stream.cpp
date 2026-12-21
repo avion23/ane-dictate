@@ -347,6 +347,7 @@ void LiveStream::rest(const float *window, size_t window_len) {
     if (phase_ == Phase::settled && judged_end_ - rest_since_ >= compact_pause && agreement_.pending.empty() &&
         (!tail_dropped_ || window_len > timed_window_limit)) {
         clear_words(agreement_);
+        clear_cut_echo_guard();
         last_words_.clear();
         decidedness_ = 1.f;
         speech_rms_ = 0.0;
@@ -532,6 +533,7 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
         }
     }
     clamp_and_repair_timestamps(timed, window, window_len);
+    absorb_cut_boundary_echo(timed);
 
     // A word the model is confident of (with clear rival-token lead), followed by a plausible onset word.
     // Written so that a NaN confidence or margin is not.
@@ -710,6 +712,7 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
                 const size_t lo = std::min(frontier, window_len);
                 const size_t hi = std::clamp(timed.front().start_sample, lo, window_len);
                 const size_t cut = quietest_point(window, std::max(lo, hi - std::min(hi, pre_roll)), hi);
+                record_mid_speech_cut_guard();
                 clear_words(agreement_);
                 last_words_.clear();
                 decidedness_ = 1.f;
@@ -747,6 +750,8 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
     if (out_end)
         *out_end = aligned->from + aligned->emitted;
     const size_t emitted_count = aligned->emitted;
+    if (emitted_count > 0)
+        clear_cut_echo_guard();
     std::string typed = std::move(aligned->text);
     // The pending words are the last words of `timed`. Their geometric mean confidence, in log space; written so that
     // a NaN confidence takes the floor.
@@ -804,7 +809,10 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
             const size_t hi = std::min(window_len, lo + stream_rate / 5); // <= 200 ms past stall_frontier
             const size_t cut = lo < hi ? quietest_point(window, lo, hi) : lo;
             if (cut > 0) {
+                record_mid_speech_cut_guard();
                 apply_trim_cut(cut, window_len, stall_frontier);
+                if (!agreement_.committed.empty())
+                    clear_cut_echo_guard();
                 last_eval_end_ = offset_;
                 return typed;
             }
@@ -850,6 +858,8 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
         const bool open_tail = agreement_.open_tail && covered > 0;
         clear_words(agreement_);
         agreement_.open_tail = open_tail;
+        agreement_.open_tail_punct.clear();
+        agreement_.open_tail_punct_runs = 0;
         agreement_.typed_end = frontier;
         for (size_t i = 0; i < covered; ++i) {
             agreement_.committed.push_back(timed[i].text);
@@ -864,6 +874,7 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
     const size_t lo = std::min(frontier, window_len);
     const size_t hi = std::clamp(timed.front().start_sample, lo, window_len);
     const size_t cut = quietest_point(window, std::max(lo, hi - std::min(hi, pre_roll)), hi);
+    record_mid_speech_cut_guard();
     clear_words(agreement_);
     last_words_.clear();
     decidedness_ = 1.f;
@@ -977,10 +988,74 @@ void LiveStream::trim_if_needed(const float *window, size_t window_len) {
     }
 }
 
+void LiveStream::clear_cut_echo_guard() noexcept {
+    cut_echo_guard_ = false;
+    last_cut_word_.clear();
+    last_cut_abs_start_ = 0;
+    last_cut_abs_end_ = 0;
+}
+
+void LiveStream::record_mid_speech_cut_guard() noexcept {
+    if (agreement_.committed.empty()) {
+        clear_cut_echo_guard();
+        return;
+    }
+    last_cut_word_ = agreement_.committed.back();
+    const size_t rel_start = agreement_.committed_starts.empty() ? size_t(0) : agreement_.committed_starts.back();
+    const size_t rel_end =
+        std::max(agreement_.typed_end, agreement_.committed_ends.empty() ? size_t(0) : agreement_.committed_ends.back());
+    last_cut_abs_start_ = offset_ + rel_start;
+    last_cut_abs_end_ = offset_ + rel_end;
+    cut_echo_guard_ = true;
+}
+
+void LiveStream::absorb_cut_boundary_echo(const std::vector<Word> &timed) {
+    if (!cut_echo_guard_ || !agreement_.committed.empty() || timed.empty() || last_cut_word_.empty())
+        return;
+    const Word &w0 = timed.front();
+    if (w0.end_sample == 0)
+        return;
+    constexpr size_t cut_echo_slack = stream_rate * 12 / 100; // 120 ms
+    constexpr size_t cut_echo_tail = stream_rate * 24 / 100;  // 240 ms
+    const size_t w0_abs_start = offset_ + w0.start_sample;
+    const size_t w0_abs_end = offset_ + w0.end_sample;
+    const bool competes =
+        last_cut_abs_end_ > last_cut_abs_start_ &&
+        intervals_compete(last_cut_abs_start_, last_cut_abs_end_, w0_abs_start, w0_abs_end);
+    const bool boundary_echo =
+        offset_ <= last_cut_abs_end_ + cut_echo_slack && w0.start_sample <= cut_echo_slack &&
+        w0_abs_end <= last_cut_abs_end_ + cut_echo_tail;
+    if (same_word(w0.text, last_cut_word_) && (competes || boundary_echo)) {
+        agreement_.committed.push_back(last_cut_word_);
+        agreement_.committed_starts.push_back(w0.start_sample);
+        agreement_.committed_ends.push_back(w0.end_sample);
+        agreement_.typed_end = std::max(agreement_.typed_end, w0.end_sample);
+        clear_cut_echo_guard();
+    }
+}
+
 std::string LiveStream::apply_long_cut(std::string_view head_text, size_t cut_at) {
+    const bool had_committed = !agreement_.committed.empty();
+    const std::string prev_word = had_committed ? agreement_.committed.back() : std::string{};
+    const size_t prev_abs_start =
+        had_committed ? (offset_ + (agreement_.committed_starts.empty() ? size_t(0) : agreement_.committed_starts.back()))
+                      : 0;
+    const size_t prev_abs_end =
+        had_committed
+            ? (offset_ + std::max(agreement_.typed_end,
+                                  agreement_.committed_ends.empty() ? size_t(0) : agreement_.committed_ends.back()))
+            : 0;
     std::string typed = advance(agreement_, head_text);
     // Committed words carried past the cut keep their place in the audio: move them to the new window origin.
     shift_committed_origin(agreement_, cut_at);
+    if (had_committed && agreement_.committed.empty()) {
+        last_cut_word_ = prev_word;
+        last_cut_abs_start_ = prev_abs_start;
+        last_cut_abs_end_ = prev_abs_end;
+        cut_echo_guard_ = true;
+    } else {
+        clear_cut_echo_guard();
+    }
     append_hud_committed(typed);
     last_words_.clear();
     decidedness_ = 1.f;
@@ -1051,6 +1126,7 @@ std::string LiveStream::finish(std::optional<std::string_view> final_text, bool 
     last_words_.clear();
     decidedness_ = 1.f;
     punct_pass_attempted_ = false;
+    clear_cut_echo_guard();
     return typed;
 }
 
@@ -1105,12 +1181,14 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
     out.words = transcribe(conditioned_buf_.data(), conditioned_buf_.size(), Pass::finish);
     if (!out.words.empty()) {
         clamp_and_repair_timestamps(out.words, tail, tail_len);
+        absorb_cut_boundary_echo(out.words);
         const TimedWords timed{out.words};
         const auto emit_final_tail = [&](size_t from) {
             out.typed_word_begin = from;
             out.typed_word_end = timed.size();
             out.typed = emit_timed(agreement_, timed, from, timed.size(), Tail::close);
             clear_words(agreement_);
+            clear_cut_echo_guard();
             append_hud_committed(out.typed);
             last_words_.clear();
             decidedness_ = 1.f;
@@ -1148,6 +1226,13 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
                         }
                     }
                     fb = std::max(fb, watermark_index_timed(timed, frontier));
+                    if (fb < timed.size() && !agreement_.committed.empty() &&
+                        same_word(timed.text(fb), agreement_.committed.back())) {
+                        const size_t last_start =
+                            agreement_.committed_starts.empty() ? size_t(0) : agreement_.committed_starts.back();
+                        if (intervals_compete(last_start, frontier, timed.start(fb), timed.end(fb)))
+                            ++fb;
+                    }
                 }
                 return fb;
             }();
@@ -1162,6 +1247,7 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
     if (agreement_.committed.empty() && !agreement_.open_tail && !agreement_.pending.empty() &&
         (decidedness_ < uncertain_confidence || empty_retraction_ticks_ >= 1)) {
         clear_words(agreement_);
+        clear_cut_echo_guard();
         last_words_.clear();
         decidedness_ = 1.f;
         tail_dropped_ = false;

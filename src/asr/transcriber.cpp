@@ -151,24 +151,43 @@ static_assert(hyphen_compound_subsumes("Jong-Un.", "Jong", true) &&
 } // namespace
 
 bool cut_needs_overlap(const float *samples, size_t n, size_t cut, size_t overlap) {
-    constexpr size_t half = audio::min_speech_span / 2;
+    constexpr size_t half = audio::min_speech_span / 2;    // 75 ms -> 150 ms local cut window
+    constexpr size_t quiet_half = sample_rate / 20;        // 50 ms -> 100 ms quietest_point window
+    constexpr size_t min_utt_pause = sample_rate * 6 / 10; // 600 ms contiguous inter-utterance pause
+    constexpr size_t cell = sample_rate / 100;             // 10 ms
     static_assert(2 * half >= sample_rate / 10, "the window covers the 100 ms quietest_point() centers the cut in");
-    constexpr size_t quiet_half = sample_rate / 20;
     if (cut >= n || cut <= 2 * overlap || cut < half)
         return false;
     const size_t q_end = std::min(n, cut + quiet_half);
     const size_t q_len = q_end - (cut - quiet_half);
-    // The 100 ms quietest_point() centered the cut in are below the level of speech or are steady room ambient
-    // pause relative to the piece before the cut: a real pause needs no overlap.
-    if (ac_level(samples + cut - quiet_half, q_len) < audio::speech_gate_rms)
-        return false;
     const size_t h_end = std::min(n, cut + half);
     const size_t h_len = h_end - (cut - half);
-    // Require at least min_speech_span (150 ms) of steady room floor so brief 100 ms consonant closures inside
-    // rapid Italian/Romance phrases still overlap cleanly, while real >=150 ms inter-clause pauses skip overlap.
-    if (trailing_silence(samples, h_end, h_len))
-        return false;
-    return !is_silent(samples + cut - half, h_len);
+    const bool locally_quiet = ac_level(samples + cut - quiet_half, q_len) < audio::speech_gate_rms ||
+                               trailing_silence(samples, h_end, h_len) || is_silent(samples + cut - half, h_len);
+    if (!locally_quiet)
+        return true;
+
+    // Expand left and right from `cut` in 10 ms cells to measure the true contiguous pause duration regardless
+    // of where quietest_point() landed inside the silence. Brief <=300 ms mid-sentence breaths keep 1.0 s overlap
+    // for bidirectional punctuation/casing context; >=600 ms inter-utterance pauses skip overlap.
+    const size_t ref_lo = cut > 2 * sample_rate ? cut - 2 * sample_rate : 0;
+    const double ref_rms = ac_level(samples + ref_lo, cut - ref_lo);
+    const double quiet_thresh =
+        std::max(audio::speech_gate_rms, std::min(audio::ambient_ceiling_rms, audio::ambient_tail_ratio * ref_rms));
+    const double quiet_var = quiet_thresh * quiet_thresh;
+    const size_t left_lim = cut > min_utt_pause ? cut - min_utt_pause : 0;
+    const size_t right_lim = std::min(n, cut + min_utt_pause);
+
+    size_t pause_lo = cut;
+    while (pause_lo >= left_lim + cell && cell_variance_10ms(samples + pause_lo - cell) < quiet_var)
+        pause_lo -= cell;
+    size_t pause_hi = cut;
+    while (pause_hi + cell <= right_lim && cell_variance_10ms(samples + pause_hi) < quiet_var) {
+        pause_hi += cell;
+        if (pause_hi - pause_lo >= min_utt_pause)
+            return false;
+    }
+    return (pause_hi - pause_lo) < min_utt_pause;
 }
 
 void place_untimed(std::vector<Word> &words, size_t size) {
@@ -556,7 +575,8 @@ bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool o
             merge_overlap_words_impl(seam.pending, head, overlap_start, seam.overlap_end, next_after_head,
                                      &tail_unmatched_from_a);
             size_t tail_begin = head_count;
-            if (has_model_timestamps && head_unheard_tail && !seam.pending.empty() && tail_begin < words.size() &&
+            if (has_model_timestamps && (head_unheard_tail || tail_unmatched_from_a) && !seam.pending.empty() &&
+                tail_begin < words.size() &&
                 seam.pending.back().end_sample + cut_echo_window >= seam.overlap_end &&
                 words[tail_begin].start_sample <= seam.overlap_end + cut_echo_window &&
                 words[tail_begin].start_sample <= seam.pending.back().end_sample + cut_echo_window &&

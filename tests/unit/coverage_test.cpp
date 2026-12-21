@@ -308,6 +308,50 @@ void test_splice_seam_period_stripping_and_timestamps() {
         splice_hole_words(words, std::move(more), 0, 2000, true, true);
         check(words.size() == 3 && words[0].text == "x", "head+tail replaces when hole has strictly more words");
     }
+
+    // Multi-word (2- and 3-word) seam deduplication on head, tail, and interior holes.
+    {
+        std::vector<Word> words = {make_word("we", 10000, 12000), make_word("should", 12000, 15000),
+                                   make_word("go", 15000, 18000)};
+        std::vector<Word> hole = {make_word("today", 2000, 6000), make_word("we", 6000, 8000),
+                                  make_word("should", 8000, 10000)};
+        splice_hole_words(words, std::move(hole), 0, 12000, true, false);
+        check(words.size() == 4 && words[0].text == "today" && words[1].text == "we" && words[2].text == "should" &&
+                  words[3].text == "go",
+              "head splice deduplicates 2-word overlap phrase");
+    }
+    {
+        std::vector<Word> words = {make_word("keep", 1000, 3000), make_word("track", 3000, 6000),
+                                   make_word("of", 6000, 8000)};
+        std::vector<Word> hole = {make_word("keep", 0, 2000), make_word("track", 2000, 4000),
+                                  make_word("of", 4000, 6000), make_word("context", 6000, 9000)};
+        splice_hole_words(words, std::move(hole), 3500, 14000, false, true);
+        check(words.size() == 4 && words[0].text == "keep" && words[1].text == "track" && words[2].text == "of" &&
+                  words[3].text == "context",
+              "tail splice deduplicates 3-word overlap phrase");
+    }
+    {
+        // Interior hole replaces existing stray word inside (slice_start, slice_end) and dedups 2-word seams.
+        std::vector<Word> words = {make_word("a", 0, 2000), make_word("b", 2000, 4000),
+                                   make_word("stray", 7000, 9000), make_word("e", 13000, 15000),
+                                   make_word("f", 15000, 17000)};
+        std::vector<Word> hole = {make_word("a", 0, 1000), make_word("b", 1000, 2000),
+                                  make_word("c", 2500, 4500), make_word("d", 4500, 6500),
+                                  make_word("e", 7500, 9500), make_word("f", 9500, 11500)};
+        splice_hole_words(words, std::move(hole), 5000, 12000, false, false);
+        check(words.size() == 6 && words[0].text == "a" && words[1].text == "b" && words[2].text == "c" &&
+                  words[3].text == "d" && words[4].text == "e" && words[5].text == "f",
+              "interior splice replaces stray word inside slice and deduplicates 2-word seams");
+    }
+    {
+        // Genuine spoken repeat ("that that") inside a hole is preserved (never collapsed within hole_words).
+        std::vector<Word> words = {make_word("know", 0, 4000), make_word("works", 16000, 20000)};
+        std::vector<Word> hole = {make_word("that", 1000, 3500), make_word("that", 4000, 6500)};
+        splice_hole_words(words, std::move(hole), 5000, 15000, false, false);
+        check(words.size() == 4 && words[0].text == "know" && words[1].text == "that" && words[2].text == "that" &&
+                  words[3].text == "works",
+              "interior splice preserves genuine spoken 'that that' inside hole");
+    }
 }
 
 } // namespace

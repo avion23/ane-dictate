@@ -205,12 +205,16 @@ template <class Transcript> std::optional<size_t> resume_point(const Agreement &
                 ++covered;
                 continue;
             }
-            if (words.has_starts() && covered + 1 == from && words.start(covered) <= frontier + frontier_slack &&
-                (same_word(words.text(covered), state.committed.back()) ||
-                 (words.start(covered) < frontier && covered + 1 < words.size() &&
-                  words.end(covered) == words.start(covered + 1)))) {
-                ++covered;
-                continue;
+            if (words.has_starts() && covered + 1 == from && words.start(covered) <= frontier + frontier_slack) {
+                const size_t last_start = state.committed_starts.empty() ? 0 : state.committed_starts.back();
+                const bool competes_with_last =
+                    intervals_compete(last_start, frontier, words.start(covered), words.end(covered));
+                if (same_word(words.text(covered), state.committed.back()) || competes_with_last ||
+                    (words.start(covered) < frontier && covered + 1 < words.size() &&
+                     words.end(covered) == words.start(covered + 1))) {
+                    ++covered;
+                    continue;
+                }
             }
             break;
         }
@@ -246,14 +250,19 @@ std::string emit(Agreement &state, const Transcript &words, size_t from, size_t 
             }
         }
         state.open_tail = false;
+        state.open_tail_punct.clear();
+        state.open_tail_punct_runs = 0;
     }
     for (size_t i = from; i < to; ++i) {
         if (state.typed || !text.empty())
             text += ' ';
         std::string_view word = words.text(i);
         if (tail == Tail::open && i + 1 == words.size()) {
-            word.remove_suffix(trailing_punct(word).size());
+            const std::string_view held_punct = trailing_punct(word);
+            word.remove_suffix(held_punct.size());
             state.open_tail = true;
+            state.open_tail_punct.assign(held_punct);
+            state.open_tail_punct_runs = 1u;
         }
         std::string emitted_word(word);
         if (i == from && !had_open_tail && !state.committed.empty() &&
@@ -294,6 +303,33 @@ std::optional<CommitResult> commit_each(Agreement &state, const Transcript &word
     size_t agreed = 0;
     while (agreed < std::min(matched, avail) && run(agreed) >= min_runs(from + agreed))
         ++agreed;
+    // LocalAgreement-2 for irreversible punctuation: hold back emitting open_tail punctuation on a 1-tick flip,
+    // and hold back active-speech words whose terminal sentence stop was absent on the previous tick.
+    if (state.open_tail && tail != Tail::close) {
+        std::string_view cur_open_punct;
+        if (from > 0 && from <= words.size() && !state.committed.empty() &&
+            same_word(words.text(from - 1), state.committed.back())) {
+            cur_open_punct = trailing_punct(words.text(from - 1));
+        }
+        if (state.open_tail_punct_runs > 0 && cur_open_punct == state.open_tail_punct) {
+            ++state.open_tail_punct_runs;
+        } else {
+            state.open_tail_punct.assign(cur_open_punct);
+            state.open_tail_punct_runs = 1u;
+        }
+        if (tail == Tail::keep && agreed > 0 && state.open_tail_punct_runs < 2u)
+            agreed = 0;
+    }
+    if (tail != Tail::close) {
+        for (size_t k = 0; k < agreed; ++k) {
+            const bool is_interior = (from + k + 1) < words.size();
+            if ((tail == Tail::keep || is_interior) && k < state.pending.size() &&
+                ends_with_sentence_stop(words.text(from + k)) && !ends_with_sentence_stop(state.pending[k])) {
+                agreed = k;
+                break;
+            }
+        }
+    }
     auto text = emit(state, words, from, from + agreed, tail);
     const size_t first = from + agreed;
     // A repeated word that stays pending keeps its run; one that is new or follows a changed word starts at 1.
@@ -354,8 +390,11 @@ void drop_committed_prefix(Agreement &state, size_t count) {
                                    state.committed_ends.begin() + std::ptrdiff_t(count));
     else
         state.committed_ends.clear();
-    if (state.committed.empty())
+    if (state.committed.empty()) {
         state.open_tail = false;
+        state.open_tail_punct.clear();
+        state.open_tail_punct_runs = 0;
+    }
 }
 
 
@@ -445,6 +484,8 @@ void clear_words(Agreement &state) {
     state.pending.clear();
     state.pending_runs.clear();
     state.open_tail = false;
+    state.open_tail_punct.clear();
+    state.open_tail_punct_runs = 0;
 }
 
 

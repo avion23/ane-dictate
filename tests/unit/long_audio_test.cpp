@@ -496,7 +496,8 @@ int main() {
         merge_overlap_words(none, {}, 0, 16000);
         check(none.empty(), "merge: nothing heard twice is nothing");
 
-        // cut_needs_overlap(): only a cut through speech, never the last piece or a short one.
+        // cut_needs_overlap(): keep overlap across brief stop closures (100 ms) and breaths (300 ms);
+        // skip overlap only for the last piece, a short piece, or a >= 600 ms inter-utterance pause.
         std::vector<float> tone(6 * sample_rate);
         for (size_t i = 0; i < tone.size(); ++i)
             tone[i] = 0.2f * std::sin(2.f * 3.1415926f * 440.f * float(i) / float(sample_rate));
@@ -505,20 +506,50 @@ int main() {
         check(!cut_needs_overlap(tone.data(), cut, cut, overlap), "overlap: not after the last piece");
         check(!cut_needs_overlap(tone.data(), tone.size(), 2 * overlap, overlap), "overlap: not for a piece of two overlaps");
         std::fill(tone.begin() + std::ptrdiff_t(cut - sample_rate / 20), tone.begin() + std::ptrdiff_t(cut + sample_rate / 20), 0.f);
-        check(!cut_needs_overlap(tone.data(), tone.size(), cut, overlap), "overlap: not in a pause of 100 ms");
+        check(cut_needs_overlap(tone.data(), tone.size(), cut, overlap), "overlap: keeps overlap across 100 ms stop closure");
+        std::fill(tone.begin() + std::ptrdiff_t(cut - sample_rate * 15 / 100), tone.begin() + std::ptrdiff_t(cut + sample_rate * 15 / 100), 0.f);
+        check(cut_needs_overlap(tone.data(), tone.size(), cut, overlap), "overlap: keeps overlap across 300 ms mid-sentence breath");
+        std::fill(tone.begin() + std::ptrdiff_t(cut - sample_rate * 325 / 1000), tone.begin() + std::ptrdiff_t(cut + sample_rate * 325 / 1000), 0.f);
+        check(!cut_needs_overlap(tone.data(), tone.size(), cut, overlap), "overlap: not in a >=600 ms inter-utterance pause");
 
         // Steady -48 dBFS room hiss (> -60 dBFS speech_gate_rms, > 20 dB below -14 dBFS speech) is an ambient pause:
-        // trailing_silence() recognizes it relative to the preceding speech so cut_needs_overlap() skips overlap.
+        // trailing_silence() recognizes it relative to the preceding speech so cut_needs_overlap() skips overlap
+        // once the pause reaches >= 600 ms.
         std::vector<float> room_speech(6 * sample_rate);
         uint32_t lcg = 1234567u;
         for (size_t i = 0; i < room_speech.size(); ++i) {
             lcg = lcg * 1664525u + 1013904223u;
             const float hiss = 0.004f * (float(int32_t(lcg >> 8) - 8388608) / 8388608.f);
-            const bool in_pause = i >= cut - sample_rate / 8 && i < cut + sample_rate / 8;
+            const bool in_pause = i >= cut - sample_rate * 325 / 1000 && i < cut + sample_rate * 325 / 1000;
             room_speech[i] = in_pause ? hiss : hiss + 0.2f * std::sin(2.f * 3.1415926f * 440.f * float(i) / float(sample_rate));
         }
         check(!cut_needs_overlap(room_speech.data(), room_speech.size(), cut, overlap),
-              "overlap: steady room-floor pause 20 dB below speech needs no overlap");
+              "overlap: steady room-floor >=600 ms pause 20 dB below speech needs no overlap");
+
+        // stitch_piece(): unmatched Piece-A tail word with non-empty onset-anchored head echoing into words[tail_begin]
+        // within 120 ms is deduplicated; genuine disjoint repeated word ("had had") is preserved.
+        {
+            Seam s;
+            std::vector<Word> pa{{"keep", 104000, 105000, 0.95f, 0.90f}, {"track", 105000, 118500, 0.95f, 0.90f}};
+            stitch_piece(s, pa, 120000, /*overlaps_next=*/true, /*has_model_timestamps=*/true);
+            std::vector<Word> pb{{"keep", 104000, 120000, 0.95f, 0.90f},
+                                 {"track", 120000, 124000, 0.95f, 0.90f},
+                                 {"of", 124000, 128000, 0.95f, 0.90f}};
+            stitch_piece(s, pb, 140000, /*overlaps_next=*/false, /*has_model_timestamps=*/true);
+            check(texts(pb) == "keep track of",
+                  "stitch_piece: unmatched tail echo with non-empty onset-anchored head is deduplicated");
+        }
+        {
+            Seam s;
+            std::vector<Word> pa{{"she", 104000, 105000, 0.95f, 0.90f}, {"had", 105000, 118500, 0.95f, 0.90f}};
+            stitch_piece(s, pa, 120000, /*overlaps_next=*/true, /*has_model_timestamps=*/true);
+            std::vector<Word> pb{{"she", 104000, 123000, 0.95f, 0.90f},
+                                 {"had", 123000, 127000, 0.95f, 0.90f},
+                                 {"time", 127000, 132000, 0.95f, 0.90f}};
+            stitch_piece(s, pb, 140000, /*overlaps_next=*/false, /*has_model_timestamps=*/true);
+            check(texts(pb) == "she had had time",
+                  "stitch_piece: genuine repeated word beyond 120 ms echo window is preserved");
+        }
 
         // stitch_piece(): when the overlapping next piece produces zero words, pending words must survive.
         {

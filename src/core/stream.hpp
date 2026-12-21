@@ -41,6 +41,8 @@ struct Agreement {
     // pause that short does not tell the end of a sentence from a breath. The punctuation the newest transcript gives
     // that word is typed in front of the next word, or alone once the utterance has ended.
     bool open_tail = false;
+    std::string open_tail_punct;      // last trailing_punct observed on committed.back() while open_tail is true
+    uint32_t open_tail_punct_runs = 0; // consecutive aligned ticks agreeing on open_tail_punct
 };
 
 struct VoicedSpan {
@@ -380,6 +382,9 @@ class LiveStream {
     // Makes `timed`, a transcript without the committed words, place them again. True if it does now; false if the
     // window was cut instead and `timed` no longer applies.
     bool recover_anchor(const float *window, size_t window_len, const std::vector<Word> &timed);
+    void record_mid_speech_cut_guard() noexcept;
+    void clear_cut_echo_guard() noexcept;
+    void absorb_cut_boundary_echo(const std::vector<Word> &timed);
     bool rest_quiet(const float *window, size_t window_len) const;
     bool unheard_quiet(const float *window, size_t window_len) const;
 
@@ -403,6 +408,10 @@ class LiveStream {
     size_t unaligned_ticks_ = 0;       // transcripts in a row without the committed anchor
     size_t stalled_tail_ticks_ = 0;    // consecutive active ticks stopping at/before frontier with tail speech
     size_t empty_retraction_ticks_ = 0; // consecutive empty passes retracting an uncommitted cold-onset guess
+    std::string last_cut_word_;
+    size_t last_cut_abs_start_ = 0;
+    size_t last_cut_abs_end_ = 0;
+    bool cut_echo_guard_ = false;
     Phase phase_ = Phase::listening;
     bool active_speech_ = true; // the last planned tick was not in a word pause
     bool tail_dropped_ = false; // the last transcripts lost untyped words: the final pass must run

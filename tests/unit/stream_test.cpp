@@ -3185,6 +3185,155 @@ int main() {
         expect(ls.offset() >= veg_end ? "at_or_past_frontier" : "inside_word", "at_or_past_frontier",
                "stall guard: never cuts inside committed.back() audio span");
         expect(out, "fresh vegetables", "stall guard: committed words emitted once without mid-word cut");
+
+        // Post-cut acoustic release-tail echo after stall_frontier cut empties committed:
+        // word 0 repeating last_cut_word_ ("vegetables") at frame 0/1 is absorbed instead of doubling.
+        const size_t off_after = ls.offset();
+        const std::vector<Word> echo_after_cut{
+            {"vegetables", 0, sr * 12 / 100, 0.95f, 0.9f},
+            {"before", sr * 16 / 100, sr * 48 / 100, 0.96f, 0.9f},
+            {"dark.", sr * 52 / 100, sr * 90 / 100, 0.96f, 0.9f},
+        };
+        std::string post_out;
+        for (const size_t n : {off_after + sr * 110 / 100, off_after + sr * 126 / 100, off_after + sr * 142 / 100})
+            post_out += ls.step(audio.data() + off_after, n - off_after,
+                                [&](const std::vector<float> &, LiveStream::Pass) { return echo_after_cut; })
+                            .text();
+        post_out += ls.finish_with(audio.data() + off_after, audio.size() - off_after,
+                                   [&](const std::vector<float> &, LiveStream::Pass) { return echo_after_cut; })
+                        .text();
+        expect(post_out, " before dark.",
+               "post-cut echo guard: absorbs frame-0 repeat of last_cut_word_ after stall_frontier cut");
+    }
+
+    {
+        // LocalAgreement-2 for irreversible punctuation (de_gap_450ms/600ms replay):
+        // (1) 1-tick open_tail boundary period flicker ("" -> "." + uppercase -> "") emits NO period and lowercase.
+        const size_t sr = stream_rate;
+        std::vector<float> audio(sr * 3, 0.f);
+        for (size_t i = sr * 20 / 100; i < sr * 90 / 100; ++i)
+            audio[i] = 0.16f * std::sin(2.0f * 3.1415926f * 360.0f * float(i) / float(sr));
+        for (size_t i = sr * 135 / 100; i < sr * 240 / 100; ++i)
+            audio[i] = 0.16f * std::sin(2.0f * 3.1415926f * 420.0f * float(i) / float(sr));
+        const std::vector<Word> de_base{
+            {"die", sr * 20 / 100, sr * 40 / 100, 0.96f, 0.9f},
+            {"Geschwindigkeitsbegrenzung.", sr * 40 / 100, sr * 90 / 100, 0.96f, 0.9f},
+        };
+        const std::vector<Word> de_cont_clean{
+            {"die", sr * 20 / 100, sr * 40 / 100, 0.96f, 0.9f},
+            {"Geschwindigkeitsbegrenzung", sr * 40 / 100, sr * 135 / 100, 0.96f, 0.9f},
+            {"noch", sr * 135 / 100, sr * 165 / 100, 0.96f, 0.9f},
+            {"einmal.", sr * 165 / 100, sr * 210 / 100, 0.96f, 0.9f},
+        };
+        const std::vector<Word> de_cont_flicker{
+            {"die", sr * 20 / 100, sr * 40 / 100, 0.96f, 0.9f},
+            {"Geschwindigkeitsbegrenzung.", sr * 40 / 100, sr * 135 / 100, 0.96f, 0.9f},
+            {"Noch", sr * 135 / 100, sr * 165 / 100, 0.96f, 0.9f},
+            {"einmal.", sr * 165 / 100, sr * 210 / 100, 0.96f, 0.9f},
+        };
+        LiveStream ls;
+        std::string settled, out;
+        (void)ls.plan_tick(audio.data(), sr * 90 / 100, settled);
+        out += ls.apply_words(audio.data(), sr * 90 / 100, de_base, 1);
+        auto p = ls.plan_tick(audio.data(), sr * 125 / 100, settled);
+        out += settled + ls.apply_words(audio.data(), sr * 125 / 100, de_base, p.hold_words);
+        expect(out, "die Geschwindigkeitsbegrenzung", "open_tail punct LA-2: paused with open_tail");
+        // Clean continuation -> 1-tick flicker -> clean continuation -> finish (plan_tick resumes Phase::speech).
+        p = ls.plan_tick(audio.data(), sr * 220 / 100, settled);
+        out += settled + ls.apply_words(audio.data(), sr * 220 / 100, de_cont_clean, p.hold_words);
+        p = ls.plan_tick(audio.data(), sr * 228 / 100, settled);
+        out += settled + ls.apply_words(audio.data(), sr * 228 / 100, de_cont_flicker, p.hold_words);
+        p = ls.plan_tick(audio.data(), sr * 236 / 100, settled);
+        out += settled + ls.apply_words(audio.data(), sr * 236 / 100, de_cont_clean, p.hold_words);
+        out += ls.finish_with(audio.data(), sr * 240 / 100,
+                              [&](const std::vector<float> &, LiveStream::Pass) { return de_cont_clean; })
+                   .text();
+        expect(out, "die Geschwindigkeitsbegrenzung noch einmal.",
+               "open_tail punct LA-2: 1-tick boundary '.' flicker suppressed with lowercase continuation");
+
+        // (2) Genuine sentence stop (2 consecutive ticks with '.') emits '.' cleanly.
+        LiveStream ls2;
+        std::string out2;
+        (void)ls2.plan_tick(audio.data(), sr * 90 / 100, settled);
+        out2 += ls2.apply_words(audio.data(), sr * 90 / 100, de_base, 1);
+        p = ls2.plan_tick(audio.data(), sr * 125 / 100, settled);
+        out2 += settled + ls2.apply_words(audio.data(), sr * 125 / 100, de_base, p.hold_words);
+        p = ls2.plan_tick(audio.data(), sr * 220 / 100, settled);
+        out2 += settled + ls2.apply_words(audio.data(), sr * 220 / 100, de_cont_flicker, p.hold_words);
+        p = ls2.plan_tick(audio.data(), sr * 228 / 100, settled);
+        out2 += settled + ls2.apply_words(audio.data(), sr * 228 / 100, de_cont_flicker, p.hold_words);
+        out2 += ls2.finish_with(audio.data(), sr * 240 / 100,
+                                [&](const std::vector<float> &, LiveStream::Pass) { return de_cont_flicker; })
+                    .text();
+        expect(out2, "die Geschwindigkeitsbegrenzung. Noch einmal.",
+               "open_tail punct LA-2: 2-tick consistent sentence stop emits '.' cleanly");
+
+        // (3) Mid-sentence active-speech (Tail::keep) 1-tick '.' flicker is held back, 2-tick genuine '.' commits.
+        std::vector<float> active_audio(sr * 3, 0.f);
+        for (size_t i = sr * 20 / 100; i < sr * 220 / 100; ++i)
+            active_audio[i] = 0.16f * std::sin(2.0f * 3.1415926f * 380.0f * float(i) / float(sr));
+        const std::vector<Word> act_no_dot{
+            {"we", sr * 20 / 100, sr * 40 / 100, 0.96f, 0.9f},
+            {"check", sr * 40 / 100, sr * 80 / 100, 0.96f, 0.9f},
+            {"now", sr * 80 / 100, sr * 150 / 100, 0.96f, 0.9f},
+        };
+        const std::vector<Word> act_flicker_dot{
+            {"we", sr * 20 / 100, sr * 40 / 100, 0.96f, 0.9f},
+            {"check.", sr * 40 / 100, sr * 80 / 100, 0.96f, 0.9f},
+            {"Now", sr * 80 / 100, sr * 150 / 100, 0.96f, 0.9f},
+        };
+        LiveStream ls3;
+        std::string out3;
+        p = ls3.plan_tick(active_audio.data(), sr * 156 / 100, settled);
+        out3 += ls3.apply_words(active_audio.data(), sr * 156 / 100, act_no_dot, p.hold_words);
+        p = ls3.plan_tick(active_audio.data(), sr * 164 / 100, settled);
+        const std::string flick_emit =
+            ls3.apply_words(active_audio.data(), sr * 164 / 100, act_flicker_dot, p.hold_words);
+        expect(flick_emit, "we", "active punct LA-2: 1-tick '.' flicker holds back 'check.'");
+        out3 += flick_emit;
+        p = ls3.plan_tick(active_audio.data(), sr * 172 / 100, settled);
+        out3 += ls3.apply_words(active_audio.data(), sr * 172 / 100, act_no_dot, p.hold_words);
+        out3 += ls3.finish_with(active_audio.data(), sr * 180 / 100,
+                                [&](const std::vector<float> &, LiveStream::Pass) { return act_no_dot; })
+                    .text();
+        expect(out3, "we check now", "active punct LA-2: reverted flicker commits without spurious '.'");
+
+        LiveStream ls4;
+        std::string out4;
+        p = ls4.plan_tick(active_audio.data(), sr * 156 / 100, settled);
+        out4 += ls4.apply_words(active_audio.data(), sr * 156 / 100, act_no_dot, p.hold_words);
+        p = ls4.plan_tick(active_audio.data(), sr * 164 / 100, settled);
+        out4 += ls4.apply_words(active_audio.data(), sr * 164 / 100, act_flicker_dot, p.hold_words);
+        p = ls4.plan_tick(active_audio.data(), sr * 172 / 100, settled);
+        out4 += ls4.apply_words(active_audio.data(), sr * 172 / 100, act_flicker_dot, p.hold_words);
+        out4 += ls4.finish_with(active_audio.data(), sr * 180 / 100,
+                                [&](const std::vector<float> &, LiveStream::Pass) { return act_flicker_dot; })
+                    .text();
+        expect(out4, "we check. Now", "active punct LA-2: 2 consecutive ticks with '.' emits '.' cleanly");
+
+        // (4) Single-word committed revision ("Maybe" -> "Baby" overlapping [start, frontier]) must NOT double.
+        const std::vector<Word> one_init{
+            {"Maybe", sr * 20 / 100, sr * 80 / 100, 0.96f, 0.9f},
+            {"later", sr * 90 / 100, sr * 140 / 100, 0.96f, 0.9f},
+        };
+        const std::vector<Word> one_revised{
+            {"Baby", sr * 24 / 100, sr * 88 / 100, 0.96f, 0.9f},
+            {"later", sr * 92 / 100, sr * 140 / 100, 0.96f, 0.9f},
+            {"works.", sr * 145 / 100, sr * 195 / 100, 0.96f, 0.9f},
+        };
+        LiveStream ls5;
+        std::string out5;
+        (void)ls5.plan_tick(audio.data(), sr * 200 / 100, settled);
+        out5 += ls5.apply_words(audio.data(), sr * 200 / 100, one_init, 1);
+        out5 += ls5.apply_words(audio.data(), sr * 208 / 100, one_init, 1);
+        expect(out5, "Maybe", "single-word revision setup: committed 'Maybe'");
+        out5 += ls5.apply_words(audio.data(), sr * 220 / 100, one_revised, 1);
+        out5 += ls5.apply_words(audio.data(), sr * 228 / 100, one_revised, 1);
+        out5 += ls5.finish_with(audio.data(), sr * 240 / 100,
+                                [&](const std::vector<float> &, LiveStream::Pass) { return one_revised; })
+                    .text();
+        expect(out5, "Maybe later works.",
+               "single-word revision guard: overlapping 'Baby' revision does not double 'Maybe'");
     }
 
     if (failures)

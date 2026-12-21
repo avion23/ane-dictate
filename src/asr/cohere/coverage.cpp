@@ -11,6 +11,34 @@
 #include <utility>
 
 namespace dictate::cohere {
+namespace {
+constexpr std::size_t kSeamDedupGap = 2 * kHoleSnapSamples; // 300 ms, matching +-150 ms hole-snap window
+
+// Largest k in [1, min(4, left_n, right_n)] where left's trailing k words match right's leading k words
+// across an acoustically adjacent seam (skipping disjoint genuine repeats separated by > max_gap_samples).
+std::size_t seam_overlap_count(const Word *left, std::size_t left_n, const Word *right, std::size_t right_n,
+                               std::size_t max_gap_samples) noexcept {
+    if (left_n == 0 || right_n == 0)
+        return 0;
+    if (left[left_n - 1].end_sample > 0 && right[0].end_sample > 0 &&
+        right[0].start_sample > left[left_n - 1].end_sample + max_gap_samples) {
+        return 0;
+    }
+    const std::size_t max_k = std::min({std::size_t(4), left_n, right_n});
+    for (std::size_t k = max_k; k > 0; --k) {
+        bool match = true;
+        for (std::size_t i = 0; i < k; ++i) {
+            if (!same_word(left[left_n - k + i].text, right[i].text)) {
+                match = false;
+                break;
+            }
+        }
+        if (match)
+            return k;
+    }
+    return 0;
+}
+} // namespace
 
 Coverage detect_holes(const float *pcm, std::size_t samples, const float *attention, std::size_t frames) noexcept {
     if (!pcm || !attention || frames > kMaxCoverageFrames || frames < std::size_t(kMinHoleFrames + 2) ||
@@ -198,8 +226,10 @@ void splice_hole_words(std::vector<Word> &words, std::vector<Word> &&hole_words,
     }
 
     if (is_head && !is_tail) {
-        if (same_word(hole_words.back().text, words.front().text))
-            hole_words.pop_back();
+        const std::size_t overlap =
+            seam_overlap_count(hole_words.data(), hole_words.size(), words.data(), words.size(), kSeamDedupGap);
+        if (overlap > 0)
+            hole_words.resize(hole_words.size() - overlap);
         if (hole_words.empty())
             return;
         for (Word &w : words) {
@@ -221,9 +251,8 @@ void splice_hole_words(std::vector<Word> &words, std::vector<Word> &&hole_words,
     }
 
     if (is_tail && !is_head) {
-        std::size_t start_idx = 0;
-        if (same_word(words.back().text, hole_words.front().text))
-            start_idx = 1;
+        const std::size_t start_idx =
+            seam_overlap_count(words.data(), words.size(), hole_words.data(), hole_words.size(), kSeamDedupGap);
         if (start_idx < hole_words.size() &&
             (hole_words[start_idx].start_sample <= words.back().end_sample + kMaxMidSentenceSpliceGap ||
              slice_start <= words.back().end_sample + kMaxMidSentenceSpliceGap)) {
@@ -241,20 +270,29 @@ void splice_hole_words(std::vector<Word> &words, std::vector<Word> &&hole_words,
         return;
     }
 
-    // Interior hole: never discard existing words whose midpoint lies outside [slice_start, slice_end].
+    // Interior hole: replace existing words whose midpoint lies strictly inside (slice_start, slice_end)
+    // when the re-decoded span covers at least as many words, deduplicating up to 4 words on each seam.
     std::size_t insert_at = 0;
     while (insert_at < words.size() && (words[insert_at].start_sample + words[insert_at].end_sample) / 2 <= slice_start)
         ++insert_at;
     std::size_t keep_after = insert_at;
     while (keep_after < words.size() && (words[keep_after].start_sample + words[keep_after].end_sample) / 2 < slice_end)
         ++keep_after;
-    std::size_t start_idx = 0;
-    if (insert_at > 0 && same_word(words[insert_at - 1].text, hole_words.front().text))
-        start_idx = 1;
-    std::size_t end_idx = hole_words.size();
-    if (end_idx > start_idx && keep_after < words.size() &&
-        same_word(hole_words[end_idx - 1].text, words[keep_after].text)) {
-        --end_idx;
+    const std::size_t start_idx =
+        insert_at > 0
+            ? seam_overlap_count(words.data(), insert_at, hole_words.data(), hole_words.size(), kSeamDedupGap)
+            : 0;
+    const std::size_t right_overlap =
+        (keep_after < words.size() && hole_words.size() > start_idx)
+            ? seam_overlap_count(hole_words.data() + start_idx, hole_words.size() - start_idx,
+                                 words.data() + keep_after, words.size() - keep_after, kSeamDedupGap)
+            : 0;
+    const std::size_t end_idx = hole_words.size() - right_overlap;
+    if (keep_after > insert_at) {
+        if (end_idx - start_idx < keep_after - insert_at)
+            return;
+        words.erase(words.begin() + std::ptrdiff_t(insert_at), words.begin() + std::ptrdiff_t(keep_after));
+        keep_after = insert_at;
     }
     if (end_idx > start_idx) {
         if (insert_at > 0 &&
