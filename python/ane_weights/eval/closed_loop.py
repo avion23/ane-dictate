@@ -304,7 +304,7 @@ def add_closed_loop_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         default=None,
-        help="Model directory (default: cohere for cohere-* backends, parakeet otherwise)",
+        help="Model directory (default: cohere)",
     )
     parser.add_argument(
         "--configs", nargs="+", default=list(DEFAULT_CONFIGS), help="backend:precision:mode triples to evaluate"
@@ -342,7 +342,7 @@ def run_closed_loop_args(args: argparse.Namespace) -> int:
             resolved_model = (
                 args.model
                 if args.model
-                else str(default_model_dir("cohere" if backend.startswith("cohere") else "parakeet"))
+                else str(default_model_dir("cohere"))
             )
             by_mode = run_eval_stream(args.binary, resolved_model, backend, precision, runs[backend, precision], items)
             scored.update({(backend, precision, m): rows for m, rows in by_mode.items()})

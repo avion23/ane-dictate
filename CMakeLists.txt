@@ -92,11 +92,12 @@ add_library(dictate_cohere_core STATIC
   src/asr/cohere/cohere_cpu.cpp
   src/asr/cohere/cohere_kernels.cpp
   src/asr/cohere/cohere_loader.cpp
-  src/asr/cohere/cohere_vocab.cpp)
+  src/asr/cohere/cohere_vocab.cpp
+  src/asr/cohere/coverage.cpp)
 target_include_directories(dictate_cohere_core PUBLIC src)
 target_compile_options(dictate_cohere_core PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_compile_definitions(dictate_cohere_core PRIVATE ACCELERATE_NEW_LAPACK)
-target_link_libraries(dictate_cohere_core PUBLIC dictate_core dictate_ane_io dictate_int8 PRIVATE "-framework Accelerate")
+target_link_libraries(dictate_cohere_core PUBLIC dictate_core dictate_asr dictate_ane_io dictate_int8 PRIVATE "-framework Accelerate")
 
 add_library(dictate_cohere_coreml STATIC
   src/asr/cohere/cohere_coreml.mm
@@ -104,14 +105,14 @@ add_library(dictate_cohere_coreml STATIC
 target_include_directories(dictate_cohere_coreml PUBLIC src)
 target_compile_options(dictate_cohere_coreml PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_compile_definitions(dictate_cohere_coreml PRIVATE ACCELERATE_NEW_LAPACK)
-target_link_libraries(dictate_cohere_coreml PUBLIC dictate_core
+target_link_libraries(dictate_cohere_coreml PUBLIC dictate_core dictate_asr
   PRIVATE dictate_cohere_core "-framework CoreML" "-framework Foundation" "-framework Accelerate")
 
-# 3. ASR facade: canonical bundle manifest inspection, quiet-point chunking, and backend factory.
+# 3. ASR facade: canonical bundle manifest inspection, quiet-point chunking, and backend interface.
 add_library(dictate_asr STATIC src/asr/bundle_manifest.cpp src/asr/transcriber.cpp src/asr/long_audio.cpp)
 target_include_directories(dictate_asr PUBLIC src)
 target_compile_options(dictate_asr PRIVATE ${strict_flags} ${fsm_switch_flags})
-target_link_libraries(dictate_asr PUBLIC dictate_core PRIVATE dictate_cohere_coreml)
+target_link_libraries(dictate_asr PUBLIC dictate_core)
 
 # 3b. Narrow C99 Hourglass FFI (CoreML-only portable boundary consumed by iOS bridge and C11 callers).
 add_library(dictate_ffi STATIC
@@ -144,7 +145,7 @@ add_library(dictate_daemon STATIC
   src/daemon/server.cpp)
 target_include_directories(dictate_daemon PUBLIC src)
 target_compile_options(dictate_daemon PRIVATE ${strict_flags} ${fsm_switch_flags})
-target_link_libraries(dictate_daemon PUBLIC dictate_core dictate_asr dictate_platform)
+target_link_libraries(dictate_daemon PUBLIC dictate_core dictate_asr dictate_platform PRIVATE dictate_cohere_coreml)
 
 # 6. CLI composition root & model provisioning.
 add_executable(ane-dictate
@@ -153,7 +154,7 @@ add_executable(ane-dictate
   src/cli/download.mm)
 target_compile_options(ane-dictate PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_compile_definitions(ane-dictate PRIVATE ANE_DICTATE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(ane-dictate PRIVATE dictate_daemon "-framework Foundation" "-framework Network")
+target_link_libraries(ane-dictate PRIVATE dictate_daemon dictate_cohere_coreml "-framework Foundation" "-framework Network")
 # The embedded Info.plist names the microphone use for the macOS privacy prompt of the background service.
 target_link_options(ane-dictate PRIVATE
   "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/src/platform/Info.plist")
@@ -196,14 +197,17 @@ add_dictate_unit_test(TARGET ane-io-test           TEST ane_io           SOURCES
 add_dictate_unit_test(TARGET session-fsm-test      TEST session_fsm      SOURCES tests/unit/session_fsm_test.cpp INCLUDES src)
 add_dictate_unit_test(TARGET spsc-queue-test       TEST spsc_queue       SOURCES tests/unit/spsc_queue_test.cpp LIBS dictate_core)
 add_dictate_unit_test(TARGET long-audio-test       TEST long_audio       SOURCES tests/unit/long_audio_test.cpp LIBS dictate_asr)
+add_dictate_unit_test(TARGET coverage-test         TEST coverage
+  SOURCES tests/unit/coverage_test.cpp
+  LIBS dictate_cohere_core dictate_asr dictate_core)
 add_dictate_unit_test(TARGET cohere-core-test      TEST cohere_core
   SOURCES tests/unit/cohere_core_test.cpp tests/unit/coreml_runtime_check.mm
   INCLUDES src
-  DEFS ACCELERATE_NEW_LAPACK LIBS dictate_asr $<COMPILE_ONLY:dictate_cohere_core> "-framework CoreML" "-framework Foundation")
+  DEFS ACCELERATE_NEW_LAPACK LIBS dictate_cohere_coreml dictate_cohere_core dictate_asr "-framework CoreML" "-framework Foundation")
 # Real-bundle 2.0B Cohere decode passes exceed 60 s under ThreadSanitizer -j4 contention.
 set_tests_properties(long_audio cohere_core PROPERTIES TIMEOUT 180)
 add_dictate_unit_test(TARGET cohere-sanitizer-test TEST cohere_sanitizer SOURCES tests/unit/cohere_sanitizer_test.cpp
-  DEFS ACCELERATE_NEW_LAPACK LIBS dictate_asr $<COMPILE_ONLY:dictate_cohere_core>)
+  DEFS ACCELERATE_NEW_LAPACK LIBS dictate_cohere_coreml dictate_cohere_core dictate_asr)
 add_dictate_unit_test(TARGET ffi-test              TEST ffi              SOURCES tests/unit/ffi_test.cpp tests/unit/ffi_c11_abi_check.c LIBS dictate_ffi dictate_asr)
 add_dictate_unit_test(TARGET batch-test            TEST batch            SOURCES tests/unit/batch_test.cpp src/cli/batch.cpp INCLUDES src LIBS dictate_asr dictate_platform)
 add_dictate_unit_test(TARGET voice-commands-test   TEST voice_commands   SOURCES tests/unit/voice_commands_test.cpp LIBS dictate_core)
@@ -213,7 +217,7 @@ add_dictate_unit_test(TARGET daemon-reactor-test   TEST daemon_reactor   SOURCES
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)
 target_compile_options(eval-stream PRIVATE ${strict_flags} ${fsm_switch_flags})
-target_link_libraries(eval-stream PRIVATE dictate_asr)
+target_link_libraries(eval-stream PRIVATE dictate_asr dictate_cohere_coreml)
 
 find_package(Python3 3.11 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
@@ -240,7 +244,7 @@ endif()
 
 add_executable(e2e-ui-harness tests/integration/e2e_ui_harness.mm)
 target_compile_options(e2e-ui-harness PRIVATE ${strict_flags} ${fsm_switch_flags})
-target_link_libraries(e2e-ui-harness PRIVATE dictate_daemon "-framework AppKit")
+target_link_libraries(e2e-ui-harness PRIVATE dictate_daemon dictate_cohere_coreml "-framework AppKit")
 if(Python3_Interpreter_FOUND)
   add_test(NAME e2e_ui
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/e2e_ui_test.py

@@ -333,7 +333,9 @@ def test_manifest_and_model_card_provenance_stock_vs_derived(tmp_path: Path) -> 
 
 
 def test_cohere_exporter_unifies_manifest_writing_onto_hf_bundle() -> None:
-    export_src = (Path(__file__).resolve().parents[2] / "export" / "cohere_coreml.py").read_text(encoding="utf-8")
+    export_src = (
+        Path(__file__).resolve().parents[2] / "python" / "ane_weights" / "cohere" / "exporter.py"
+    ).read_text(encoding="utf-8")
     assert "write_cohere_bundle_manifest(out_dir, precision=precision)" in export_src
     assert "verify_cohere_bundle_manifest(out_dir, expected_precision=precision)" in export_src
     assert '"bundle_manifest.json"' not in export_src

@@ -447,6 +447,35 @@ def _apply_gptaq_teacher_shift(
     return w_star.astype(np.float32)
 
 
+def select_moment(
+    cov: np.ndarray,
+    mean: np.ndarray,
+    *,
+    mode: GptqMomentMode,
+    has_bias: bool,
+    oas_shrink: bool,
+    covariance_is_psd: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, bool, bool]:
+    """Selects GPTQ activation second moment without mutating a borrowed covariance matrix.
+
+    Returns `(moment, mean_for_oas, cov_for_oas, cov_is_psd, use_oas)`.
+    """
+    from ane_weights.gptq import _project_psd_symmetric, centered_covariance
+
+    use_oas = bool(oas_shrink) and not (mode is GptqMomentMode.CENTERED and has_bias)
+    cov_out = cov
+    cov_is_psd = bool(covariance_is_psd)
+    if use_oas and not cov_is_psd:
+        cov_out = _project_psd_symmetric(cov, copy=True)
+        cov_is_psd = True
+    if mode is GptqMomentMode.CENTERED and has_bias:
+        moment = centered_covariance(cov_out, np.zeros_like(mean))
+        return moment, None, None, cov_is_psd, use_oas
+    sm = cov_out + np.outer(mean, mean)
+    moment = 0.5 * (sm + sm.T)
+    return moment, mean, cov_out, cov_is_psd, use_oas
+
+
 def run_sequential_cohere_gptq_w4(
     weights: Mapping[str, np.ndarray],
     cfg: CohereConfig,
@@ -479,7 +508,7 @@ def run_sequential_cohere_gptq_w4(
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, object]]:
     """Streaming per-layer J-Lens + Split Softmax-Fisher (H_Q,H_K,H_V) + Full-Hessian 16x16 LUT + GPTAQ W4 solver."""
     from ane_weights.cohere.healing import solve_moment_gptq_w4
-    from ane_weights.gptq import _project_psd_symmetric, centered_covariance, gptq_bias_correction
+    from ane_weights.gptq import _project_psd_symmetric, gptq_bias_correction
 
     mode = GptqMomentMode(moment_mode)
     if mode is GptqMomentMode.CENTERED and not bias_correction:
@@ -610,19 +639,14 @@ def run_sequential_cohere_gptq_w4(
             cov_raw = hess_acc.covariance()
             mu = hess_acc.mean()
             cov_is_psd = False
-        use_oas = bool(oas_shrink) and not (mode is GptqMomentMode.CENTERED and has_bias)
-        if use_oas and not cov_is_psd:
-            cov_raw = _project_psd_symmetric(cov_raw, copy=False)
-            cov_is_psd = True
-        if mode is GptqMomentMode.CENTERED and has_bias:
-            moment = centered_covariance(cov_raw, np.zeros_like(mu))
-            mu_for_oas: np.ndarray | None = None
-            cov_for_oas: np.ndarray | None = None
-        else:
-            sm = cov_raw + np.outer(mu, mu)
-            moment = 0.5 * (sm + sm.T)
-            mu_for_oas = mu
-            cov_for_oas = cov_raw
+        moment, mu_for_oas, cov_for_oas, cov_is_psd, use_oas = select_moment(
+            cov_raw,
+            mu,
+            mode=mode,
+            has_bias=has_bias,
+            oas_shrink=oas_shrink,
+            covariance_is_psd=cov_is_psd,
+        )
 
         eff_rw = row_weights if jlens_weighting else None
         w_q, mse_gptq, mse_rtn = solve_moment_gptq_w4(

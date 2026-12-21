@@ -2,46 +2,245 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <pthread.h>
 #include <stdexcept>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_set>
 
 namespace dictate::cohere::e5rt {
 
-VaultFileLease::VaultFileLease(const std::filesystem::path &lock_dir) noexcept {
-    if (lock_dir.empty())
-        return;
-    std::error_code ec;
-    std::filesystem::create_directories(lock_dir, ec);
-    if (ec)
-        return;
-    const std::filesystem::path lock_file = lock_dir / std::string(kVaultLeaseFileName);
-    fd_ = ::open(lock_file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (fd_ < 0)
-        return;
-    while (::flock(fd_, LOCK_EX) != 0) {
-        if (errno != EINTR) {
-            (void)::close(fd_);
-            fd_ = -1;
-            break;
-        }
-    }
+namespace {
+
+uint64_t next_unique_token() noexcept {
+    uint64_t rnd = 0;
+#if defined(__APPLE__)
+    ::arc4random_buf(&rnd, sizeof(rnd));
+#else
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    rnd = static_cast<uint64_t>(now) ^ reinterpret_cast<uintptr_t>(&rnd);
+#endif
+    return rnd;
 }
 
-VaultFileLease::~VaultFileLease() noexcept {
-    if (fd_ >= 0) {
-        (void)::flock(fd_, LOCK_UN);
-        (void)::close(fd_);
+std::filesystem::path create_unique_staging_dir(const std::filesystem::path &parent, std::string_view prefix) {
+    namespace fs = std::filesystem;
+    const std::string tag = current_pid_tid_tag();
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        char tok[32];
+        const int n = std::snprintf(tok, sizeof(tok), "%016llx",
+                                    static_cast<unsigned long long>(next_unique_token()));
+        if (n <= 0)
+            return {};
+        const std::string name = std::string(prefix) + "_" + tag + "_" + std::string(tok, static_cast<size_t>(n)) +
+                                 ".staging";
+        const fs::path cand = parent / name;
+        if (::mkdir(cand.c_str(), 0700) == 0)
+            return cand;
+        if (errno != EEXIST)
+            return {};
     }
+    return {};
 }
+
+bool is_valid_manifest_component(std::string_view s, bool disallow_path_sep, bool require_nonempty) noexcept {
+    if (require_nonempty && s.empty())
+        return false;
+    if (disallow_path_sep && (s == "." || s == ".."))
+        return false;
+    for (const char ch : s) {
+        if (ch == '\0' || ch == '\n' || ch == '\r')
+            return false;
+        if (disallow_path_sep && (ch == '/' || ch == '\\'))
+            return false;
+    }
+    return true;
+}
+
+bool copy_regular_file_verified(const std::filesystem::path &src, const std::filesystem::path &dst) {
+    namespace fs = std::filesystem;
+    std::error_code sz_ec;
+    const uintmax_t src_sz = fs::file_size(src, sz_ec);
+    if (sz_ec || src_sz == static_cast<uintmax_t>(-1))
+        return false;
+    std::error_code cp_ec;
+    if (!fs::copy_file(src, dst, fs::copy_options::none, cp_ec) || cp_ec)
+        return false;
+    std::error_code dst_sz_ec;
+    const uintmax_t dst_sz = fs::file_size(dst, dst_sz_ec);
+    if (dst_sz_ec || dst_sz != src_sz)
+        return false;
+    copy_path_mtime(src, dst);
+    return true;
+}
+
+bool copy_tree_verified(const std::filesystem::path &src_dir, const std::filesystem::path &dst_dir, bool skip_dotfiles,
+                        size_t *out_copied_files) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(src_dir, ec))
+        return false;
+    size_t copied_files = 0;
+    std::vector<std::pair<fs::path, fs::path>> dir_pairs;
+    for (fs::recursive_directory_iterator it(src_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code rel_ec;
+        const fs::path rel = fs::relative(it->path(), src_dir, rel_ec);
+        if (rel_ec || rel.empty())
+            return false;
+        if (skip_dotfiles) {
+            bool hidden = false;
+            for (const fs::path &part : rel) {
+                if (starts_with(part.string(), ".")) {
+                    hidden = true;
+                    break;
+                }
+            }
+            if (hidden) {
+                std::error_code d_ec;
+                if (it->is_directory(d_ec))
+                    it.disable_recursion_pending();
+                continue;
+            }
+        }
+        const fs::path dst_entry = dst_dir / rel;
+        std::error_code st_ec;
+        const fs::file_status st = it->symlink_status(st_ec);
+        if (st_ec)
+            return false;
+        if (fs::is_directory(st)) {
+            std::error_code mk_ec;
+            fs::create_directories(dst_entry, mk_ec);
+            if (mk_ec)
+                return false;
+            dir_pairs.emplace_back(it->path(), dst_entry);
+        } else if (fs::is_regular_file(st)) {
+            if (!copy_regular_file_verified(it->path(), dst_entry))
+                return false;
+            ++copied_files;
+        } else {
+            return false;
+        }
+    }
+    if (ec)
+        return false;
+    for (auto rit = dir_pairs.rbegin(); rit != dir_pairs.rend(); ++rit)
+        copy_path_mtime(rit->first, rit->second);
+    copy_path_mtime(src_dir, dst_dir);
+    if (out_copied_files)
+        *out_copied_files = copied_files;
+    return true;
+}
+
+bool write_snapshot_manifest(const std::filesystem::path &stage_dir, const SnapshotKey &key) {
+    const std::filesystem::path manifest_path = stage_dir / std::string(kSnapshotManifestFileName);
+    std::string body;
+    body.reserve(64 + key.os_build.size() + key.binary_id.size() + key.fingerprint.size());
+    body.append("v1\nos_build=");
+    body.append(key.os_build);
+    body.append("\nbinary_id=");
+    body.append(key.binary_id);
+    body.append("\nfingerprint=");
+    body.append(key.fingerprint);
+    body.append("\ngeneration=");
+    body.append(std::to_string(key.generation));
+    body.push_back('\n');
+
+    const int fd = ::open(manifest_path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return false;
+    size_t written = 0;
+    while (written < body.size()) {
+        const ssize_t n = ::write(fd, body.data() + written, body.size() - written);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            (void)::close(fd);
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    const bool sync_ok = (::fsync(fd) == 0);
+    const bool close_ok = (::close(fd) == 0);
+    return sync_ok && close_ok;
+}
+
+bool parse_uint64_strict(std::string_view sv, uint64_t &out) noexcept {
+    if (sv.empty())
+        return false;
+    uint64_t val = 0;
+    for (const char ch : sv) {
+        if (ch < '0' || ch > '9')
+            return false;
+        const uint64_t digit = static_cast<uint64_t>(ch - '0');
+        if (val > (std::numeric_limits<uint64_t>::max() - digit) / 10ULL)
+            return false;
+        val = val * 10ULL + digit;
+    }
+    out = val;
+    return true;
+}
+
+// Atomically replaces dst_dir with stage_dir on the same volume without ever unlinking dst_dir on failure.
+// On Darwin, uses renameatx_np(RENAME_EXCL) when absent and renameatx_np(RENAME_SWAP) when present.
+bool atomic_swap_dir_into_place(const std::filesystem::path &stage_dir, const std::filesystem::path &dst_dir,
+                                std::filesystem::path *out_swapped_old = nullptr) {
+    namespace fs = std::filesystem;
+    std::error_code rm_ec;
+#if defined(__APPLE__) && defined(RENAME_SWAP) && defined(RENAME_EXCL)
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (::renameatx_np(AT_FDCWD, stage_dir.c_str(), AT_FDCWD, dst_dir.c_str(), RENAME_EXCL) == 0)
+            return true;
+        if (errno != EEXIST)
+            return false;
+        if (::renameatx_np(AT_FDCWD, stage_dir.c_str(), AT_FDCWD, dst_dir.c_str(), RENAME_SWAP) == 0) {
+            if (out_swapped_old)
+                *out_swapped_old = stage_dir;
+            else
+                fs::remove_all(stage_dir, rm_ec);
+            return true;
+        }
+        if (errno != ENOENT)
+            return false;
+    }
+    return false;
+#else
+    std::error_code ex_ec;
+    if (!fs::exists(dst_dir, ex_ec)) {
+        std::error_code mv_ec;
+        fs::rename(stage_dir, dst_dir, mv_ec);
+        return !mv_ec;
+    }
+    const fs::path old_dir = create_unique_staging_dir(dst_dir.parent_path(), ".vault_old_" + dst_dir.filename().string());
+    if (old_dir.empty())
+        return false;
+    fs::remove(old_dir, rm_ec);
+    std::error_code old_mv_ec;
+    fs::rename(dst_dir, old_dir, old_mv_ec);
+    if (old_mv_ec)
+        return false;
+    std::error_code mv_ec;
+    fs::rename(stage_dir, dst_dir, mv_ec);
+    if (mv_ec) {
+        std::error_code restore_ec;
+        fs::rename(old_dir, dst_dir, restore_ec);
+        return false;
+    }
+    if (out_swapped_old)
+        *out_swapped_old = old_dir;
+    else
+        fs::remove_all(old_dir, rm_ec);
+    return true;
+#endif
+}
+
+} // namespace
 
 bool advise_file_readahead(const std::filesystem::path &path) noexcept {
 #if defined(F_RDADVISE)
@@ -402,65 +601,25 @@ std::string current_pid_tid_tag() {
 
 bool atomic_copy_dir_tree(const std::filesystem::path &src_dir, const std::filesystem::path &dst_dir) {
     namespace fs = std::filesystem;
+    if (src_dir.empty() || dst_dir.empty())
+        return false;
+    const fs::path parent = dst_dir.parent_path().empty() ? fs::path(".") : dst_dir.parent_path();
     std::error_code mk_ec;
-    fs::create_directories(dst_dir.parent_path(), mk_ec);
+    fs::create_directories(parent, mk_ec);
     if (mk_ec)
         return false;
-    const std::string tag = current_pid_tid_tag();
-    const fs::path tmp_dir =
-        dst_dir.parent_path() / (".vault_tmp_" + tag + "_" + dst_dir.filename().string() + ".staging");
-    const fs::path old_dir =
-        dst_dir.parent_path() / (".vault_old_" + tag + "_" + dst_dir.filename().string() + ".staging");
+    const fs::path tmp_dir = create_unique_staging_dir(parent, ".vault_tmp_" + dst_dir.filename().string());
+    if (tmp_dir.empty())
+        return false;
     std::error_code rm_ec;
-    fs::remove_all(tmp_dir, rm_ec);
-    fs::remove_all(old_dir, rm_ec);
-    std::error_code cp_ec;
-    fs::copy(src_dir, tmp_dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing, cp_ec);
-    if (cp_ec) {
+    if (!copy_tree_verified(src_dir, tmp_dir, /*skip_dotfiles=*/false, nullptr)) {
         fs::remove_all(tmp_dir, rm_ec);
         return false;
     }
-    std::vector<std::pair<fs::path, fs::path>> dir_pairs;
-    std::error_code it_ec;
-    for (fs::recursive_directory_iterator it(src_dir, it_ec), end; !it_ec && it != end; it.increment(it_ec)) {
-        std::error_code rel_ec;
-        const fs::path rel = fs::relative(it->path(), src_dir, rel_ec);
-        if (rel_ec || rel.empty())
-            continue;
-        const fs::path dst_entry = tmp_dir / rel;
-        std::error_code dir_ec;
-        if (it->is_directory(dir_ec))
-            dir_pairs.emplace_back(it->path(), dst_entry);
-        else
-            copy_path_mtime(it->path(), dst_entry);
-    }
-    for (auto rit = dir_pairs.rbegin(); rit != dir_pairs.rend(); ++rit)
-        copy_path_mtime(rit->first, rit->second);
-    copy_path_mtime(src_dir, tmp_dir);
-
-    bool moved_old = false;
-    std::error_code ex_ec;
-    if (fs::exists(dst_dir, ex_ec)) {
-        std::error_code old_mv_ec;
-        fs::rename(dst_dir, old_dir, old_mv_ec);
-        if (old_mv_ec) {
-            fs::remove_all(dst_dir, rm_ec);
-        } else {
-            moved_old = true;
-        }
-    }
-    std::error_code mv_ec;
-    fs::rename(tmp_dir, dst_dir, mv_ec);
-    if (mv_ec) {
-        if (moved_old) {
-            std::error_code restore_ec;
-            fs::rename(old_dir, dst_dir, restore_ec);
-        }
+    if (!atomic_swap_dir_into_place(tmp_dir, dst_dir)) {
         fs::remove_all(tmp_dir, rm_ec);
         return false;
     }
-    if (moved_old)
-        fs::remove_all(old_dir, rm_ec);
     return true;
 }
 
@@ -479,7 +638,8 @@ void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, const std:
         std::error_code vdir_ec;
         if (!vit->is_directory(vdir_ec))
             continue;
-        if (vit->path().filename().string() != os_ver) {
+        const std::string vname = vit->path().filename().string();
+        if (!starts_with(vname, ".") && vname != os_ver) {
             std::error_code rm_ec;
             fs::remove_all(vit->path(), rm_ec);
         }
@@ -530,22 +690,173 @@ void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, const std:
     }
 }
 
-void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, const std::filesystem::path &vault_os,
-                                       size_t max_e5_entries) {
+std::optional<SnapshotKey> read_snapshot_manifest(const std::filesystem::path &vault_os) {
+    if (vault_os.empty())
+        return std::nullopt;
+    const std::filesystem::path manifest_path = vault_os / std::string(kSnapshotManifestFileName);
+    const int fd = ::open(manifest_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return std::nullopt;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 4096) {
+        (void)::close(fd);
+        return std::nullopt;
+    }
+    std::string buf(static_cast<size_t>(st.st_size), '\0');
+    size_t got = 0;
+    while (got < buf.size()) {
+        const ssize_t n = ::read(fd, buf.data() + got, buf.size() - got);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            (void)::close(fd);
+            return std::nullopt;
+        }
+        if (n == 0)
+            break;
+        got += static_cast<size_t>(n);
+    }
+    (void)::close(fd);
+    buf.resize(got);
+
+    SnapshotKey key{};
+    bool saw_version = false;
+    bool saw_os = false;
+    bool saw_bin = false;
+    bool saw_fp = false;
+    bool saw_gen = false;
+    size_t pos = 0;
+    while (pos < buf.size()) {
+        const size_t nl = buf.find('\n', pos);
+        const std::string_view line =
+            (nl == std::string::npos) ? std::string_view(buf).substr(pos) : std::string_view(buf).substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? buf.size() : nl + 1;
+        if (!saw_version) {
+            if (line != "v1")
+                return std::nullopt;
+            saw_version = true;
+            continue;
+        }
+        if (line.empty())
+            continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string_view::npos)
+            return std::nullopt;
+        const std::string_view k = line.substr(0, eq);
+        const std::string_view v = line.substr(eq + 1);
+        if (k == "os_build") {
+            if (saw_os || !is_valid_manifest_component(v, true, true))
+                return std::nullopt;
+            key.os_build.assign(v);
+            saw_os = true;
+        } else if (k == "binary_id") {
+            if (saw_bin || !is_valid_manifest_component(v, false, false))
+                return std::nullopt;
+            key.binary_id.assign(v);
+            saw_bin = true;
+        } else if (k == "fingerprint") {
+            if (saw_fp || !is_valid_manifest_component(v, false, true))
+                return std::nullopt;
+            key.fingerprint.assign(v);
+            saw_fp = true;
+        } else if (k == "generation") {
+            if (saw_gen || !parse_uint64_strict(v, key.generation))
+                return std::nullopt;
+            saw_gen = true;
+        } else {
+            return std::nullopt;
+        }
+    }
+    if (!saw_version || !saw_os || !saw_bin || !saw_fp || !saw_gen)
+        return std::nullopt;
+    return key;
+}
+
+SnapshotResult publish_snapshot(const std::filesystem::path &source,
+                                const std::filesystem::path &vault,
+                                const SnapshotKey &key) {
+    namespace fs = std::filesystem;
+    if (source.empty() || vault.empty() ||
+        !is_valid_manifest_component(key.os_build, true, true) ||
+        !is_valid_manifest_component(key.binary_id, false, false) ||
+        !is_valid_manifest_component(key.fingerprint, false, true)) {
+        return SnapshotResult::io_error;
+    }
+    std::error_code src_ec;
+    if (!fs::is_directory(source, src_ec))
+        return SnapshotResult::io_error;
+    std::error_code mk_ec;
+    fs::create_directories(vault, mk_ec);
+    if (mk_ec)
+        return SnapshotResult::io_error;
+
+    const fs::path dst_os = vault / key.os_build;
+    if (const auto existing = read_snapshot_manifest(dst_os)) {
+        if (existing->generation >= key.generation)
+            return SnapshotResult::superseded;
+    }
+
+    const fs::path stage_dir = create_unique_staging_dir(vault, ".snapshot_stage_" + key.os_build);
+    if (stage_dir.empty())
+        return SnapshotResult::io_error;
+    std::error_code rm_ec;
+    size_t copied_files = 0;
+    if (!copy_tree_verified(source, stage_dir, /*skip_dotfiles=*/true, &copied_files) || copied_files == 0 ||
+        !write_snapshot_manifest(stage_dir, key)) {
+        fs::remove_all(stage_dir, rm_ec);
+        return SnapshotResult::io_error;
+    }
+
+    if (const auto existing = read_snapshot_manifest(dst_os)) {
+        if (existing->generation >= key.generation) {
+            fs::remove_all(stage_dir, rm_ec);
+            return SnapshotResult::superseded;
+        }
+    }
+
+    fs::path swapped_old;
+    if (!atomic_swap_dir_into_place(stage_dir, dst_os, &swapped_old)) {
+        fs::remove_all(stage_dir, rm_ec);
+        return SnapshotResult::io_error;
+    }
+    if (!swapped_old.empty()) {
+        if (const auto prev = read_snapshot_manifest(swapped_old)) {
+            if (prev->generation >= key.generation) {
+                // Concurrent newer-or-equal writer won the slot: swap back immediately to avoid regressing dst_os.
+                fs::path restored;
+                if (atomic_swap_dir_into_place(swapped_old, dst_os, &restored)) {
+                    fs::remove_all(restored.empty() ? swapped_old : restored, rm_ec);
+                    return SnapshotResult::superseded;
+                }
+            }
+        }
+        fs::remove_all(swapped_old, rm_ec);
+    }
+    return SnapshotResult::published;
+}
+
+bool snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, const std::filesystem::path &vault_os,
+                                size_t max_e5_entries) {
     namespace fs = std::filesystem;
     std::error_code os_ec;
     if (os_dir.empty() || vault_os.empty() || !fs::is_directory(os_dir, os_ec))
-        return;
+        return false;
     sanitize_e5_bundle_cache(os_dir, /*reset_if_no_e5=*/false, /*min_coherent_entries=*/0, max_e5_entries);
     const E5CacheCounts live_counts = count_e5_cache_entries(os_dir);
     if (!is_coherent_warm_cache(live_counts, 1))
-        return;
+        return false;
+    const fs::path vault_parent = vault_os.parent_path().empty() ? fs::path(".") : vault_os.parent_path();
     std::error_code mk_ec;
-    fs::create_directories(vault_os, mk_ec);
+    fs::create_directories(vault_parent, mk_ec);
     if (mk_ec)
-        return;
+        return false;
 
-    std::unordered_set<std::string> live_names;
+    const fs::path stage_os = create_unique_staging_dir(vault_parent, ".vault_snap_" + vault_os.filename().string());
+    if (stage_os.empty())
+        return false;
+    std::error_code rm_ec;
+
+    size_t staged_entries = 0;
     std::error_code it_ec;
     for (fs::directory_iterator it(os_dir, it_ec), end; !it_ec && it != end; it.increment(it_ec)) {
         std::error_code dir_ec;
@@ -554,7 +865,7 @@ void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, const std::
         const std::string hname = it->path().filename().string();
         if (starts_with(hname, ".") || is_compiler_tmp_bundle_name(hname))
             continue;
-        bool copied_bundle = false;
+        bool staged_bundle = false;
         bool saw_bundle = false;
         std::error_code sub_ec;
         for (fs::directory_iterator sub_it(it->path(), sub_ec), sub_end; !sub_ec && sub_it != sub_end;
@@ -571,35 +882,43 @@ void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, const std::
             const E5SubBundleInspection info = inspect_e5_sub_bundle(sub_it->path());
             if (!is_complete_e5_sub_bundle(info) || info.total_bytes > kMaxVaultSubBundleBytes)
                 continue;
-            copied_bundle = true;
-            const fs::path vault_sub = vault_os / hname / sname;
-            std::error_code vsub_ec;
-            if (fs::is_directory(vault_sub, vsub_ec) && has_complete_e5_sub_bundle(vault_sub))
-                continue;
-            if (atomic_copy_dir_tree(sub_it->path(), vault_sub))
-                copy_path_mtime(it->path(), vault_os / hname);
+            const fs::path stage_sub = stage_os / hname / sname;
+            std::error_code smk_ec;
+            fs::create_directories(stage_sub, smk_ec);
+            if (smk_ec || !copy_tree_verified(sub_it->path(), stage_sub, /*skip_dotfiles=*/false, nullptr)) {
+                fs::remove_all(stage_os, rm_ec);
+                return false;
+            }
+            staged_bundle = true;
         }
-        if (copied_bundle) {
-            live_names.insert(hname);
+        if (staged_bundle) {
+            copy_path_mtime(it->path(), stage_os / hname);
+            ++staged_entries;
             continue;
         }
         if (!saw_bundle) {
             const std::string target = read_trimmed_milhash_target(it->path() / "model.milhash");
             if (!target.empty()) {
-                live_names.insert(hname);
-                if (read_trimmed_milhash_target(vault_os / hname / "model.milhash") != target)
-                    (void)atomic_copy_dir_tree(it->path(), vault_os / hname);
+                const fs::path stage_hash = stage_os / hname;
+                std::error_code smk_ec;
+                fs::create_directories(stage_hash, smk_ec);
+                if (smk_ec || !copy_tree_verified(it->path(), stage_hash, /*skip_dotfiles=*/false, nullptr)) {
+                    fs::remove_all(stage_os, rm_ec);
+                    return false;
+                }
+                ++staged_entries;
             }
         }
     }
-    std::error_code vit_ec;
-    for (fs::directory_iterator vit(vault_os, vit_ec), vend; !vit_ec && vit != vend; vit.increment(vit_ec)) {
-        const std::string vname = vit->path().filename().string();
-        if (starts_with(vname, ".") || live_names.count(vname) == 0) {
-            std::error_code rm_ec;
-            fs::remove_all(vit->path(), rm_ec);
-        }
+    if (staged_entries == 0) {
+        fs::remove_all(stage_os, rm_ec);
+        return false;
     }
+    if (!atomic_swap_dir_into_place(stage_os, vault_os)) {
+        fs::remove_all(stage_os, rm_ec);
+        return false;
+    }
+    return true;
 }
 
 std::string stage_cache_fingerprint(const std::vector<std::filesystem::path> &stage_paths,
@@ -832,33 +1151,44 @@ uint64_t required_cold_e5_storage_bytes(const std::vector<std::filesystem::path>
 }
 
 void verify_cold_e5_storage_or_throw(const std::vector<std::filesystem::path> &stage_paths, size_t compiled_e5,
-                                            uint64_t avail_bytes) {
-    if (compiled_e5 >= stage_paths.size())
-        return;
+                                       uint64_t avail_bytes) {
+    const size_t required = stage_paths.size();
+    const bool warm = (required == 0) || (compiled_e5 >= required);
     const uint64_t required_bytes = required_cold_e5_storage_bytes(stage_paths);
-    if (avail_bytes != UINT64_MAX && avail_bytes < required_bytes) {
-        const uint64_t avail_mb = avail_bytes >> 20;
-        const uint64_t req_mb = (required_bytes + (1ULL << 20) - 1ULL) >> 20;
-        throw std::runtime_error(
-            "cohere-coreml: Not enough free iPhone storage to prepare the Neural Engine voice model (" +
-            std::to_string(avail_mb) + " MB immediately free; " + std::to_string(req_mb) +
-            " MB needed after iOS cleared its cache). Free ~1 GB in iOS Settings > General > iPhone Storage, then tap "
-            "Retry.");
-    }
+    const Action action = decide(Observation{
+        compiled_e5,
+        required,
+        avail_bytes,
+        required_bytes,
+        /*stamp_matches=*/warm,
+        /*coherent=*/warm,
+        /*verified_vault=*/false,
+        /*already_retried=*/false,
+    });
+    if (warm || action != Action::refuse)
+        return;
+    const uint64_t avail_mb = avail_bytes >> 20;
+    const uint64_t req_mb = (required_bytes + (1ULL << 20) - 1ULL) >> 20;
+    throw std::runtime_error(
+        "cohere-coreml: Not enough free iPhone storage to prepare the Neural Engine voice model (" +
+        std::to_string(avail_mb) + " MB immediately free; " + std::to_string(req_mb) +
+        " MB needed after iOS cleared its cache). Free ~1 GB in iOS Settings > General > iPhone Storage, then tap "
+        "Retry.");
 }
 
 bool snapshot_e5_cache_to_vault_if_stamped(const std::filesystem::path &os_dir,
-                                                  const std::filesystem::path &vault_root, std::string_view os_ver,
-                                                  const std::filesystem::path &expected_stamp_file,
-                                                  std::string_view expected_stamp_fp,
-                                                  size_t max_e5_entries,
-                                                  const std::filesystem::path &lock_dir) {
+                                           const std::filesystem::path &vault_root, std::string_view os_ver,
+                                           const std::filesystem::path &expected_stamp_file,
+                                           std::string_view expected_stamp_fp,
+                                           size_t max_e5_entries) {
     if (os_dir.empty() || vault_root.empty() || os_ver.empty())
         return false;
-    VaultFileLease lease(lock_dir.empty() ? vault_root : lock_dir);
     if (!expected_stamp_file.empty() && !has_warm_stamp(expected_stamp_file, expected_stamp_fp))
         return false;
-    snapshot_e5_cache_to_vault(os_dir, vault_root / std::string(os_ver), max_e5_entries);
+    if (!snapshot_e5_cache_to_vault(os_dir, vault_root / std::string(os_ver), max_e5_entries))
+        return false;
+    if (!expected_stamp_file.empty() && !has_warm_stamp(expected_stamp_file, expected_stamp_fp))
+        return false;
     return true;
 }
 
@@ -905,8 +1235,6 @@ size_t purge_e5_cache_vault_and_stamps(const std::filesystem::path &os_dir,
     if (!os_dir.empty() && fs::is_directory(os_dir, ec)) {
         for (fs::directory_iterator child_it(os_dir, ec), child_end; !ec && child_it != child_end;
              child_it.increment(ec)) {
-            if (child_it->path().filename().string() == kVaultLeaseFileName)
-                continue;
             std::error_code rm_ec;
             const uintmax_t n = fs::remove_all(child_it->path(), rm_ec);
             if (!rm_ec && n != static_cast<uintmax_t>(-1))

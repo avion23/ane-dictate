@@ -37,7 +37,7 @@ FORBIDDEN_SYNC_PATTERN = re.compile(
     r"NSLock|NSRecursiveLock|NSCondition(?:Lock)?|"
     r"DispatchSemaphore|dispatch_semaphore_\w+|"
     r"sem_(?:wait|open|init)"
-    r")\b|@synchronized\b"
+    r")\b|@synchronized\b|\bflock\s*\("
 )
 
 INCLUDE_DIRECTIVE_PATTERN = re.compile(r'^\s*#\s*(?:include|import)\s*([<"])([^">]+)[">]', re.MULTILINE)
@@ -120,9 +120,7 @@ DEFAULT_LABEL_BASELINE: dict[str, int] = {
 #   {(repo_relpath, sleep_fn): "justification"}
 # Prevents LLMs from replacing banned mutexes/condition_variables with sleep_for() polling loops.
 SLEEP_CALL_PATTERN = re.compile(r"\b(sleep_for|sleep_until|nanosleep|usleep|sleep)\s*\(")
-SLEEP_CALL_BASELINE: dict[tuple[str, str], str] = {
-    ("src/ffi/dictate_ffi.cpp", "nanosleep"): "bounded teardown quiesce fallback after 64 spin-yields",
-}
+SLEEP_CALL_BASELINE: dict[tuple[str, str], str] = {}
 
 FORBIDDEN_LOW_QOS_PATTERN = re.compile(
     r"\b(?:"
@@ -259,6 +257,7 @@ REQUIRED_NONBLOCKING_SIGNATURES: dict[str, tuple[str, ...]] = {
         "dictate_engine_is_model_loaded",
         "dictate_engine_has_native_clean_punctuation",
         "dictate_engine_is_streaming",
+        "dictate_engine_stream_id",
         "dictate_engine_available_samples",
         "dictate_engine_write_cursor",
         "dictate_engine_dropped_samples",
@@ -266,6 +265,7 @@ REQUIRED_NONBLOCKING_SIGNATURES: dict[str, tuple[str, ...]] = {
         "dictate_engine_current_segment_epoch",
         "dictate_engine_push_audio",
         "dictate_engine_push_audio_checked",
+        "dictate_engine_push_for_stream",
         "dictate_reset_segment",
         "dictate_diag_trace_record",
         "dictate_diag_trace_clear",
@@ -1681,6 +1681,8 @@ def test_coding_rules_detectors() -> None:
         "/* os_unfair_lock_lock(&l); */\n"
         "void f() { os_sync_wait_on_address(p, 0, 4, 0); pthread_main_np(); pthread_set_qos_class_self_np(q, 0); }\n"
     )
+    assert _find_forbidden_sync("void f(int fd) { ::flock(fd, LOCK_EX); }\n", "x.cpp")
+    assert _find_forbidden_sync("void f(int fd) { flock(fd, LOCK_EX); }\n", "x.cpp")
     assert not _find_forbidden_sync(clean_sync, "ok.cpp"), _find_forbidden_sync(clean_sync, "ok.cpp")
 
     # 3. Physical module DAG detector (upward includes, Apple frameworks in core/, nested #if, comments/raw strings)
@@ -1907,8 +1909,13 @@ def test_coding_rules_detectors() -> None:
     # 10. Sleep-polling ratchet & per-declaration DICTATE_NONBLOCKING verification
     assert _find_sleep_calls("void f() { std::this_thread::sleep_for(ms); }\n", "src/daemon/x.cpp", SLEEP_CALL_BASELINE)
     assert _find_sleep_calls("void f() { usleep(1000); }\n", "src/platform/x.cpp", SLEEP_CALL_BASELINE)
-    assert not _find_sleep_calls(
+    assert _find_sleep_calls(
         '// sleep_for(1ms);\nconst char *s = "usleep(1)";\nvoid q() { ::nanosleep(&ts, nullptr); }\n',
+        "src/ffi/dictate_ffi.cpp",
+        SLEEP_CALL_BASELINE,
+    )
+    assert not _find_sleep_calls(
+        '// sleep_for(1ms);\nconst char *s = "usleep(1)";\nvoid q() {}\n',
         "src/ffi/dictate_ffi.cpp",
         SLEEP_CALL_BASELINE,
     )
@@ -2196,8 +2203,18 @@ def test_physical_module_dag_has_zero_upward_includes() -> None:
         ffi_raw = _CACHE.raw(ffi_path)
         if '"asr/cohere/' in ffi_raw or "<asr/cohere/" in ffi_raw:
             violations.append(
-                f"{ffi_path.relative_to(SRC_ROOT)} must not include asr/cohere/ internals (use asr/transcriber.hpp)"
+                f"{ffi_path.relative_to(SRC_ROOT)} must not include asr/cohere/ internals (use asr/coreml_backend.hpp)"
             )
+    for base_name in ("transcriber.hpp", "transcriber.cpp"):
+        base_raw = _CACHE.raw(SRC_ROOT / "asr" / base_name)
+        if '"asr/cohere/' in base_raw or "<asr/cohere/" in base_raw or '"asr/coreml_backend.hpp"' in base_raw:
+            violations.append(
+                f"asr/{base_name} must not include backend headers (keep libdictate_asr.a cycle-free)"
+            )
+    cmake_raw = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    for line in cmake_raw.splitlines():
+        if line.startswith("target_link_libraries(dictate_asr ") and "dictate_cohere_coreml" in line:
+            violations.append("CMakeLists.txt: dictate_asr must not link dictate_cohere_coreml")
     assert not violations, "Module DAG violated:\n" + "\n".join(violations)
 
 
@@ -2537,7 +2554,11 @@ def _assert_leaf_only_inverted_package(pkg_dir: Path) -> None:
     for node in init_tree.body:
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             continue
-        assert isinstance(node, (ast.ImportFrom, ast.Assign)), (
+        if isinstance(node, ast.Import) and all(a.name == "importlib" for a in node.names):
+            continue
+        if isinstance(node, ast.FunctionDef) and node.name in ("__getattr__", "__dir__"):
+            continue
+        assert isinstance(node, (ast.ImportFrom, ast.Assign, ast.AnnAssign)), (
             f"{rel}/__init__.py must only declare and re-export, found {type(node).__name__}"
         )
 
@@ -2613,20 +2634,28 @@ def test_cohere_package_has_zero_legacy_pipeline_imports() -> None:
                         f"{py_path.relative_to(REPO_ROOT)}:{node.lineno}: from {raw_mod} import pipeline"
                     )
     assert not violations, "Cohere package must not depend on legacy ane_weights.pipeline:\n" + "\n".join(violations)
-    exp_path = REPO_ROOT / "export" / "cohere_coreml.py"
-    exp_tree = ast.parse(_CACHE.raw(exp_path))
     exp_violations: list[str] = []
-    for node in ast.walk(exp_tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "ane_weights.cohere.pipeline" or alias.name.startswith("ane_weights.cohere.pipeline."):
-                    exp_violations.append(f"export/cohere_coreml.py:{node.lineno}: import {alias.name}")
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if mod == "ane_weights.cohere.pipeline" or mod.startswith("ane_weights.cohere.pipeline."):
-                exp_violations.append(f"export/cohere_coreml.py:{node.lineno}: from {mod} import ...")
+    for exp_rel in (
+        "export/cohere_coreml.py",
+        "python/ane_weights/cohere/exporter.py",
+        "python/ane_weights/cohere/cpu_head_export.py",
+    ):
+        exp_path = REPO_ROOT / exp_rel
+        exp_tree = ast.parse(_CACHE.raw(exp_path))
+        for node in ast.walk(exp_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    name = alias.name
+                    if name == "ane_weights.cohere.pipeline" or name.startswith("ane_weights.cohere.pipeline."):
+                        exp_violations.append(f"{exp_rel}:{node.lineno}: import {name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "ane_weights.cohere.pipeline" or mod.startswith("ane_weights.cohere.pipeline.") or (
+                    node.level > 0 and mod == "pipeline"
+                ):
+                    exp_violations.append(f"{exp_rel}:{node.lineno}: from {'.' * node.level}{mod} import ...")
     assert not exp_violations, (
-        "export/cohere_coreml.py must not import ane_weights.cohere.pipeline (use ane_weights.cohere.audit):\n"
+        "cohere exporter/cpu_head_export must not import ane_weights.cohere.pipeline (use ane_weights.cohere.audit):\n"
         + "\n".join(exp_violations)
     )
 

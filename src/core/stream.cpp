@@ -450,7 +450,7 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
                        PauseKind::gated;
             };
             if (eval_rel > 0 && !last_words_.empty() && window_len >= last_words_.back().end_sample + utterance_pause &&
-                (unheard_quiet(window, window_len) || dropped_below_speech(utterance_pause))) {
+                dropped_below_speech(utterance_pause)) {
                 if (!need_punct_pass) {
                     settle(window, window_len, settled_text);
                     return {};
@@ -800,9 +800,9 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
         !is_silent(window + stall_frontier, window_len - stall_frontier)) {
         if (++stalled_tail_ticks_ >= 2) {
             stalled_tail_ticks_ = 0;
-            const size_t hi = std::min(stall_frontier, window_len);
-            const size_t lo = hi > pre_roll ? hi - pre_roll : 0;
-            const size_t cut = lo < hi ? quietest_point(window, lo, hi) : hi;
+            const size_t lo = std::min(stall_frontier, window_len);
+            const size_t hi = std::min(window_len, lo + stream_rate / 5); // <= 200 ms past stall_frontier
+            const size_t cut = lo < hi ? quietest_point(window, lo, hi) : lo;
             if (cut > 0) {
                 apply_trim_cut(cut, window_len, stall_frontier);
                 last_eval_end_ = offset_;

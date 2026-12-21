@@ -1,6 +1,6 @@
 """Bundle, MIL, `cpu_head_v2`/`v3`, manifest, and vocab auditing for Cohere Transcribe 2.0.
 
-Extracted from `ane_weights.cohere.pipeline` so `export/cohere_coreml.py` can audit derived heads
+Extracted from `ane_weights.cohere.pipeline` so `ane_weights.cohere.cpu_head_export` can audit derived heads
 without creating a runtime import cycle back into the pipeline orchestrator.
 """
 

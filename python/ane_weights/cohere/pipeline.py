@@ -14,15 +14,19 @@ Drives an explicit, introspectable FSM from an immutable `model.stock.safetensor
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import ctypes
+import ctypes.util
+import errno
 import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -45,8 +49,12 @@ from ane_weights.cohere.audit import (  # noqa: F401
     verify_cohere_bundle,
 )
 from ane_weights.cohere.baseline import inspect_cohere_checkpoint
+from ane_weights.cohere.hf_bundle import (
+    is_safe_manifest_rel_path,
+    load_strict_json_object,
+    verify_cohere_bundle_manifest,
+)
 from ane_weights.cohere.spec import (
-    COHERE_SUPPORTED_LANGUAGES,
     CohereConfig,
     DecoderQ4Policy,
     PrecisionTier,
@@ -54,6 +62,7 @@ from ane_weights.cohere.spec import (
     cohere_ane_residual_scale,
     estimate_bundle_footprint_bytes,
     plan_runtime_ane_stages,
+    resolve_control_vocab,
     resolve_decoder_q4_policy,
     validate_control_token_vitality,
 )
@@ -66,11 +75,86 @@ from ane_weights.safetensors_io import (
 )
 
 _STANDALONE_MAX_WER_PCT = 15.0
+_DEFAULT_EVAL_TIMEOUT_S = 1800.0
+_DEFAULT_BENCH_TIMEOUT_S = 600.0
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_DARWIN_AT_FDCWD = -2
+_DARWIN_RENAME_SWAP = 0x00000002
+_DARWIN_RENAME_EXCL = 0x00000004
 CLI_DESCRIPTION = (
     "Repeatable gated Cohere 2.0 audit, 3-tier ANE CoreML export, Jetsam & quality/latency promotion"
 )
-EXPORT_SCRIPT_PATH = Path(__file__).resolve().parents[3] / "export" / "cohere_coreml.py"
-BENCH_SCRIPT_PATH = Path(__file__).resolve().parents[3] / "bench" / "latency.py"
+
+
+@dataclass(frozen=True, slots=True)
+class GateEvidence:
+    """Immutable evidence record authorizing (or refusing) release publication."""
+
+    quality: bool | None
+    latency: bool | None
+    bundle_sha256: str
+    evidence_dir: Path
+
+
+def release_allowed(evidence: GateEvidence) -> bool:
+    """Returns True iff both quality and latency gates explicitly passed (never None/skipped/False)."""
+    return evidence.quality is True and evidence.latency is True
+
+
+def _elapsed_seconds(t_start_ns: int) -> float:
+    return round((time.monotonic_ns() - t_start_ns) / 1e9, 3)
+
+
+def _validate_timeout(timeout_s: float, *, name: str) -> float:
+    if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {timeout_s!r}")
+    return float(timeout_s)
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.communicate(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+
+
+def _run_subprocess_with_timeout(
+    cmd: Sequence[str],
+    *,
+    timeout_s: float,
+) -> subprocess.CompletedProcess[str]:
+    """Runs a subprocess with explicit timeout and process-group cleanup on timeout."""
+    timeout_val = _validate_timeout(timeout_s, name="timeout_s")
+    cmd_list = list(cmd)
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return subprocess.run(
+            cmd_list,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_val,
+        )
+    proc = subprocess.Popen(
+        cmd_list,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_val)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(proc)
+        raise
+    return subprocess.CompletedProcess(cmd_list, proc.returncode, stdout=stdout, stderr=stderr)
 
 
 class CoherePipelineState(StrEnum):
@@ -81,6 +165,7 @@ class CoherePipelineState(StrEnum):
     AUDITED = "audited"
     EXPORTED = "exported"
     GATED_PASS = "gated_pass"
+    LOCAL_UNVERIFIED = "local_unverified"
     ROLLED_BACK = "rolled_back"
     FAILED = "failed"
 
@@ -107,6 +192,7 @@ class CoherePipelineEffect(StrEnum):
     RUN_COREML_EXPORT = "run_coreml_export"
     RUN_EVAL_AND_BENCH_GATES = "run_eval_and_bench_gates"
     PROMOTE_STAGED_BUNDLE = "promote_staged_bundle"
+    PROMOTE_LOCAL_UNVERIFIED = "promote_local_unverified"
     DISCARD_STAGED_BUNDLE = "discard_staged_bundle"
     NONE = "none"
 
@@ -130,7 +216,7 @@ def cohere_pipeline_step(
         case (CoherePipelineState.AUDITED, CoherePipelineEvent.DRY_RUN_DONE):
             return CoherePipelineState.GATED_PASS, CoherePipelineEffect.NONE
         case (CoherePipelineState.EXPORTED, CoherePipelineEvent.EVAL_SKIPPED):
-            return CoherePipelineState.GATED_PASS, CoherePipelineEffect.PROMOTE_STAGED_BUNDLE
+            return CoherePipelineState.LOCAL_UNVERIFIED, CoherePipelineEffect.PROMOTE_LOCAL_UNVERIFIED
         case (CoherePipelineState.EXPORTED, CoherePipelineEvent.GATES_PASSED):
             return CoherePipelineState.GATED_PASS, CoherePipelineEffect.PROMOTE_STAGED_BUNDLE
         case (CoherePipelineState.EXPORTED, CoherePipelineEvent.GATES_FAILED):
@@ -143,6 +229,7 @@ def cohere_pipeline_step(
             | CoherePipelineState.AUDITED
             | CoherePipelineState.EXPORTED
             | CoherePipelineState.GATED_PASS
+            | CoherePipelineState.LOCAL_UNVERIFIED
             | CoherePipelineState.ROLLED_BACK
             | CoherePipelineState.FAILED,
             CoherePipelineEvent.START
@@ -206,56 +293,36 @@ class CoherePipelineSubcommand(StrEnum):
 
 
 def _load_exporter_module() -> ModuleType:
-    if not EXPORT_SCRIPT_PATH.is_file():
-        raise FileNotFoundError(f"Cohere exporter script not found: {EXPORT_SCRIPT_PATH}")
-    spec = importlib.util.spec_from_file_location("ane_dictate_cohere_coreml_exporter", EXPORT_SCRIPT_PATH)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load Cohere exporter module from {EXPORT_SCRIPT_PATH}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    from ane_weights.cohere import exporter
+
+    return exporter
 
 
 def _parse_tokenizer_control_ids(model_dir: Path, cfg: CohereConfig) -> tuple[list[str], dict[str, int]]:
     tok_raw = json.loads((model_dir / "tokenizer.json").read_text(encoding="utf-8"))
-    id_to_piece: dict[int, str] = {int(tid): tok for tok, tid in tok_raw["model"]["vocab"].items()}
-    for added in tok_raw.get("added_tokens", []):
-        id_to_piece[int(added["id"])] = str(added["content"])
-    pieces = [id_to_piece[i] for i in range(cfg.dec_vocab)]
-    piece_to_id = {p: i for i, p in enumerate(pieces)}
-    required = [
-        "\u2581",
-        "<|startofcontext|>",
-        "<|startoftranscript|>",
-        "<|endoftext|>",
-        "<|nospeech|>",
-        "<|pnc|>",
-        "<|nopnc|>",
-        "<|clean|>",
-        "<|verbatim|>",
-        "<|unklang|>",
-        *[f"<|{lang}|>" for lang in sorted(COHERE_SUPPORTED_LANGUAGES)],
-    ]
-    control_ids: dict[str, int] = {}
-    for tok in required:
-        if tok not in piece_to_id:
-            raise KeyError(f"Missing required Cohere control token {tok!r} in {model_dir / 'tokenizer.json'}")
-        control_ids[tok] = piece_to_id[tok]
+    pieces, control_ids, _ = resolve_control_vocab(tok_raw, cfg.dec_vocab)
     return pieces, control_ids
 
 
 def _record_file_in_bundle_manifest(bundle_dir: Path, file_path: Path) -> None:
     """Atomically updates `bundle_manifest.json` after writing post-export reports inside `bundle_dir`."""
     manifest_path = bundle_dir / "bundle_manifest.json"
-    if not manifest_path.is_file():
-        return
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise FileNotFoundError(f"missing or invalid bundle_manifest.json in {bundle_dir}")
+    manifest = load_strict_json_object(manifest_path)
     files = manifest.get("files")
     if not isinstance(files, dict):
-        return
+        raise ValueError(f"{manifest_path}: missing or malformed 'files' mapping")
+    if file_path.is_symlink() or not file_path.is_file():
+        raise FileNotFoundError(f"cannot record missing or symlink file in manifest: {file_path}")
     rel = file_path.relative_to(bundle_dir).as_posix()
+    if not is_safe_manifest_rel_path(rel):
+        raise ValueError(f"unsafe relative path for manifest entry: {rel!r}")
+    size = file_path.stat().st_size
+    if size <= 0:
+        raise ValueError(f"cannot record empty file in manifest: {rel}")
     digest = sha256_file(file_path)
-    files[rel] = {"bytes": file_path.stat().st_size, "sha256": digest}
+    files[rel] = {"bytes": int(size), "sha256": digest}
     manifest["files"] = dict(sorted(files.items()))
     payload = json.dumps(manifest, indent=2) + "\n"
     tmp_path: Path | None = None
@@ -279,24 +346,100 @@ def _record_file_in_bundle_manifest(bundle_dir: Path, file_path: Path) -> None:
         raise
 
 
-def _atomic_promote_dir(staging_bundle: Path, target_bundle: Path) -> None:
-    """Replaces `target_bundle` with `staging_bundle` cleanly; restores backup if swap fails."""
-    target_bundle.parent.mkdir(parents=True, exist_ok=True)
-    backup: Path | None = None
-    if target_bundle.exists():
-        backup = target_bundle.with_name(f".{target_bundle.name}.prev.{os.getpid()}")
-        if backup.exists():
-            raise FileExistsError(f"Refusing to overwrite previous promotion backup: {backup}")
-        target_bundle.rename(backup)
+def _darwin_renameatx_np(src: Path, dst: Path, flags: int) -> None:
+    """Calls macOS `renameatx_np(AT_FDCWD, src, AT_FDCWD, dst, flags)` via libc."""
+    if sys.platform != "darwin":
+        raise NotImplementedError("atomic directory swap requires macOS renameatx_np(RENAME_SWAP)")
+    libc_name = ctypes.util.find_library("c") or "libc.dylib"
+    libc = ctypes.CDLL(libc_name, use_errno=True)
+    fn = getattr(libc, "renameatx_np", None)
+    if fn is None:
+        raise NotImplementedError("libc does not expose renameatx_np on this platform")
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    rc = fn(_DARWIN_AT_FDCWD, os.fsencode(src), _DARWIN_AT_FDCWD, os.fsencode(dst), flags)
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(src), str(dst))
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(str(directory), os.O_RDONLY)
     try:
-        staging_bundle.rename(target_bundle)
-    except BaseException:
-        if backup is not None and backup.exists() and not target_bundle.exists():
-            backup.rename(target_bundle)
-        raise
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_promote_dir(staging_bundle: Path, target_bundle: Path) -> dict[str, Any]:
+    """Atomically publishes `staging_bundle` at `target_bundle` on the same volume.
+
+    Uses macOS `renameatx_np(..., RENAME_SWAP)` when `target_bundle` already exists, and
+    atomic exclusive rename (`RENAME_EXCL`) when `target_bundle` does not yet exist.
+    Post-commit cleanup failure of the swapped-out old bundle is reported in `cleanup_error`
+    and never raises as a publication failure.
+    """
+    if not staging_bundle.is_dir():
+        raise FileNotFoundError(f"staged bundle directory does not exist: {staging_bundle}")
+    target_bundle.parent.mkdir(parents=True, exist_ok=True)
+    src_dev = os.lstat(staging_bundle).st_dev
+    dst_parent_dev = os.lstat(target_bundle.parent).st_dev
+    if src_dev != dst_parent_dev:
+        raise OSError(
+            errno.EXDEV,
+            "Cross-volume atomic bundle promotion is unsupported; stage on the destination volume",
+            str(staging_bundle),
+            str(target_bundle),
+        )
+
+    target_exists = target_bundle.exists() or target_bundle.is_symlink()
+    if target_exists:
+        if os.lstat(target_bundle).st_dev != src_dev:
+            raise OSError(
+                errno.EXDEV,
+                "Cross-volume atomic bundle swap is unsupported",
+                str(staging_bundle),
+                str(target_bundle),
+            )
+        _darwin_renameatx_np(staging_bundle, target_bundle, _DARWIN_RENAME_SWAP)
+        method = "renameatx_np_swap"
     else:
-        if backup is not None and backup.exists():
-            shutil.rmtree(backup)
+        if sys.platform == "darwin":
+            _darwin_renameatx_np(staging_bundle, target_bundle, _DARWIN_RENAME_EXCL)
+            method = "renameatx_np_excl"
+        else:
+            os.rename(staging_bundle, target_bundle)
+            method = "rename"
+
+    # Publication is now committed at `target_bundle`. Any subsequent error is strictly post-commit GC/durability.
+    cleanup_error: str | None = None
+    try:
+        _fsync_dir(target_bundle.parent)
+    except OSError as exc:
+        cleanup_error = f"fsync_dir: {type(exc).__name__}: {exc}"
+
+    if target_exists and staging_bundle.exists():
+        try:
+            shutil.rmtree(staging_bundle)
+        except OSError as exc:
+            gc_msg = f"gc_previous: {type(exc).__name__}: {exc}"
+            cleanup_error = gc_msg if cleanup_error is None else f"{cleanup_error}; {gc_msg}"
+
+    return {
+        "committed": True,
+        "method": method,
+        "cleanup_error": cleanup_error,
+    }
+
+
+def publish_verified(stage: Path, destination: Path, evidence: GateEvidence) -> dict[str, Any]:
+    """Atomically publishes a staged bundle for release iff `release_allowed(evidence)` is True."""
+    if not release_allowed(evidence):
+        raise PermissionError(
+            f"Release publication refused: quality={evidence.quality!r}, latency={evidence.latency!r}"
+        )
+    return _atomic_promote_dir(stage, destination)
 
 
 def _is_finite_number(val: object) -> bool:
@@ -388,11 +531,16 @@ def _run_quality_and_bench_gates(
     eval_mode: str,
     artifacts_dir: Path,
     baseline_quality_config: str | None = None,
+    eval_timeout_s: float = _DEFAULT_EVAL_TIMEOUT_S,
+    bench_timeout_s: float = _DEFAULT_BENCH_TIMEOUT_S,
 ) -> tuple[bool, dict[str, Any]]:
     if baseline_quality_json is not None and eval_stream_bin is None:
         raise ValueError("--baseline-quality-json requires --eval-stream")
     if baseline_bench_json is not None and bench_bin is None:
         raise ValueError("--baseline-bench-json requires --bench-bin")
+    eval_timeout_val = _validate_timeout(eval_timeout_s, name="eval_timeout_s")
+    bench_timeout_val = _validate_timeout(bench_timeout_s, name="bench_timeout_s")
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
 
     gate_report: dict[str, Any] = {"quality": None, "compare": None, "bench": None}
     all_passed = True
@@ -419,7 +567,16 @@ def _run_quality_and_bench_gates(
         ]
         if snr_sweep:
             cmd.append("--snr-sweep")
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        try:
+            proc = _run_subprocess_with_timeout(cmd, timeout_s=eval_timeout_val)
+        except subprocess.TimeoutExpired:
+            gate_report["quality"] = {
+                "passed": False,
+                "timed_out": True,
+                "timeout_s": eval_timeout_val,
+                "report_path": str(cand_q_json) if cand_q_json.is_file() else None,
+            }
+            return False, gate_report
         if proc.returncode != 0 or not cand_q_json.is_file():
             all_passed = False
             gate_report["quality"] = {
@@ -428,8 +585,11 @@ def _run_quality_and_bench_gates(
                 "stderr_tail": proc.stderr.splitlines()[-15:],
             }
             return False, gate_report
-        q_payload = json.loads(cand_q_json.read_text(encoding="utf-8"))
-        cfg_entry = q_payload.get(cfg_spec) if isinstance(q_payload, dict) else None
+        try:
+            q_payload = load_strict_json_object(cand_q_json)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            raise ValueError(f"{cand_q_json}: malformed quality report: {exc}") from exc
+        cfg_entry = q_payload.get(cfg_spec)
         if not isinstance(cfg_entry, dict) or not isinstance(cfg_entry.get("items"), list):
             raise ValueError(f"{cand_q_json}: missing scored config {cfg_spec!r}")
         q_summary = {k: v for k, v in cfg_entry.items() if k != "items"}
@@ -449,7 +609,7 @@ def _run_quality_and_bench_gates(
         }
 
         if baseline_quality_json is not None:
-            base_payload = json.loads(baseline_quality_json.read_text(encoding="utf-8"))
+            base_payload = load_strict_json_object(baseline_quality_json)
             resolved_base_cfg = baseline_quality_config or cfg_spec
             if baseline_quality_config is not None and ":" in baseline_quality_config:
                 base_cfg_mode = baseline_quality_config.rsplit(":", 1)[-1]
@@ -458,7 +618,7 @@ def _run_quality_and_bench_gates(
                         f"--baseline-config {baseline_quality_config!r} mode {base_cfg_mode!r} "
                         f"!= candidate eval_mode {eval_mode!r}"
                     )
-            if isinstance(base_payload, dict) and isinstance(base_payload.get("items"), list):
+            if isinstance(base_payload.get("items"), list):
                 base_mode = base_payload.get("mode")
                 if base_mode is not None and str(base_mode) != eval_mode:
                     raise ValueError(
@@ -487,29 +647,68 @@ def _run_quality_and_bench_gates(
         cand_b_json = artifacts_dir / "candidate_bench.json"
         b_cmd = [
             sys.executable,
-            str(BENCH_SCRIPT_PATH),
+            "-m",
+            "ane_weights.latency",
             "--binary",
             str(bench_bin),
             "--backend",
             "cohere-coreml",
             "--precision",
             precision,
+            "--mode",
+            "serial",
             "--model",
             str(staging_model_root),
             "--json",
             str(cand_b_json),
         ]
         if baseline_bench_json is not None:
-            b_cmd.extend(["--baseline", str(baseline_bench_json)])
-        b_proc = subprocess.run(b_cmd, capture_output=True, text=True, check=False)
-        b_ok = b_proc.returncode == 0 and cand_b_json.is_file()
-        b_payload = json.loads(cand_b_json.read_text(encoding="utf-8")) if cand_b_json.is_file() else None
+            b_cmd.extend(["--baseline", str(baseline_bench_json), "--max-regression-pct", "2"])
+        try:
+            b_proc = _run_subprocess_with_timeout(b_cmd, timeout_s=bench_timeout_val)
+        except subprocess.TimeoutExpired:
+            all_passed = False
+            gate_report["bench"] = {
+                "passed": False,
+                "timed_out": True,
+                "timeout_s": bench_timeout_val,
+                "report_path": str(cand_b_json) if cand_b_json.is_file() else None,
+            }
+            return False, gate_report
+        b_payload: dict[str, Any] | None = None
+        if cand_b_json.is_file():
+            try:
+                b_payload = load_strict_json_object(cand_b_json)
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                raise ValueError(f"{cand_b_json}: malformed bench report: {exc}") from exc
+        clips = b_payload.get("clips") if isinstance(b_payload, dict) else None
+        b_has_clips = isinstance(clips, dict) and bool(clips)
+        b_valid_metrics = False
+        if b_has_clips:
+            assert isinstance(clips, dict)
+            b_valid_metrics = True
+            for clip_name, clip_metrics in clips.items():
+                if not isinstance(clip_metrics, dict):
+                    raise ValueError(f"{cand_b_json}: clip {clip_name!r} metrics must be an object")
+                total_ms = clip_metrics.get("total_ms")
+                if not _is_finite_number(total_ms) or not (float(total_ms) > 0.0):
+                    raise ValueError(f"{cand_b_json}: clip {clip_name!r} has invalid total_ms={total_ms!r}")
+                enc_ms = clip_metrics.get("encoder_ms")
+                if enc_ms is not None and (not _is_finite_number(enc_ms) or not (float(enc_ms) > 0.0)):
+                    raise ValueError(f"{cand_b_json}: clip {clip_name!r} has invalid encoder_ms={enc_ms!r}")
+                hits = clip_metrics.get("exact_window_hits")
+                if hits is not None:
+                    if isinstance(hits, bool) or not isinstance(hits, int) or hits != 0:
+                        raise ValueError(
+                            f"{cand_b_json}: clip {clip_name!r} violated uncached gate with exact_window_hits={hits!r}"
+                        )
+        b_ok = b_proc.returncode == 0 and cand_b_json.is_file() and b_has_clips and b_valid_metrics
         gate_report["bench"] = {
             "passed": b_ok,
             "returncode": b_proc.returncode,
             "report_path": str(cand_b_json) if cand_b_json.is_file() else None,
             "stderr_tail": b_proc.stderr.splitlines()[-10:] if not b_ok else [],
-            "clips": b_payload.get("clips") if isinstance(b_payload, dict) else None,
+            "clips": clips if b_has_clips else None,
         }
         if not b_ok:
             all_passed = False
@@ -584,8 +783,8 @@ def run_cohere_pipeline(
         ):
             raise ValueError(f"--gptq-gptaq-alpha must be finite in [0, 1], got {gptq_gptaq_alpha!r}")
 
-    t_start = time.time()
-    rss = _RssStageTracker(tag="cohere-pipeline", t_start=t_start)
+    t_start_ns = time.monotonic_ns()
+    rss = _RssStageTracker(tag="cohere-pipeline", t_start=time.time())
     rss.mark("start")
     fsm = CoherePipelineFSM()
     fsm.dispatch(CoherePipelineEvent.START)
@@ -689,7 +888,8 @@ def run_cohere_pipeline(
         if dry_run:
             fsm.dispatch(CoherePipelineEvent.DRY_RUN_DONE)
             report["passed"] = True
-            report["elapsed_s"] = round(time.time() - t_start, 3)
+            report["release_allowed"] = False
+            report["elapsed_s"] = _elapsed_seconds(t_start_ns)
             report["rss_hwm"] = rss.summary()
             report["fsm"] = {
                 "state": fsm.snapshot().state.value,
@@ -767,15 +967,28 @@ def run_cohere_pipeline(
         fsm.dispatch(CoherePipelineEvent.EXPORT_OK)
 
         # Step 4: Quality & latency gates (promotion without --eval-stream requires explicit --skip-eval-gates).
+        # Durable evidence dir sits adjacent to `--out`, OUTSIDE `staging_parent`, so returned paths stay readable.
+        run_id = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        evidence_dir = resolved_out.with_name(f"{resolved_out.name}.evidence") / run_id
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        report["evidence_dir"] = str(evidence_dir)
+
+        q_status: bool | None = None
+        b_status: bool | None = None
+        local_unverified = False
         if eval_stream_bin is None and bench_bin is None:
             if not skip_eval_gates:
                 raise ValueError("Cannot skip evaluation gates without skip_eval_gates=True")
-            fsm.dispatch(CoherePipelineEvent.EVAL_SKIPPED)
+            eff = fsm.dispatch(CoherePipelineEvent.EVAL_SKIPPED)
             gates_passed = True
-            report["gates"] = {"skipped": True, "skip_eval_gates": True}
+            local_unverified = True
+            report["gates"] = {
+                "skipped": True,
+                "skip_eval_gates": True,
+                "release_eligible": False,
+                "status": CoherePipelineState.LOCAL_UNVERIFIED.value,
+            }
         else:
-            artifacts_dir = staging_parent / "gate_artifacts"
-            artifacts_dir.mkdir(parents=True, exist_ok=True)
             gates_passed, gate_report = _run_quality_and_bench_gates(
                 staging_model_root=staging_parent,
                 precision=precision,
@@ -786,32 +999,73 @@ def run_cohere_pipeline(
                 lang=lang,
                 snr_sweep=snr_sweep,
                 eval_mode=eval_mode,
-                artifacts_dir=artifacts_dir,
+                artifacts_dir=evidence_dir,
                 baseline_quality_config=baseline_quality_config,
             )
+            if eval_stream_bin is not None:
+                q_entry = gate_report.get("quality")
+                q_ok = isinstance(q_entry, Mapping) and q_entry.get("passed") is True
+                cmp_entry = gate_report.get("compare")
+                cmp_ok = (
+                    True
+                    if cmp_entry is None
+                    else (isinstance(cmp_entry, Mapping) and cmp_entry.get("passed") is True)
+                )
+                q_status = q_ok and cmp_ok
+            if bench_bin is not None:
+                b_entry = gate_report.get("bench")
+                b_status = isinstance(b_entry, Mapping) and b_entry.get("passed") is True
             report["gates"] = gate_report
             rss.mark("gates_done")
-            fsm.dispatch(CoherePipelineEvent.GATES_PASSED if gates_passed else CoherePipelineEvent.GATES_FAILED)
+            eff = fsm.dispatch(CoherePipelineEvent.GATES_PASSED if gates_passed else CoherePipelineEvent.GATES_FAILED)
 
-        # Step 5: Atomic promotion ONLY on pass; discard staging on fail/rollback.
+        # Step 5: Atomic promotion driven strictly by FSM effect + GateEvidence.
+        is_release_eligible = (
+            eff is CoherePipelineEffect.PROMOTE_STAGED_BUNDLE
+            and q_status is True
+            and b_status is True
+        )
+        should_promote = eff in (
+            CoherePipelineEffect.PROMOTE_STAGED_BUNDLE,
+            CoherePipelineEffect.PROMOTE_LOCAL_UNVERIFIED,
+        )
         report["passed"] = bool(gates_passed)
-        report["elapsed_s"] = round(time.time() - t_start, 3)
+        report["local_unverified"] = local_unverified
+        report["release_allowed"] = is_release_eligible
+        report["elapsed_s"] = _elapsed_seconds(t_start_ns)
         report["fsm"] = {
             "state": fsm.snapshot().state.value,
             "transitions": fsm.snapshot().transitions,
             "trace": list(fsm.snapshot().trace),
         }
-        if gates_passed:
+        if should_promote:
             rss.mark("ready_to_promote")
             report["rss_hwm"] = rss.summary()
             pipe_report_path = staging_bundle / "cohere_pipeline_report.json"
             pipe_report_path.write_text(json.dumps({**report, "promoted": True}, indent=2) + "\n", encoding="utf-8")
             _record_file_in_bundle_manifest(staging_bundle, pipe_report_path)
-            _atomic_promote_dir(staging_bundle, resolved_out)
-            report["promoted"] = True
+            verify_cohere_bundle_manifest(staging_bundle, expected_precision=precision)
+            bundle_sha256 = sha256_file(staging_bundle / "bundle_manifest.json")
+            evidence = GateEvidence(
+                quality=q_status,
+                latency=b_status,
+                bundle_sha256=bundle_sha256,
+                evidence_dir=evidence_dir,
+            )
+            report["bundle_sha256"] = bundle_sha256
+            report["release_allowed"] = release_allowed(evidence)
+            if eff is CoherePipelineEffect.PROMOTE_STAGED_BUNDLE and release_allowed(evidence):
+                pub_result = publish_verified(staging_bundle, resolved_out, evidence)
+            else:
+                pub_result = _atomic_promote_dir(staging_bundle, resolved_out)
+            report["promoted"] = bool(pub_result["committed"])
+            report["publication"] = pub_result
+            if pub_result["cleanup_error"] is not None:
+                report["cleanup_error"] = pub_result["cleanup_error"]
         else:
             rss.mark("rolled_back")
             report["rss_hwm"] = rss.summary()
+        (evidence_dir / "pipeline_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         if report_json is not None:
             report_json.parent.mkdir(parents=True, exist_ok=True)
             report_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -820,8 +1074,9 @@ def run_cohere_pipeline(
         fsm.dispatch(CoherePipelineEvent.ERROR)
         rss.mark("failed")
         report["passed"] = False
+        report["release_allowed"] = False
         report["error"] = f"{type(exc).__name__}: {exc}"
-        report["elapsed_s"] = round(time.time() - t_start, 3)
+        report["elapsed_s"] = _elapsed_seconds(t_start_ns)
         report["rss_hwm"] = rss.summary()
         report["fsm"] = {
             "state": fsm.snapshot().state.value,

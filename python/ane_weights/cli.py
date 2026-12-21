@@ -3,31 +3,18 @@
 from __future__ import annotations
 
 import argparse
-import functools
-import importlib.util
-import sys
-from pathlib import Path
 from types import ModuleType
 
-from ane_weights import corpus_audit, tts_corpus, vocab_learn
+from ane_weights import corpus_audit, latency, tts_corpus, vocab_learn
 from ane_weights.cohere import pipeline as cohere_pipeline
 from ane_weights.cohere import trace_cli as cohere_trace_cli
 from ane_weights.eval import closed_loop, compare, corpus, health_gates, multilingual, quality
 from ane_weights.types import Command, EvalCommand
 
-# The daemon latency benchmark is a standard-library script that also runs without this package
-# (`python3 bench/latency.py`); `ane-weights bench` loads it from the source or installed share tree.
-BENCH_LATENCY_SCRIPT = Path(__file__).resolve().parents[2] / "bench" / "latency.py"
 
-
-@functools.cache
 def _bench_latency() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("ane_dictate_bench_latency", BENCH_LATENCY_SCRIPT)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load {BENCH_LATENCY_SCRIPT}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    """Returns the packaged `ane_weights.latency` module."""
+    return latency
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -74,10 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench = sub.add_parser(
         Command.BENCH.value, help="End-to-end daemon latency benchmark with an optional regression gate."
     )
-    if BENCH_LATENCY_SCRIPT.is_file():
-        _bench_latency().add_bench_arguments(p_bench)
-    else:
-        p_bench.description = f"Unavailable: {BENCH_LATENCY_SCRIPT} not found (run from a source checkout)."
+    latency.add_bench_arguments(p_bench)
     return parser
 
 
@@ -112,10 +96,7 @@ def main(argv: list[str] | None = None) -> int:
                 case EvalCommand.COMPARE:
                     return compare.run_compare_args(args)
         case Command.BENCH:
-            if not BENCH_LATENCY_SCRIPT.is_file():
-                print(f"[bench] {BENCH_LATENCY_SCRIPT} not found: run from a source checkout", file=sys.stderr)
-                return 2
-            return _bench_latency().run_bench_args(args)
+            return latency.run_bench_args(args)
 
 
 if __name__ == "__main__":

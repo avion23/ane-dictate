@@ -386,18 +386,13 @@ def test_greedy_d2_constant_plateau_preserves_monotonic_bins() -> None:
 
 
 def test_oas_direct_covariance_avoids_sink_cancellation_and_unified_block_default() -> None:
-    import importlib.util
     import inspect
 
+    from ane_weights.cohere import exporter as exp_mod
     from ane_weights.cohere.healing import solve_block_gptq_w4, solve_moment_gptq_w4
     from ane_weights.gptq import oas_uncentered_moment
 
-    exp_script = Path(__file__).resolve().parents[2] / "export" / "cohere_coreml.py"
-    exp_spec = importlib.util.spec_from_file_location("cohere_coreml_block_default_test", exp_script)
-    assert exp_spec is not None and exp_spec.loader is not None
-    exp_mod = importlib.util.module_from_spec(exp_spec)
-    exp_spec.loader.exec_module(exp_mod)
-
+    assert callable(exp_mod.main) and callable(exp_mod.export_cohere_bundle)
     assert inspect.signature(gptq_quantize_matrix).parameters["blocksize"].default == 64
     assert inspect.signature(solve_moment_gptq_w4).parameters["block_cols"].default == 64
     assert inspect.signature(solve_block_gptq_w4).parameters["block_cols"].default == 64

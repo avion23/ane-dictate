@@ -30,6 +30,54 @@ COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS: tuple[str, ...] = (
     "<|unklang|>",
     *COHERE_TRAINED_CONTROL_TOKENS,
 )
+COHERE_REQUIRED_CONTROL_TOKENS: tuple[str, ...] = (
+    "\u2581",
+    "<|startofcontext|>",
+    "<|startoftranscript|>",
+    "<|endoftext|>",
+    "<|nospeech|>",
+    "<|pnc|>",
+    "<|nopnc|>",
+    "<|clean|>",
+    "<|verbatim|>",
+    "<|unklang|>",
+    *(f"<|{lang}|>" for lang in sorted(COHERE_SUPPORTED_LANGUAGES)),
+)
+
+
+def resolve_control_vocab(
+    tok_raw: Mapping[str, Any],
+    dec_vocab: int,
+    *,
+    required_tokens: Sequence[str] = COHERE_REQUIRED_CONTROL_TOKENS,
+) -> tuple[list[str], dict[str, int], set[int]]:
+    """Resolves `(pieces, control_ids, special_ids)` from a parsed Hugging Face `tokenizer.json` mapping."""
+    if not isinstance(tok_raw, Mapping):
+        raise ValueError(f"Expected tokenizer.json root mapping, got {type(tok_raw).__name__}")
+    model = tok_raw.get("model")
+    vocab = model.get("vocab") if isinstance(model, Mapping) else None
+    if not isinstance(vocab, Mapping):
+        raise ValueError("tokenizer.json missing model.vocab mapping")
+    id_to_piece: dict[int, str] = {int(tid): str(tok) for tok, tid in vocab.items()}
+    special_ids: set[int] = set()
+    for added in tok_raw.get("added_tokens", ()):
+        if not isinstance(added, Mapping):
+            continue
+        tid = int(added["id"])
+        id_to_piece[tid] = str(added["content"])
+        if added.get("special", False):
+            special_ids.add(tid)
+    missing_ids = [i for i in range(dec_vocab) if i not in id_to_piece]
+    if missing_ids:
+        raise KeyError(f"tokenizer.json missing vocab entries for token IDs {missing_ids[:5]}")
+    pieces = [id_to_piece[i] for i in range(dec_vocab)]
+    piece_to_id = {p: i for i, p in enumerate(pieces)}
+    control_ids: dict[str, int] = {}
+    for tok in required_tokens:
+        if tok not in piece_to_id:
+            raise KeyError(f"Missing required Cohere control token {tok!r} in tokenizer.json")
+        control_ids[tok] = piece_to_id[tok]
+    return pieces, control_ids, special_ids
 COHERE_ENCODER_MIL_LINEAR_SUFFIXES: tuple[str, ...] = (
     "ff1_gu",
     "ff1_down",

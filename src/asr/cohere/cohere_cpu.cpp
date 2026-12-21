@@ -1,4 +1,5 @@
 #include "asr/cohere/cohere_internal.hpp"
+#include "asr/cohere/coverage.hpp"
 
 #include "core/audio_io.hpp"
 #include "core/stream.hpp"
@@ -1606,201 +1607,18 @@ std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int 
     return words;
 }
 
-namespace {
-struct VoicedHole {
-    int t_lo = 0;
-    int t_hi = 0;
-    bool is_head = false;
-    bool is_tail = false;
-};
-
-constexpr float kHoleRobustAttnThreshold = 0.035f;
-constexpr float kSolidAttnThreshold = 0.05f;
-constexpr int kMinHoleFrames = 9;    // >= 0.72 s raw low-attention run
-constexpr int kMinVoicedSpan = 7;    // >= 0.56 s trimmed voiced span
-constexpr int kMinVoicedFrames = 5;  // >= 0.40 s active voiced frames
-
-size_t collect_uncovered_voiced_holes(const float *samples, size_t eff_n, int valid_t,
-                                      const std::vector<float> &frame_attn, std::array<VoicedHole, 4> &out_holes) {
-    if (!samples || valid_t < kMinHoleFrames + 2 || eff_n < size_t(audio::sample_rate) ||
-        frame_attn.size() != size_t(valid_t)) {
-        return 0;
-    }
-    std::array<uint8_t, bucket_large> stack_voiced{};
-    std::vector<uint8_t> heap_voiced;
-    uint8_t *voiced = stack_voiced.data();
-    std::array<float, bucket_large> stack_robust{};
-    std::vector<float> heap_robust;
-    float *robust_attn = stack_robust.data();
-    if (size_t(valid_t) > stack_voiced.size()) {
-        heap_voiced.resize(size_t(valid_t), 0);
-        voiced = heap_voiced.data();
-        heap_robust.resize(size_t(valid_t), 0.f);
-        robust_attn = heap_robust.data();
-    }
-    fill_voiced_frames(samples, eff_n, frame_samples, voiced, size_t(valid_t));
-
-    // 7-frame trimmed-mean coverage over interior frames [1, valid_t - 1), dropping the single peak element so
-    // isolated 1-frame attention spikes (e.g. BOS bleed or stray consonant peak) never shatter a missed clause.
-    const int t_start = 1;
-    const int t_end = valid_t - 1;
-    for (int t = t_start; t < t_end; ++t) {
-        const int w_lo = std::max(t_start, t - 3);
-        const int w_hi = std::min(t_end - 1, t + 3);
-        float sum = 0.f;
-        float max_v = 0.f;
-        int cnt = 0;
-        for (int w = w_lo; w <= w_hi; ++w) {
-            const float v = frame_attn[size_t(w)];
-            sum += v;
-            if (v > max_v)
-                max_v = v;
-            ++cnt;
-        }
-        robust_attn[size_t(t)] = cnt > 1 ? ((sum - max_v) / float(cnt - 1)) : sum;
-    }
-
-    std::vector<VoicedHole> all;
-    int run_lo = -1;
-    for (int t = t_start; t <= t_end; ++t) {
-        const bool low = (t < t_end) && robust_attn[size_t(t)] < kHoleRobustAttnThreshold;
-        if (low) {
-            if (run_lo < 0)
-                run_lo = t;
-        } else if (run_lo >= 0) {
-            const int run_hi = t;
-            if (run_hi - run_lo >= kMinHoleFrames) {
-                int v_lo = -1;
-                int v_hi = -1;
-                int v_cnt = 0;
-                for (int k = run_lo; k < run_hi; ++k) {
-                    if (voiced[size_t(k)] != 0) {
-                        if (v_lo < 0)
-                            v_lo = k;
-                        v_hi = k + 1;
-                        ++v_cnt;
-                    }
-                }
-                if (v_cnt >= kMinVoicedFrames && v_hi - v_lo >= kMinVoicedSpan) {
-                    bool solid_before = false;
-                    for (int k = t_start; k < v_lo; ++k) {
-                        if (robust_attn[size_t(k)] >= kSolidAttnThreshold) {
-                            solid_before = true;
-                            break;
-                        }
-                    }
-                    bool solid_after = false;
-                    for (int k = v_hi; k < t_end; ++k) {
-                        if (robust_attn[size_t(k)] >= kSolidAttnThreshold) {
-                            solid_after = true;
-                            break;
-                        }
-                    }
-                    const bool is_head = !solid_before;
-                    const bool is_tail = !solid_after;
-                    all.push_back(VoicedHole{is_head ? 0 : v_lo, is_tail ? valid_t : v_hi, is_head, is_tail});
-                }
-            }
-            run_lo = -1;
-        }
-    }
-    if (all.empty())
-        return 0;
-    std::sort(all.begin(), all.end(),
-              [](VoicedHole a, VoicedHole b) { return (a.t_hi - a.t_lo) > (b.t_hi - b.t_lo); });
-    const size_t keep = std::min<size_t>(std::min<size_t>(all.size(), 2u), out_holes.size());
-    for (size_t i = 0; i < keep; ++i)
-        out_holes[i] = all[i];
-    std::sort(out_holes.begin(), out_holes.begin() + std::ptrdiff_t(keep),
-              [](VoicedHole a, VoicedHole b) { return a.t_lo < b.t_lo; });
-    return keep;
-}
-
-void splice_hole_words(std::vector<Word> &words, std::vector<Word> &&hole_words, size_t slice_start,
-                       size_t slice_end, bool is_head, bool is_tail) {
-    if (hole_words.empty())
-        return;
-    for (Word &w : hole_words) {
-        if (w.end_sample > 0) {
-            w.start_sample += slice_start;
-            w.end_sample += slice_start;
-        }
-    }
-    if (words.empty()) {
-        words = std::move(hole_words);
-        return;
-    }
-
-    if (is_head && !is_tail) {
-        if (same_word(hole_words.back().text, words.front().text))
-            hole_words.pop_back();
-        if (hole_words.empty())
-            return;
-        for (Word &w : words) {
-            if (w.start_sample < slice_end) {
-                w.start_sample = slice_end;
-                if (w.end_sample < w.start_sample)
-                    w.end_sample = w.start_sample;
-            } else {
-                break;
-            }
-        }
-        hole_words.reserve(hole_words.size() + words.size());
-        for (Word &w : words)
-            hole_words.push_back(std::move(w));
-        words = std::move(hole_words);
-        return;
-    }
-
-    if (is_tail && !is_head) {
-        size_t start_idx = 0;
-        if (same_word(words.back().text, hole_words.front().text))
-            start_idx = 1;
-        words.reserve(words.size() + (hole_words.size() - start_idx));
-        for (size_t i = start_idx; i < hole_words.size(); ++i)
-            words.push_back(std::move(hole_words[i]));
-        return;
-    }
-
-    if (is_head && is_tail) {
-        if (hole_words.size() > words.size())
-            words = std::move(hole_words);
-        return;
-    }
-
-    // Interior hole: never discard existing words whose midpoint lies outside [slice_start, slice_end].
-    size_t insert_at = 0;
-    while (insert_at < words.size() && (words[insert_at].start_sample + words[insert_at].end_sample) / 2 <= slice_start)
-        ++insert_at;
-    size_t keep_after = insert_at;
-    while (keep_after < words.size() && (words[keep_after].start_sample + words[keep_after].end_sample) / 2 < slice_end)
-        ++keep_after;
-    size_t start_idx = 0;
-    if (insert_at > 0 && same_word(words[insert_at - 1].text, hole_words.front().text))
-        start_idx = 1;
-    size_t end_idx = hole_words.size();
-    if (end_idx > start_idx && keep_after < words.size() &&
-        same_word(hole_words[end_idx - 1].text, words[keep_after].text)) {
-        --end_idx;
-    }
-    words.insert(words.begin() + std::ptrdiff_t(insert_at),
-                 std::make_move_iterator(hole_words.begin() + std::ptrdiff_t(start_idx)),
-                 std::make_move_iterator(hole_words.begin() + std::ptrdiff_t(end_idx)));
-}
-} // namespace
-
 bool CohereBackend::has_uncovered_voiced_hole(const float *samples, size_t eff_n, int valid_t) const noexcept {
-    std::array<VoicedHole, 4> holes{};
-    return collect_uncovered_voiced_holes(samples, eff_n, valid_t, dec_scratch_.frame_attn, holes) > 0;
+    if (valid_t <= 0 || dec_scratch_.frame_attn.size() != size_t(valid_t))
+        return false;
+    return detect_holes(samples, eff_n, dec_scratch_.frame_attn.data(), size_t(valid_t)).count > 0;
 }
 
 bool CohereBackend::recover_uncovered_speech(const float *samples, size_t n, size_t eff_n, int valid_t,
                                              Language language, std::vector<Word> &words) {
-    if (!samples || valid_t <= 0)
+    if (!samples || valid_t <= 0 || dec_scratch_.frame_attn.size() != size_t(valid_t))
         return false;
-    std::array<VoicedHole, 4> holes{};
-    const size_t n_holes = collect_uncovered_voiced_holes(samples, eff_n, valid_t, dec_scratch_.frame_attn, holes);
-    if (n_holes == 0)
+    const Coverage cov = detect_holes(samples, eff_n, dec_scratch_.frame_attn.data(), size_t(valid_t));
+    if (cov.count == 0)
         return false;
 
     auto run_slice = [&](const float *buf, size_t len, size_t eff_len) -> std::vector<Word> {
@@ -1816,28 +1634,16 @@ bool CohereBackend::recover_uncovered_speech(const float *samples, size_t n, siz
         return decode_encoded_piece(enc_out, slice_t, len, language, nullptr, 0, eff_len, enc_epoch_);
     };
 
-    constexpr size_t kSnap = size_t(audio::sample_rate) * 15 / 100; // +-150 ms
     bool modified_coverage = false;
-    for (size_t hi = 0; hi < n_holes; ++hi) {
-        const VoicedHole h = holes[hi];
-        const size_t raw_lo = size_t(h.t_lo) * frame_samples;
-        const size_t raw_hi = std::min(eff_n, size_t(h.t_hi) * frame_samples);
-        const size_t slice_start =
-            h.is_head
-                ? 0
-                : quietest_point(samples, raw_lo > kSnap ? raw_lo - kSnap : 0, std::min(eff_n, raw_lo + kSnap));
-        const size_t slice_end =
-            h.is_tail
-                ? std::min(n, eff_n)
-                : quietest_point(samples, raw_hi > kSnap ? raw_hi - kSnap : 0, std::min(eff_n, raw_hi + kSnap));
-        if (slice_end <= slice_start || slice_end - slice_start < size_t(2 * hop) ||
-            is_silent(samples + slice_start, slice_end - slice_start)) {
+    for (size_t hi = 0; hi < cov.count; ++hi) {
+        const VoicedHole h = cov.holes[hi];
+        const SliceWindow win = compute_hole_slice(samples, n, eff_n, h, words);
+        if (!win.valid)
             continue;
-        }
-        std::vector<Word> hole_words = run_slice(samples + slice_start, slice_end - slice_start, slice_end - slice_start);
-        if (hole_words.empty())
+        std::vector<Word> hole_words = run_slice(samples + win.start, win.end - win.start, win.end - win.start);
+        if (!should_accept_hole_words(h, words, hole_words, win.start))
             continue;
-        splice_hole_words(words, std::move(hole_words), slice_start, slice_end, h.is_head, h.is_tail);
+        splice_hole_words(words, std::move(hole_words), win.start, win.end, h.is_head, h.is_tail);
         modified_coverage = true;
     }
     return modified_coverage;

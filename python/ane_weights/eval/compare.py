@@ -1088,8 +1088,8 @@ def add_compare_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--b", required=True, help="Candidate eval JSON path (may equal --a with different --config-*)."
     )
-    parser.add_argument("--config-a", default=None, help="Config key in --a (e.g. parakeet-coreml:q4:live).")
-    parser.add_argument("--config-b", default=None, help="Config key in --b (e.g. parakeet-coreml:q4:live).")
+    parser.add_argument("--config-a", default=None, help="Config key in --a (e.g. cohere-coreml:q4:live).")
+    parser.add_argument("--config-b", default=None, help="Config key in --b (e.g. cohere-coreml:q4:live).")
     parser.add_argument("--alpha", type=float, default=0.05, help="Two-sided significance level (default: 0.05).")
     parser.add_argument("--resamples", type=int, default=10000, help="Bootstrap resamples (default: 10000).")
     parser.add_argument("--seed", type=int, default=20261208, help="Deterministic RNG seed.")

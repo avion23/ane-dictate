@@ -26,12 +26,9 @@ from ane_weights.cohere.spec import (
 
 
 def _load_cohere_exporter():
-    script = Path(__file__).resolve().parents[2] / "export" / "cohere_coreml.py"
-    spec = importlib.util.spec_from_file_location("cohere_coreml_gptq_test", script)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    from ane_weights.cohere import exporter
+
+    return exporter
 
 
 def _make_synthetic_cohere_encoder(
@@ -456,19 +453,34 @@ def test_fail_loudly_on_missing_calib_nonfinite_hessian_and_invalid_options(tmp_
     with pytest.raises(FileNotFoundError, match="Calibration"):
         exporter.export_cohere_bundle(tmp_path, tmp_path / "out", precision="q4", gptq_w4=True, calib_dir=empty_dir)
 
+    import os
+
+    sub_env = dict(os.environ)
+    py_root = str(Path(__file__).resolve().parents[2] / "python")
+    sub_env["PYTHONPATH"] = f"{py_root}{os.pathsep}{sub_env['PYTHONPATH']}" if sub_env.get("PYTHONPATH") else py_root
     # 3. CLI rejects --gptq-w4 without --calib-dir/--calib-clips or with --precision q8.
-    script = Path(__file__).resolve().parents[2] / "export" / "cohere_coreml.py"
     proc_no_calib = subprocess.run(
-        [sys.executable, str(script), "--model", str(tmp_path), "--precision", "q4", "--gptq-w4"],
+        [
+            sys.executable,
+            "-m",
+            "ane_weights.cohere.exporter",
+            "--model",
+            str(tmp_path),
+            "--precision",
+            "q4",
+            "--gptq-w4",
+        ],
         capture_output=True,
         text=True,
         check=False,
+        env=sub_env,
     )
     assert proc_no_calib.returncode != 0 and "calib" in proc_no_calib.stderr.lower()
     proc_q8 = subprocess.run(
         [
             sys.executable,
-            str(script),
+            "-m",
+            "ane_weights.cohere.exporter",
             "--model",
             str(tmp_path),
             "--precision",
@@ -480,6 +492,7 @@ def test_fail_loudly_on_missing_calib_nonfinite_hessian_and_invalid_options(tmp_
         capture_output=True,
         text=True,
         check=False,
+        env=sub_env,
     )
     assert proc_q8.returncode != 0 and "q4" in proc_q8.stderr.lower()
 

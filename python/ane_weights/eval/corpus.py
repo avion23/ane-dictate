@@ -1109,7 +1109,7 @@ def add_corpus_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         default=None,
-        help="Model directory (default: cohere for cohere-coreml, parakeet otherwise)",
+        help="Model directory (default: cohere)",
     )
     parser.add_argument("--backend", default="cohere-coreml", help="eval-stream / ane-dictate backend")
     parser.add_argument("--precision", default="q4", help="Encoder precision (q4 or q8)")

@@ -29,6 +29,10 @@ dictate_load_info_c make_load_info(const BundleInfo &inspected, Precision prec, 
                                    double prep_ms) noexcept;
 ::dictate_loaded_model_c *create_test_loaded_model(std::unique_ptr<Transcriber> tr);
 ::dictate_engine_c *create_test_engine_at_cursor(size_t initial_cursor);
+void test_set_engine_stream_gen(::dictate_engine_c *e, uint64_t gen);
+uint64_t test_max_stream_gen();
+bool test_try_acquire_producer(::dictate_engine_c *e, uint64_t stream_id);
+void test_release_producer(::dictate_engine_c *e);
 } // namespace dictate::detail
 
 namespace {
@@ -1637,8 +1641,23 @@ void test_ffi_concurrent_push_boundary_fence_stress() {
             dictate_poll_snapshot_free(&poll_snap);
         }
 
+        auto wait_close_input = [&]() -> bool {
+            const uint64_t sid = dictate_engine_stream_id(eng);
+            dictate_status_c close_rc = DICTATE_BUSY;
+            const auto close_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+            while ((close_rc = dictate_engine_close_input(eng, sid)) == DICTATE_BUSY &&
+                   std::chrono::steady_clock::now() < close_deadline) {
+                std::this_thread::yield();
+            }
+            return close_rc == DICTATE_OK;
+        };
+
         if ((cycle & 1) == 0) {
-            // Stop cycle: snapshot dropped_samples must be exact and quiescent while producer keeps hammering.
+            // Stop cycle: seal input non-blockingly until quiescent, then snapshot dropped_samples.
+            if (!wait_close_input()) {
+                all_post_stop_quiescent = false;
+                break;
+            }
             dictate_poll_snapshot_c snap{};
             dictate_engine_stop_stream(eng, &snap);
             const uint64_t stream_drops_imm = dictate_engine_stream_dropped_samples(eng);
@@ -1667,7 +1686,11 @@ void test_ffi_concurrent_push_boundary_fence_stress() {
             }
             dictate_poll_snapshot_free(&snap);
         } else {
-            // Abort cycle: stream_dropped_samples and ring must be 0 and stay 0 while producer keeps hammering.
+            // Abort cycle: seal input non-blockingly until quiescent, then stream_dropped_samples and ring must stay 0.
+            if (!wait_close_input()) {
+                all_post_abort_quiescent = false;
+                break;
+            }
             dictate_engine_abort_stream(eng);
             const uint64_t stream_drops_imm = dictate_engine_stream_dropped_samples(eng);
             const uint64_t lifetime_after = uint64_t(dictate_engine_dropped_samples(eng));
@@ -1707,6 +1730,10 @@ void test_ffi_concurrent_push_boundary_fence_stress() {
                     if (producer_tiny_iters.load(std::memory_order_acquire) >= tiny_in_stream + 2u)
                         break;
                 }
+                if (!wait_close_input()) {
+                    all_clean_stream_zero_drops = false;
+                    break;
+                }
                 dictate_poll_snapshot_c clean_snap{};
                 dictate_engine_stop_stream(eng, &clean_snap);
                 if (!clean_snap.is_finished || clean_snap.dropped_samples != 0u ||
@@ -1737,6 +1764,287 @@ void test_ffi_concurrent_push_boundary_fence_stress() {
           "concurrent fence stress: exercised real concurrent pushes, accepts, and ring overflows");
 
     dictate_engine_destroy(eng);
+}
+
+void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
+    class P02ProbeTranscriber final : public dictate::Transcriber {
+      public:
+        dictate_engine_c *engine = nullptr;
+        int reset_calls = 0;
+        bool throw_on_vocab = false;
+        dictate_status_c reset_status_during_trim = DICTATE_OK;
+        dictate_status_c exchange_status_during_trim = DICTATE_OK;
+        dictate_loaded_model_c *probe_incoming = nullptr;
+        size_t last_seen_samples = 0;
+        std::vector<float> seen_audio;
+
+        const char *encoder_device() const override { return "P02Mock"; }
+        void reset_inference_cache() override { ++reset_calls; }
+        void set_vocab(const std::string &) override {
+            if (throw_on_vocab)
+                throw std::runtime_error("vocab rejected");
+        }
+        void trim_idle_scratch() override {
+            if (!engine)
+                return;
+            reset_status_during_trim = dictate_engine_try_reset_inference_cache(engine);
+            dictate_loaded_model_c *retired = reinterpret_cast<dictate_loaded_model_c *>(0x1);
+            char ebuf[128]{};
+            exchange_status_during_trim =
+                dictate_engine_exchange_model_v2(engine, &probe_incoming, &retired, ebuf, sizeof(ebuf));
+            if (retired != nullptr)
+                exchange_status_during_trim = DICTATE_FAILED;
+        }
+
+      protected:
+        std::string transcribe(const float *, size_t, dictate::Language) override { return ""; }
+        std::vector<dictate::Word> transcribe_words(const float *samples, size_t n, dictate::Language) override {
+            constexpr size_t kPad = dictate::sample_rate * 240 / 1000;
+            const size_t len = n > kPad ? (n - kPad) : n;
+            last_seen_samples = len;
+            seen_audio.assign(samples, samples + len);
+            return {{"ok", 0, len, 0.99f, 0.9f}};
+        }
+    };
+
+    // 1. try_reset_inference_cache: invalid, unloaded, ok, busy (streaming/closing/trimming), ok after stop.
+    {
+        dictate_engine_c *eng = dictate_engine_create();
+        check(dictate_engine_try_reset_inference_cache(nullptr) == DICTATE_INVALID,
+              "P0.2 try_reset returns DICTATE_INVALID on null engine");
+        check(dictate_engine_try_reset_inference_cache(eng) == DICTATE_NOT_LOADED,
+              "P0.2 try_reset returns DICTATE_NOT_LOADED when unloaded");
+
+        auto p_up = std::make_unique<P02ProbeTranscriber>();
+        P02ProbeTranscriber *p = p_up.get();
+        p->engine = eng;
+        dictate_loaded_model_c *m = dictate::detail::create_test_loaded_model(std::move(p_up));
+        dictate_loaded_model_c *retired = nullptr;
+        char err[256]{};
+        check(dictate_engine_exchange_model_v2(eng, &m, &retired, err, sizeof(err)) == DICTATE_OK &&
+                  m == nullptr && retired == nullptr && dictate_engine_is_model_loaded(eng),
+              "P0.2 exchange_model_v2 installs model, nulls incoming, returns null retired");
+
+        check(dictate_engine_try_reset_inference_cache(eng) == DICTATE_OK && p->reset_calls == 1,
+              "P0.2 try_reset returns DICTATE_OK when loaded and idle");
+
+        auto inc_tr = std::make_unique<P02ProbeTranscriber>();
+        dictate_loaded_model_c *inc_m = dictate::detail::create_test_loaded_model(std::move(inc_tr));
+        p->probe_incoming = inc_m;
+        check(dictate_engine_trim_scratch(eng) && p->reset_status_during_trim == DICTATE_BUSY &&
+                  p->exchange_status_during_trim == DICTATE_BUSY && p->probe_incoming == inc_m,
+              "P0.2 try_reset and exchange_model_v2 return DICTATE_BUSY inside TrimGuard without consuming incoming");
+        dictate_model_destroy(inc_m);
+        p->probe_incoming = nullptr;
+
+        // Alias rejection and null pointer slots.
+        dictate_loaded_model_c *alias_slot = nullptr;
+        check(dictate_engine_exchange_model_v2(eng, &alias_slot, &alias_slot, err, sizeof(err)) == DICTATE_INVALID,
+              "P0.2 exchange_model_v2 rejects incoming == retired alias");
+        check(dictate_engine_exchange_model_v2(eng, nullptr, &retired, err, sizeof(err)) == DICTATE_INVALID &&
+                  dictate_engine_exchange_model_v2(eng, &alias_slot, nullptr, err, sizeof(err)) == DICTATE_INVALID,
+              "P0.2 exchange_model_v2 rejects null incoming/retired slots");
+
+        // Monotonic nonzero stream_id, paused producer -> close_input DICTATE_BUSY, release -> DICTATE_OK.
+        check(dictate_engine_stream_id(eng) == 0u, "P0.2 idle stream_id is 0");
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "P0.2 start stream 1");
+        const uint64_t sid1 = dictate_engine_stream_id(eng);
+        check(sid1 == 1u, "P0.2 first stream_id is 1");
+        check(dictate_engine_try_reset_inference_cache(eng) == DICTATE_BUSY && p->reset_calls == 1,
+              "P0.2 try_reset returns DICTATE_BUSY while streaming");
+
+        // Stale stream_id rejected on push and close_input.
+        std::vector<float> chunk(1280, 0.25f);
+        check(dictate_engine_push_for_stream(eng, sid1 + 1u, chunk.data(), chunk.size(), 0.25f) == 0u,
+              "P0.2 push_for_stream rejects mismatched stream_id");
+        check(dictate_engine_close_input(eng, 0u) == DICTATE_STALE &&
+                  dictate_engine_close_input(eng, sid1 + 1u) == DICTATE_STALE,
+              "P0.2 close_input rejects zero and mismatched stream_id with DICTATE_STALE");
+
+        // Deterministically pause producer inside push critical section.
+        check(dictate::detail::test_try_acquire_producer(eng, sid1),
+              "P0.2 simulated producer acquires active_producer bit via strong CAS");
+        check(!dictate::detail::test_try_acquire_producer(eng, sid1),
+              "P0.2 second concurrent producer refused while active_producer is set");
+        check(dictate_engine_push_for_stream(eng, sid1, chunk.data(), chunk.size(), 0.25f) == 0u,
+              "P0.2 push_for_stream refuses concurrent producer");
+
+        // exchange_model_v2 refuses while producer paused (leaves stream & incoming intact).
+        auto bus_tr = std::make_unique<P02ProbeTranscriber>();
+        dictate_loaded_model_c *bus_m = dictate::detail::create_test_loaded_model(std::move(bus_tr));
+        dictate_loaded_model_c *bus_ret = reinterpret_cast<dictate_loaded_model_c *>(0x1);
+        check(dictate_engine_exchange_model_v2(eng, &bus_m, &bus_ret, err, sizeof(err)) == DICTATE_BUSY &&
+                  bus_m != nullptr && bus_ret == nullptr && dictate_engine_is_streaming(eng),
+              "P0.2 exchange_model_v2 returns DICTATE_BUSY when producer is active without sealing stream");
+        dictate_model_destroy(bus_m);
+
+        // close_input seals binding immediately and returns DICTATE_BUSY while producer is paused.
+        check(dictate_engine_close_input(eng, sid1) == DICTATE_BUSY,
+              "P0.2 close_input returns DICTATE_BUSY while producer is paused");
+        check(!dictate_engine_is_streaming(eng) && dictate_engine_stream_id(eng) == sid1,
+              "P0.2 close_input clears accepting while preserving closing binding ID");
+        check(dictate_engine_push_for_stream(eng, sid1, chunk.data(), chunk.size(), 0.25f) == 0u,
+              "P0.2 push_for_stream rejected after close_input");
+        check(dictate_engine_try_reset_inference_cache(eng) == DICTATE_BUSY,
+              "P0.2 try_reset stays DICTATE_BUSY while close_requested/active_producer set");
+
+        // stop_stream while producer still paused MUST NOT finalize or drop state.
+        dictate_poll_snapshot_c busy_stop{};
+        dictate_engine_stop_stream(eng, &busy_stop);
+        check(!busy_stop.is_finished && std::strlen(busy_stop.error_message) > 0,
+              "P0.2 stop_stream refuses to finalize while producer is still active");
+        dictate_poll_snapshot_free(&busy_stop);
+
+        // Release paused producer -> close_input now returns DICTATE_OK and stop_stream succeeds.
+        dictate::detail::test_release_producer(eng);
+        check(dictate_engine_close_input(eng, sid1) == DICTATE_OK,
+              "P0.2 close_input returns DICTATE_OK once producer exits");
+        check(dictate_engine_close_input(eng, sid1) == DICTATE_OK,
+              "P0.2 close_input is idempotent before stop_stream");
+
+        dictate_poll_snapshot_c fin{};
+        dictate_engine_stop_stream(eng, &fin);
+        check(fin.is_finished && dictate_engine_stream_id(eng) == 0u,
+              "P0.2 stop_stream finalizes sealed binding and clears stream_id to 0");
+        dictate_poll_snapshot_free(&fin);
+        check(dictate_engine_close_input(eng, sid1) == DICTATE_STALE,
+              "P0.2 close_input returns DICTATE_STALE after stop_stream completes");
+        check(dictate_engine_try_reset_inference_cache(eng) == DICTATE_OK && p->reset_calls == 2,
+              "P0.2 try_reset succeeds after stream finishes (gen preserved in upper bits)");
+        check(dictate_engine_trim_scratch(eng),
+              "P0.2 trim_scratch succeeds after stream finishes (gen preserved in upper bits)");
+
+        // Stream 2 gets monotonically higher ID (2).
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0 &&
+                  dictate_engine_stream_id(eng) == 2u,
+              "P0.2 second stream gets monotonic stream_id == 2");
+        check(dictate_engine_push_for_stream(eng, sid1, chunk.data(), chunk.size(), 0.25f) == 0u,
+              "P0.2 stale stream_id 1 rejected on stream 2");
+        dictate_engine_abort_stream(eng);
+        check(dictate_engine_stream_id(eng) == 0u, "P0.2 abort_stream clears stream_id to 0");
+
+        // Stream ID overflow refusal.
+        dictate::detail::test_set_engine_stream_gen(eng, dictate::detail::test_max_stream_gen());
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) != 0 &&
+                  dictate_engine_stream_id(eng) == 0u && !dictate_engine_is_streaming(eng),
+              "P0.2 start_stream refuses stream_id overflow/wraparound");
+        dictate::detail::test_set_engine_stream_gen(eng, 2u);
+
+        // exchange_model_v2 vocab failure preserves existing model and incoming ownership.
+        auto bad_tr = std::make_unique<P02ProbeTranscriber>();
+        bad_tr->throw_on_vocab = true;
+        dictate_loaded_model_c *bad_m = dictate::detail::create_test_loaded_model(std::move(bad_tr));
+        check(dictate_engine_set_vocab(eng, "/tmp/p02_vocab.txt", err, sizeof(err)) == 0,
+              "P0.2 set_vocab sets active vocab path");
+        dictate_loaded_model_c *bad_ret = reinterpret_cast<dictate_loaded_model_c *>(0x1);
+        check(dictate_engine_exchange_model_v2(eng, &bad_m, &bad_ret, err, sizeof(err)) == DICTATE_FAILED &&
+                  bad_m != nullptr && bad_ret == nullptr && dictate_engine_is_model_loaded(eng),
+              "P0.2 exchange_model_v2 failure preserves incoming and active model, nulls retired");
+        dictate_model_destroy(bad_m);
+        check(dictate_engine_set_vocab(eng, "", err, sizeof(err)) == 0, "P0.2 clear vocab");
+
+        // exchange_model_v2 swap succeeds and returns prior model in *retired.
+        auto next_tr = std::make_unique<P02ProbeTranscriber>();
+        dictate_loaded_model_c *next_m = dictate::detail::create_test_loaded_model(std::move(next_tr));
+        dictate_loaded_model_c *old_ret = nullptr;
+        check(dictate_engine_exchange_model_v2(eng, &next_m, &old_ret, err, sizeof(err)) == DICTATE_OK &&
+                  next_m == nullptr && old_ret != nullptr && dictate_engine_is_model_loaded(eng),
+              "P0.2 exchange_model_v2 swap returns prior model via *retired and nulls *incoming");
+        dictate_model_destroy(old_ret);
+
+        // exchange_model_v2 null unload.
+        dictate_loaded_model_c *null_in = nullptr;
+        dictate_loaded_model_c *unloaded_ret = nullptr;
+        check(dictate_engine_exchange_model_v2(eng, &null_in, &unloaded_ret, err, sizeof(err)) == DICTATE_OK &&
+                  null_in == nullptr && unloaded_ret != nullptr && !dictate_engine_is_model_loaded(eng),
+              "P0.2 exchange_model_v2 null unload returns previous model and clears loaded flag");
+        dictate_model_destroy(unloaded_ret);
+        dictate_engine_destroy(eng);
+    }
+
+    // 2. poll_credited: uncredited push between consume and drain never drains early; reset during publish discards
+    //    pre-reset audio even when late credits arrive after post-reset samples (zero double read).
+    {
+        auto p_up = std::make_unique<P02ProbeTranscriber>();
+        P02ProbeTranscriber *p = p_up.get();
+        dictate_engine_c *eng = dictate_engine_create();
+        dictate_loaded_model_c *m = dictate::detail::create_test_loaded_model(std::move(p_up));
+        dictate_loaded_model_c *retired = nullptr;
+        char err[256]{};
+        check(dictate_engine_exchange_model_v2(eng, &m, &retired, err, sizeof(err)) == DICTATE_OK,
+              "P0.2 credited poll model install");
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0,
+              "P0.2 credited poll start stream");
+        const uint64_t sid = dictate_engine_stream_id(eng);
+        dictate_poll_gate_c *gate = dictate_poll_gate_create(1280);
+        check(gate != nullptr, "P0.2 poll gate created");
+
+        std::vector<float> c1(6400);
+        std::vector<float> c2(1600);
+        for (size_t i = 0; i < c1.size(); ++i)
+            c1[i] = (i & 1u) ? 0.25f : -0.25f;
+        for (size_t i = 0; i < c2.size(); ++i)
+            c2[i] = (i & 1u) ? 0.75f : -0.75f;
+        // Push c1 (credited) and c2 (NOT yet credited — simulates push between credit consume and drain).
+        check(dictate_engine_push_for_stream(eng, sid, c1.data(), c1.size(), 0.25f) == c1.size(),
+              "P0.2 push c1");
+        (void)dictate_poll_gate_audio_arrived(gate, c1.size());
+        check(dictate_engine_push_for_stream(eng, sid, c2.data(), c2.size(), 0.75f) == c2.size(),
+              "P0.2 push uncredited c2");
+
+        dictate_poll_snapshot_c snap{};
+        check(dictate_engine_poll_credited(eng, sid + 99u, gate, &snap) == DICTATE_STALE,
+              "P0.2 poll_credited rejects stale stream_id without consuming gate credits");
+        dictate_poll_snapshot_free(&snap);
+
+        auto max_abs = [](const std::vector<float> &v) {
+            float m = 0.f;
+            for (float x : v)
+                m = std::max(m, std::fabs(x));
+            return m;
+        };
+
+        check(dictate_engine_poll_credited(eng, sid, gate, &snap) == DICTATE_OK &&
+                  dictate_engine_available_samples(eng) == c2.size() && p->last_seen_samples == c1.size() &&
+                  std::fabs(max_abs(p->seen_audio) - 0.25f) < 1e-6f,
+              "P0.2 poll_credited drains only credited c1, leaving uncredited c2 in ring");
+        dictate_poll_snapshot_free(&snap);
+
+        // Now reset while c2 is still uncredited (reset during publish).
+        (void)dictate_reset_segment(eng);
+        dictate_engine_apply_pending_segment_reset(eng);
+        check(dictate_engine_available_samples(eng) == 0u, "P0.2 reset discards uncredited c2");
+
+        // Post-reset chunk c3 pushed and credited BEFORE late c2 credit arrives.
+        std::vector<float> c3(8000);
+        for (size_t i = 0; i < c3.size(); ++i)
+            c3[i] = (i & 1u) ? 0.50f : -0.50f;
+        check(dictate_engine_push_for_stream(eng, sid, c3.data(), c3.size(), 0.50f) == c3.size(),
+              "P0.2 push post-reset c3");
+        (void)dictate_poll_gate_audio_arrived(gate, c3.size());
+
+        p->last_seen_samples = 0;
+        p->seen_audio.clear();
+        check(dictate_engine_poll_credited(eng, sid, gate, &snap) == DICTATE_OK &&
+                  p->last_seen_samples == (c3.size() - c2.size()) &&
+                  dictate_engine_available_samples(eng) == c2.size() &&
+                  std::fabs(max_abs(p->seen_audio) - 0.50f) < 1e-6f,
+              "P0.2 post-reset poll_credited drains only post-reset audio up to credited ledger (no pre-reset leak)");
+        dictate_poll_snapshot_free(&snap);
+
+        // Late credit for discarded c2 finally arrives -> releases remaining 1600 of c3 exactly once.
+        (void)dictate_poll_gate_audio_arrived(gate, c2.size());
+        check(dictate_engine_poll_credited(eng, sid, gate, &snap) == DICTATE_OK &&
+                  p->last_seen_samples == c3.size() && dictate_engine_available_samples(eng) == 0u &&
+                  std::fabs(max_abs(p->seen_audio) - 0.50f) < 1e-6f,
+              "P0.2 late credit for discarded c2 reconciles ledger cleanly with zero double-read or pre-reset audio");
+        dictate_poll_snapshot_free(&snap);
+
+        dictate_poll_gate_close(gate);
+        dictate_poll_gate_destroy(gate);
+        dictate_engine_abort_stream(eng);
+        dictate_engine_destroy(eng);
+    }
 }
 
 } // namespace
@@ -2058,6 +2366,7 @@ int main() {
 
     test_ffi_stream_dropped_samples_propagation();
     test_ffi_concurrent_push_boundary_fence_stress();
+    test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2();
     {
         dictate_hpf_c hpf{};
         dictate_hpf_reset(&hpf);

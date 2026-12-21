@@ -1,4 +1,5 @@
 #include "asr/bundle_manifest.hpp"
+#include "asr/coreml_backend.hpp"
 #include "asr/transcriber.hpp"
 #include "core/audio_constants.hpp"
 #include "core/audio_io.hpp"

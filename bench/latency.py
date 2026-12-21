@@ -56,7 +56,8 @@ MULTILINGUAL_CLIPS = [
 MAX_BENCH_WER = 0.15
 TIMING = re.compile(
     r"file ([\d.]+) s in \d+ chunk\(s\): ([\d.]+|nan|inf) ms "
-    r"\(frontend ([\d.]+|nan|inf), ([\w ()-]+?) ([\d.]+|nan|inf), decoder ([\d.]+|nan|inf)\)"
+    r"\(frontend ([\d.]+|nan|inf), ([\w ()-]+?) ([\d.]+|nan|inf), decoder ([\d.]+|nan|inf)"
+    r"(?:, exact_window_hits (\d+))?\)"
 )
 _SAY_VOICE_RE = re.compile(r"^(?P<voice>.+?)\s+(?P<locale>[a-z]{2}_[A-Z]{2})\s+#")
 _PREFERRED_VOICES = {
@@ -200,14 +201,176 @@ def stop_daemon(proc):
         proc.wait()
 
 
-def bench_one(binary, backend, precision, model, wav, warmups, runs, lang="auto"):
+def _is_finite_number(value):
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
+
+
+def _load_strict_json_object(raw_text, *, label="JSON"):
+    if not raw_text or not raw_text.strip():
+        raise ValueError(f"{label}: empty output")
+
+    def _reject_constant(token):
+        raise ValueError(f"{label}: non-finite JSON constant {token!r}")
+
+    def _reject_duplicate_keys(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"{label}: duplicate JSON key {k!r}")
+            obj[k] = v
+        return obj
+
+    payload = json.loads(raw_text, parse_constant=_reject_constant, object_pairs_hook=_reject_duplicate_keys)
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label}: expected JSON object, got {type(payload).__name__}")
+    return payload
+
+
+def parse_serial_bench_json(raw_stdout, *, runs=1, voiced=True, require_uncached=True):
+    """Parses and validates stdout JSON emitted by `ane-dictate bench --mode serial`."""
+    payload = _load_strict_json_object(raw_stdout, label="serial bench JSON")
+    mode = payload.get("mode")
+    if mode != "serial":
+        raise ValueError(f"serial bench JSON: expected mode='serial', got {mode!r}")
+
+    for field in (
+        "total_audio_sec",
+        "wall_sec",
+        "steady_state_rtfx",
+        "words_per_sec",
+        "frontend_ms",
+        "encoder_ms",
+        "decoder_ms",
+        "p50_ms",
+        "p99_ms",
+        "min_ms",
+        "max_ms",
+    ):
+        val = payload.get(field)
+        if not _is_finite_number(val):
+            raise ValueError(f"serial bench JSON: missing or non-finite {field}={val!r}")
+
+    total_audio_sec = float(payload["total_audio_sec"])
+    wall_sec = float(payload["wall_sec"])
+    p50_ms = float(payload["p50_ms"])
+    frontend_ms = float(payload["frontend_ms"])
+    encoder_ms = float(payload["encoder_ms"])
+    decoder_ms = float(payload["decoder_ms"])
+    if not (total_audio_sec > 0.0):
+        raise ValueError(f"serial bench JSON: total_audio_sec must be > 0, got {total_audio_sec!r}")
+    if not (wall_sec > 0.0):
+        raise ValueError(f"serial bench JSON: wall_sec must be > 0, got {wall_sec!r}")
+    if not (p50_ms > 0.0):
+        raise ValueError(f"serial bench JSON: p50_ms must be > 0, got {p50_ms!r}")
+
+    raw_hits = payload.get("exact_window_hits", 0)
+    if isinstance(raw_hits, bool) or not isinstance(raw_hits, int) or raw_hits < 0:
+        raise ValueError(f"serial bench JSON: invalid exact_window_hits={raw_hits!r}")
+    if require_uncached and raw_hits > 0:
+        raise ValueError(f"uncached serial bench violation: exact_window_hits={raw_hits} > 0")
+    if voiced and not (encoder_ms > 0.0):
+        raise ValueError(f"uncached serial bench violation: voiced clip reported encoder_ms={encoder_ms!r} <= 0")
+
+    raw_words = payload.get("total_words", 0)
+    if isinstance(raw_words, bool) or not isinstance(raw_words, int) or raw_words < 0:
+        raise ValueError(f"serial bench JSON: invalid total_words={raw_words!r}")
+
+    divisor = float(max(1, runs))
+    audio_s = total_audio_sec / divisor
+    return {
+        "audio_s": audio_s,
+        "device": "ANE",
+        "frontend": frontend_ms / divisor,
+        "encoder": encoder_ms / divisor,
+        "decoder": decoder_ms / divisor,
+        "total": p50_ms,
+        "p99_ms": float(payload["p99_ms"]),
+        "min_ms": float(payload["min_ms"]),
+        "max_ms": float(payload["max_ms"]),
+        "steady_state_rtfx": float(payload["steady_state_rtfx"]),
+        "words_per_sec": float(payload["words_per_sec"]),
+        "total_words": raw_words,
+        "exact_window_hits": raw_hits,
+    }
+
+
+def validate_daemon_metrics(result, *, voiced=True, require_uncached=False):
+    """Validates finite timing metrics and optional uncached invariants for daemon-mode runs."""
+    audio_s = result["audio_s"]
+    if not (math.isfinite(audio_s) and audio_s > 0.0):
+        raise RuntimeError(f"daemon reported non-finite or non-positive audio duration {audio_s!r}")
+    for metric_name in ("frontend", "encoder", "decoder", "total", "load_ms", "peak_mb", "rss_mb"):
+        val = result[metric_name]
+        if not math.isfinite(val):
+            raise RuntimeError(f"daemon reported non-finite {metric_name} timing: {val!r}")
+    exact_hits = result.get("exact_window_hits", 0)
+    if isinstance(exact_hits, bool) or not isinstance(exact_hits, int) or exact_hits < 0:
+        raise RuntimeError(f"daemon reported invalid exact_window_hits: {exact_hits!r}")
+    if require_uncached and exact_hits > 0:
+        raise ValueError(f"uncached gate violation: daemon reported exact_window_hits={exact_hits} > 0")
+    if require_uncached and voiced and not (result["encoder"] > 0.0):
+        raise ValueError(f"uncached gate violation: voiced clip reported encoder_ms={result['encoder']!r} <= 0")
+
+
+def bench_one_serial(binary, backend, precision, model, wav, warmups, runs, lang="auto", voiced=True):
+    with tempfile.TemporaryDirectory() as tmp:
+        run_env = {k: v for k, v in os.environ.items() if not k.startswith("ANE_DICTATE_")}
+        run_env["XDG_CONFIG_HOME"] = os.path.join(tmp, "xdg")
+        cmd = [
+            "/usr/bin/time",
+            "-l",
+            binary,
+            "bench",
+            "--mode",
+            "serial",
+            "--backend",
+            backend,
+            "--precision",
+            precision,
+            "--lang",
+            lang,
+            "--warmup",
+            str(warmups),
+            "--repeat",
+            str(runs),
+        ]
+        if model:
+            cmd += ["--model", model]
+        cmd.append(wav)
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=run_env, timeout=REPLY_TIMEOUT_S)
+        if proc.returncode != 0:
+            raise RuntimeError(f"serial bench exited with {proc.returncode}:\n{proc.stderr}")
+    metrics = parse_serial_bench_json(proc.stdout, runs=runs, voiced=voiced, require_uncached=True)
+    peak_mb = log_number(r"(\d+)\s+peak memory footprint", proc.stderr) / 2**20
+    rss_mb = log_number(r"(\d+)\s+maximum resident set size", proc.stderr) / 2**20
+    for metric_name, val in (("peak_mb", peak_mb), ("rss_mb", rss_mb)):
+        if not math.isfinite(val):
+            raise RuntimeError(f"serial bench reported non-finite {metric_name}: {val!r}")
+    metrics["load_ms"] = 0.0
+    metrics["peak_mb"] = peak_mb
+    metrics["rss_mb"] = rss_mb
+    metrics["text"] = ""
+    return metrics
+
+
+def bench_one(binary, backend, precision, model, wav, warmups, runs, lang="auto", voiced=True, require_uncached=False):
     with tempfile.TemporaryDirectory() as tmp:
         sock, log_path = os.path.join(tmp, "s.sock"), os.path.join(tmp, "log")
         run_env = {k: v for k, v in os.environ.items() if not k.startswith("ANE_DICTATE_")}
         run_env["XDG_CONFIG_HOME"] = os.path.join(tmp, "xdg")
-        cmd = ["/usr/bin/time", "-l", binary, "serve", "--no-hotkey", "--backend", backend, "--socket", sock]
-        if backend != "whistle":
-            cmd += ["--precision", precision]
+        cmd = [
+            "/usr/bin/time",
+            "-l",
+            binary,
+            "serve",
+            "--no-hotkey",
+            "--backend",
+            backend,
+            "--precision",
+            precision,
+            "--socket",
+            sock,
+        ]
         if model:
             cmd += ["--model", model]
         with open(log_path, "w") as log:
@@ -233,6 +396,7 @@ def bench_one(binary, backend, precision, model, wav, warmups, runs, lang="auto"
     fronts = [float(m[2]) for m in matches]
     encs = [float(m[4]) for m in matches]
     decs = [float(m[5]) for m in matches]
+    exact_hits = sum(int(m[6]) for m in matches if m[6] is not None)
     load_ms = log_number(r"loaded in (\d+) ms", log)
     peak_mb = log_number(r"(\d+)\s+peak memory footprint", log) / 2**20
     rss_mb = log_number(r"(\d+)\s+maximum resident set size", log) / 2**20
@@ -249,7 +413,7 @@ def bench_one(binary, backend, precision, model, wav, warmups, runs, lang="auto"
     ):
         if not all(math.isfinite(v) for v in values):
             raise RuntimeError(f"daemon reported non-finite {metric_name} timing: {values!r}")
-    return {
+    result = {
         "audio_s": audio_s,
         "device": device,
         "frontend": statistics.median(fronts),
@@ -259,8 +423,11 @@ def bench_one(binary, backend, precision, model, wav, warmups, runs, lang="auto"
         "load_ms": load_ms,
         "peak_mb": peak_mb,
         "rss_mb": rss_mb,
+        "exact_window_hits": exact_hits,
         "text": outputs[-1],
     }
+    validate_daemon_metrics(result, voiced=voiced, require_uncached=require_uncached)
+    return result
 
 
 def find_regressions(current, baseline, max_regression_pct):
@@ -274,6 +441,10 @@ def find_regressions(current, baseline, max_regression_pct):
     for key in ("backend", "precision"):
         if current[key] != baseline[key]:
             reasons.append(f"baseline {key} is {baseline[key]!r}, this run is {current[key]!r}")
+    cur_mode = current.get("mode", "daemon")
+    base_mode = baseline.get("mode", "daemon")
+    if cur_mode != base_mode:
+        reasons.append(f"baseline mode is {base_mode!r}, this run is {cur_mode!r} (not comparable)")
     if reasons:
         return reasons
     for name, clip in current["clips"].items():
@@ -309,6 +480,17 @@ def add_bench_arguments(ap):
         default="cohere-coreml",
     )
     ap.add_argument("--precision", choices=["q4"], default="q4")
+    ap.add_argument(
+        "--mode",
+        choices=["serial", "daemon"],
+        default="serial",
+        help="serial: uncached CLI bench (default); daemon: end-to-end serve+TRANSCRIBE (warm cache)",
+    )
+    ap.add_argument(
+        "--require-uncached",
+        action="store_true",
+        help="Fail loudly if exact_window_hits > 0 or voiced encoder_ms <= 0 (always enforced in serial mode)",
+    )
     ap.add_argument("--model", default=None)
     ap.add_argument("--warmups", type=int, default=2)
     ap.add_argument("--runs", type=int, default=10)
@@ -344,8 +526,8 @@ def run_bench_args(args):
         with open(args.baseline, encoding="utf-8") as f:
             baseline = json.load(f)
 
-    precision = args.precision if args.backend != "whistle" else None
-    label = f"{args.backend} ({precision})" if precision else args.backend
+    precision = args.precision
+    label = f"{args.backend} ({precision})"
     hardware = chip_name()
 
     bench_items = [(name, "auto", None, phrase) for name, phrase in CLIPS]
@@ -360,34 +542,68 @@ def run_bench_args(args):
             return 2
         bench_items += [(name, lang, voices[lang], phrase) for name, lang, phrase in MULTILINGUAL_CLIPS]
 
-    print(f"Hardware: {hardware} | Backend: {label} | Median of {args.runs} warm runs\n")
-    print("| Clip | Audio | Frontend | Encoder | Decoder | Total | RTF | WER | Load | Peak MB | RSS MB |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    mode_label = (
+        "serial (uncached)"
+        if args.mode == "serial"
+        else ("daemon (end-to-end, uncached enforced)" if args.require_uncached else "daemon (end-to-end, warm cache)")
+    )
+    print(f"Hardware: {hardware} | Backend: {label} | Mode: {mode_label} | Median of {args.runs} runs\n")
+    print("| Clip | Audio | Frontend | Encoder | Decoder | Total | RTF | WER | Load | Hits | Peak MB | RSS MB |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 
     clips = {}
     with tempfile.TemporaryDirectory() as tmp:
         for name, lang, voice, phrase in bench_items:
             wav = os.path.join(tmp, f"{name}.wav")
             synth_wav(wav, phrase, voice=voice)
-            r = bench_one(
-                args.binary, args.backend, args.precision, args.model, wav, args.warmups, args.runs, lang=lang
-            )
-            if not (r["text"] == "OK" or r["text"].startswith("OK ")):
-                sys.exit(f"{name}: bad output: {r['text']!r}")
-            hyp = r["text"][3:].strip() if r["text"].startswith("OK ") else ""
-            wer = word_error_rate(phrase, hyp)
-            if wer > MAX_BENCH_WER:
-                sys.exit(f"{name}: WER {wer:.3f} exceeds {MAX_BENCH_WER:.2f} (ref={phrase!r}, hyp={hyp!r})")
+            if args.mode == "serial":
+                r = bench_one_serial(
+                    args.binary,
+                    args.backend,
+                    args.precision,
+                    args.model,
+                    wav,
+                    args.warmups,
+                    args.runs,
+                    lang=lang,
+                    voiced=True,
+                )
+                wer = None
+                wer_str = "n/a"
+            else:
+                r = bench_one(
+                    args.binary,
+                    args.backend,
+                    args.precision,
+                    args.model,
+                    wav,
+                    args.warmups,
+                    args.runs,
+                    lang=lang,
+                    voiced=True,
+                    require_uncached=args.require_uncached,
+                )
+                if not (r["text"] == "OK" or r["text"].startswith("OK ")):
+                    sys.exit(f"{name}: bad output: {r['text']!r}")
+                hyp = r["text"][3:].strip() if r["text"].startswith("OK ") else ""
+                wer = word_error_rate(phrase, hyp)
+                if wer > MAX_BENCH_WER:
+                    sys.exit(f"{name}: WER {wer:.3f} exceeds {MAX_BENCH_WER:.2f} (ref={phrase!r}, hyp={hyp!r})")
+                wer_str = f"{100.0 * wer:.1f}%"
             if not (math.isfinite(r["audio_s"]) and r["audio_s"] > 0.0):
-                sys.exit(f"{name}: daemon reported a {r['audio_s']} s clip")
+                sys.exit(f"{name}: reported a {r['audio_s']} s clip")
             for metric_name in ("frontend", "encoder", "decoder", "total", "load_ms", "peak_mb", "rss_mb"):
                 if not math.isfinite(r[metric_name]):
                     sys.exit(f"{name}: non-finite {metric_name}: {r[metric_name]}")
             rtf = (r["total"] / 1000.0) / r["audio_s"]
-            print(f"| `{name}` | {r['audio_s']:.2f} s | {r['frontend']:.2f} ms | "
-                  f"{r['encoder']:.2f} ms ({r['device']}) | {r['decoder']:.2f} ms | "
-                  f"**{r['total']:.2f} ms** | {rtf:.4f}× | {100.0 * wer:.1f}% | {r['load_ms']:.0f} ms | "
-                  f"{r['peak_mb']:.0f} | {r['rss_mb']:.0f} |", flush=True)
+            exact_hits = int(r.get("exact_window_hits", 0))
+            print(
+                f"| `{name}` | {r['audio_s']:.2f} s | {r['frontend']:.2f} ms | "
+                f"{r['encoder']:.2f} ms ({r['device']}) | {r['decoder']:.2f} ms | "
+                f"**{r['total']:.2f} ms** | {rtf:.4f}× | {wer_str} | {r['load_ms']:.0f} ms | "
+                f"{exact_hits} | {r['peak_mb']:.0f} | {r['rss_mb']:.0f} |",
+                flush=True,
+            )
             clips[name] = {
                 "audio_s": r["audio_s"],
                 "device": r["device"],
@@ -396,23 +612,43 @@ def run_bench_args(args):
                 "decoder_ms": r["decoder"],
                 "total_ms": r["total"],
                 "rtf": rtf,
-                "wer": round(wer, 4),
+                "wer": round(wer, 4) if wer is not None else None,
                 "load_ms": r["load_ms"],
+                "exact_window_hits": exact_hits,
                 "peak_mb": r["peak_mb"],
                 "rss_mb": r["rss_mb"],
             }
 
         noise = os.path.join(tmp, "room_noise.wav")
         write_noise_wav(noise, seconds=2.0, rms=0.005)
-        r = bench_one(args.binary, args.backend, args.precision, args.model, noise, 1, 1)
-        if r["text"].strip() != "OK":
-            sys.exit(f"room noise hallucinated: {r['text']!r}")
+        if args.mode == "serial":
+            r = bench_one_serial(
+                args.binary, args.backend, args.precision, args.model, noise, 1, 1, voiced=False
+            )
+            if r["total_words"] != 0:
+                sys.exit(f"room noise hallucinated: {r['total_words']} word(s)")
+        else:
+            r = bench_one(
+                args.binary,
+                args.backend,
+                args.precision,
+                args.model,
+                noise,
+                1,
+                1,
+                voiced=False,
+                require_uncached=args.require_uncached,
+            )
+            if r["text"].strip() != "OK":
+                sys.exit(f"room noise hallucinated: {r['text']!r}")
         print("\nRoom-noise check (-46 dBFS): PASS (empty output, zero hallucinations)")
 
     report = {
         "hardware": hardware,
         "backend": args.backend,
         "precision": precision,
+        "mode": args.mode,
+        "uncached": bool(args.mode == "serial" or args.require_uncached),
         "warmups": args.warmups,
         "runs": args.runs,
         "clips": clips,

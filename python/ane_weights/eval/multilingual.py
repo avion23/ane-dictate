@@ -711,12 +711,12 @@ def add_multilingual_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         default=None,
-        help="Model directory (default: cohere for cohere-* backends, parakeet otherwise).",
+        help="Model directory (default: cohere).",
     )
     parser.add_argument(
         "--backend",
         default="cohere-coreml",
-        choices=("cohere-coreml", "cohere-cpu", "parakeet-ane", "parakeet-coreml", "parakeet-mlx", "whistle"),
+        choices=("cohere-coreml", "cohere-cpu"),
         help="ASR backend passed to eval-stream (default: cohere-coreml).",
     )
     parser.add_argument("--precision", default="q4", choices=("q4",), help="Quantization precision (unified q4).")
@@ -812,7 +812,7 @@ def run_multilingual(args: argparse.Namespace) -> int:
         resolved_model = (
             args.model
             if args.model
-            else str(default_model_dir("cohere" if str(args.backend).startswith("cohere") else "parakeet"))
+            else str(default_model_dir("cohere"))
         )
         payload = evaluate_multilingual(
             manifest,

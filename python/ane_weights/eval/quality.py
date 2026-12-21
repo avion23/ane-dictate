@@ -390,8 +390,10 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sw
 
 
 def default_model_dir_for_backend(backend: str) -> pathlib.Path:
-    """Default model directory matching the backend ('cohere' for cohere-* backends, else 'parakeet')."""
-    return default_model_dir("cohere" if backend.startswith("cohere") else "parakeet")
+    """Default model directory matching the backend (Cohere is the sole runtime engine)."""
+    if not backend.startswith("cohere"):
+        raise ValueError(f"Unsupported runtime backend: {backend!r} (expected cohere-coreml)")
+    return default_model_dir("cohere")
 
 
 _RESCORED_COUNT_KEYS: tuple[str, ...] = (
@@ -578,7 +580,7 @@ def add_quality_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         default=None,
-        help="Model directory (default: cohere for cohere-coreml, parakeet otherwise)",
+        help="Model directory (default: cohere)",
     )
     parser.add_argument("--lang", default=None, help="Optional --lang flag passed to eval-stream (e.g. en, auto)")
     parser.add_argument("--verbatim", action="store_true", help="Pass --verbatim to eval-stream (Cohere backends)")

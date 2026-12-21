@@ -1,7 +1,7 @@
 # ANE Weight Analysis, GPTQ & Export Pipeline (`python/ane_weights/` & `export/`)
 
 ## What
-Offline Python tooling (`uv run ane-weights`) and the CoreML exporter ([`export/cohere_coreml.py`](../../export/cohere_coreml.py)) that inspect, quantize (`q8`/`q4`), audit, and gate **Cohere Transcribe 2.0** (`2.0B`) weights for Apple Neural Engine execution, alongside multilingual ASR evaluation suites (`eval/`).
+Offline Python tooling (`uv run ane-weights`) and the CoreML exporter ([`export/cohere_coreml.py`](../../export/cohere_coreml.py)) that inspect, quantize (unified shipping `q4`; non-shipping `q8` experiments), audit, and gate **Cohere Transcribe 2.0** (`2.0B`) weights for Apple Neural Engine execution, alongside multilingual ASR evaluation suites (`eval/`).
 
 ## Why
 Naive FP16/Q8/Q4 export triggers ANE fixed-point `±32,768` accumulator overflows, sticky-`Inf` normalization explosions, and `×127` INT8 pre-scale overflows on massive-activation layers.

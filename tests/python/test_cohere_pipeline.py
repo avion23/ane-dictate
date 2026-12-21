@@ -1660,7 +1660,17 @@ def test_cohere_pipeline_fail_closed_promotion_standalone_quality_and_vocab_gate
         skip_eval_gates=True,
     )
     assert rep_skip["passed"] is True and rep_skip["promoted"] is True
-    assert rep_skip["gates"] == {"skipped": True, "skip_eval_gates": True}
+    assert rep_skip["release_allowed"] is False
+    assert rep_skip["local_unverified"] is True
+    assert rep_skip["fsm"]["state"] == "local_unverified"
+    assert rep_skip["gates"] == {
+        "skipped": True,
+        "skip_eval_gates": True,
+        "release_eligible": False,
+        "status": "local_unverified",
+    }
+    assert Path(rep_skip["evidence_dir"]).is_dir()
+    assert (Path(rep_skip["evidence_dir"]) / "pipeline_report.json").is_file()
     assert out_bundle.is_dir()
 
     # 2. Standalone quality gate (eval_stream without baseline_quality_json) fails closed on bad exports.
@@ -2437,3 +2447,483 @@ def test_audit_and_quant_pack_import_without_torch_or_coremltools() -> None:
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert res.returncode == 0, f"stderr={res.stderr}"
+
+
+def test_p05_gate_evidence_fsm_and_release_allowed(tmp_path: Path) -> None:
+    """EVAL_SKIPPED never grants GATED_PASS / release evidence; release_allowed requires both True."""
+    from ane_weights.cohere.pipeline import (
+        CoherePipelineEffect,
+        CoherePipelineEvent,
+        CoherePipelineState,
+        GateEvidence,
+        cohere_pipeline_step,
+        publish_verified,
+        release_allowed,
+    )
+
+    nxt, eff = cohere_pipeline_step(CoherePipelineState.EXPORTED, CoherePipelineEvent.EVAL_SKIPPED)
+    assert nxt is CoherePipelineState.LOCAL_UNVERIFIED
+    assert eff is CoherePipelineEffect.PROMOTE_LOCAL_UNVERIFIED
+    assert nxt is not CoherePipelineState.GATED_PASS
+    assert eff is not CoherePipelineEffect.PROMOTE_STAGED_BUNDLE
+
+    nxt_ok, eff_ok = cohere_pipeline_step(CoherePipelineState.EXPORTED, CoherePipelineEvent.GATES_PASSED)
+    assert nxt_ok is CoherePipelineState.GATED_PASS
+    assert eff_ok is CoherePipelineEffect.PROMOTE_STAGED_BUNDLE
+
+    for q, lat, expected in (
+        (True, True, True),
+        (True, None, False),
+        (None, True, False),
+        (None, None, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, False),
+    ):
+        ev = GateEvidence(quality=q, latency=lat, bundle_sha256="a" * 64, evidence_dir=tmp_path)
+        assert release_allowed(ev) is expected
+        if not expected:
+            with pytest.raises(PermissionError, match="Release publication refused"):
+                publish_verified(tmp_path / "stage", tmp_path / "dst", ev)
+
+
+def test_p05_atomic_promote_dir_swap_excl_and_postcommit_gc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Atomic directory promotion swaps via renameatx_np(RENAME_SWAP), preserves destination on failure,
+    and distinguishes post-commit GC failure from publication failure."""
+    import errno
+    import os
+    import shutil
+    import sys
+
+    from ane_weights.cohere import pipeline as cohere_pipeline
+
+    # 1. Fresh destination uses exclusive rename (no backup dir).
+    stage1 = tmp_path / "stage1"
+    stage1.mkdir()
+    (stage1 / "marker.txt").write_text("v1", encoding="utf-8")
+    dst = tmp_path / "live_bundle"
+    res1 = cohere_pipeline._atomic_promote_dir(stage1, dst)
+    assert res1["committed"] is True
+    assert res1["cleanup_error"] is None
+    assert (dst / "marker.txt").read_text(encoding="utf-8") == "v1"
+    assert not stage1.exists()
+
+    # 2. Existing destination swaps atomically (macOS RENAME_SWAP) and cleans old directory.
+    if sys.platform == "darwin":
+        stage2 = tmp_path / "stage2"
+        stage2.mkdir()
+        (stage2 / "marker.txt").write_text("v2", encoding="utf-8")
+        res2 = cohere_pipeline._atomic_promote_dir(stage2, dst)
+        assert res2["committed"] is True
+        assert res2["method"] == "renameatx_np_swap"
+        assert res2["cleanup_error"] is None
+        assert (dst / "marker.txt").read_text(encoding="utf-8") == "v2"
+        assert not stage2.exists()
+
+        # 3. Post-commit GC failure MUST report committed=True with cleanup_error, NEVER raise publish failure.
+        stage3 = tmp_path / "stage3"
+        stage3.mkdir()
+        (stage3 / "marker.txt").write_text("v3", encoding="utf-8")
+
+        def _fail_rmtree(_path: object) -> None:
+            raise PermissionError("simulated GC failure")
+
+        monkeypatch.setattr(shutil, "rmtree", _fail_rmtree)
+        res3 = cohere_pipeline._atomic_promote_dir(stage3, dst)
+        monkeypatch.undo()
+        assert res3["committed"] is True
+        assert res3["method"] == "renameatx_np_swap"
+        assert res3["cleanup_error"] is not None and "PermissionError" in res3["cleanup_error"]
+        assert (dst / "marker.txt").read_text(encoding="utf-8") == "v3"
+        assert (stage3 / "marker.txt").read_text(encoding="utf-8") == "v2"
+        shutil.rmtree(stage3)
+
+    # 4. Cross-volume mismatch fails loudly with EXDEV and leaves destination intact.
+    stage4 = tmp_path / "stage4"
+    stage4.mkdir()
+    (stage4 / "marker.txt").write_text("v4", encoding="utf-8")
+    real_lstat = os.lstat
+
+    class _FakeStat:
+        def __init__(self, dev: int) -> None:
+            self.st_dev = dev
+
+    def _fake_lstat(path: object) -> object:
+        if Path(str(path)) == stage4:
+            return _FakeStat(999999)
+        return real_lstat(path)
+
+    monkeypatch.setattr(os, "lstat", _fake_lstat)
+    with pytest.raises(OSError) as exc_info:
+        cohere_pipeline._atomic_promote_dir(stage4, dst)
+    assert exc_info.value.errno == errno.EXDEV
+    assert (dst / "marker.txt").read_text(encoding="utf-8") == "v3"
+
+
+def test_p05_durable_evidence_and_manifest_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate artifacts remain readable outside deleted temp staging; manifest update rejects missing/malformed."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from ane_weights import asr_metrics as am
+    from ane_weights.cohere import pipeline as cohere_pipeline
+    from ane_weights.cohere.hf_bundle import verify_cohere_bundle_manifest
+
+    # 1. _record_file_in_bundle_manifest rejects missing, duplicate-key, and malformed manifests loudly.
+    bad_dir = tmp_path / "bad_manifest"
+    bad_dir.mkdir()
+    rep_file = bad_dir / "cohere_pipeline_report.json"
+    rep_file.write_text('{"ok": true}\n', encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="missing or invalid bundle_manifest.json"):
+        _record_file_in_bundle_manifest(bad_dir, rep_file)
+
+    man_path = bad_dir / "bundle_manifest.json"
+    man_path.write_text('{"schema_version": 1, "files": []}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="missing or malformed 'files'"):
+        _record_file_in_bundle_manifest(bad_dir, rep_file)
+
+    man_path.write_text('{"schema_version": 1, "schema_version": 1, "files": {}}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        _record_file_in_bundle_manifest(bad_dir, rep_file)
+
+    # 2. Full pipeline run with both quality + bench retains durable readable evidence after staging cleanup.
+    model_dir = _make_minimal_cohere_checkpoint_dir(tmp_path / "ev_model", filename="model.stock.safetensors")
+    out_bundle = tmp_path / "coreml_q4"
+
+    def _fake_export(_m_dir: Path, st_bundle: Path, **_kwargs: object) -> dict[str, object]:
+        _make_synthetic_cohere_bundle(st_bundle.parent, precision="q4", buckets=(112,), write_fp8_scales=False)
+        return {"precision": "q4"}
+
+    row = am.score_row(
+        {"id": "c0", "category": "clean", "wav": "/t/a.wav", "ref": "hello world today"},
+        {
+            "wav": "/t/a.wav",
+            "text": "hello world today",
+            "eval_count": 1,
+            "encoder_ms": 4.0,
+            "total_ms": 6.0,
+            "audio_s": 1.0,
+            "duty_pct": 0.4,
+        },
+    )
+    good_q = am.summarize([row])
+
+    def _fake_sub(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert "timeout" in kwargs and float(kwargs["timeout"]) > 0.0
+        out_path = Path(cmd[cmd.index("--json") + 1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if "--configs" in cmd:
+            cfg = cmd[cmd.index("--configs") + 1]
+            out_path.write_text(json.dumps({cfg: good_q}), encoding="utf-8")
+        else:
+            out_path.write_text(
+                json.dumps({"clips": {"short_en": {"total_ms": 10.0, "encoder_ms": 4.0, "exact_window_hits": 0}}}),
+                encoding="utf-8",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        cohere_pipeline,
+        "_load_exporter_module",
+        lambda: SimpleNamespace(export_cohere_bundle=_fake_export, GptqMomentMode=lambda m: f"mode:{m}"),
+    )
+    monkeypatch.setattr(subprocess, "run", _fake_sub)
+
+    rep = run_cohere_pipeline(
+        model_dir,
+        out_bundle,
+        precision="q4",
+        buckets=(112,),
+        allow_missing_fp8_scales=True,
+        eval_stream_bin=tmp_path / "eval-stream",
+        bench_bin=tmp_path / "ane-dictate",
+    )
+    assert rep["passed"] is True
+    assert rep["promoted"] is True
+    assert rep["release_allowed"] is True
+    assert rep["local_unverified"] is False
+    assert rep["fsm"]["state"] == "gated_pass"
+    ev_dir = Path(rep["evidence_dir"])
+    assert ev_dir.is_dir()
+    assert not ev_dir.is_relative_to(out_bundle)
+    q_path = Path(rep["gates"]["quality"]["report_path"])
+    b_path = Path(rep["gates"]["bench"]["report_path"])
+    assert q_path.is_file() and q_path.is_relative_to(ev_dir)
+    assert b_path.is_file() and b_path.is_relative_to(ev_dir)
+    assert (ev_dir / "pipeline_report.json").is_file()
+    # Final manifest strictly matches every bundle-interior file including cohere_pipeline_report.json.
+    verify_cohere_bundle_manifest(out_bundle, expected_precision="q4")
+
+
+def test_p05_subprocess_timeout_and_malformed_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real subprocess timeout triggers process-group cleanup; malformed/empty reports fail closed."""
+    import subprocess
+    import sys
+
+    from ane_weights.cohere import pipeline as cohere_pipeline
+
+    # 1. Real child process sleeping past timeout returns timed_out=True, passed=False.
+    with pytest.raises(subprocess.TimeoutExpired):
+        cohere_pipeline._run_subprocess_with_timeout(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            timeout_s=0.25,
+        )
+
+    # 2. Malformed quality JSON fails loudly.
+    def _bad_q_json(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        out_path = Path(cmd[cmd.index("--json") + 1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("{not valid json", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _bad_q_json)
+    with pytest.raises(ValueError, match="malformed quality report"):
+        _run_quality_and_bench_gates(
+            staging_model_root=tmp_path,
+            precision="q4",
+            eval_stream_bin=tmp_path / "eval-stream",
+            bench_bin=None,
+            baseline_quality_json=None,
+            baseline_bench_json=None,
+            lang="en",
+            snr_sweep=False,
+            eval_mode="batch",
+            artifacts_dir=tmp_path / "art_bad_q",
+        )
+
+    # 3. Empty/missing clips bench JSON fails gate.
+    def _empty_b_json(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        out_path = Path(cmd[cmd.index("--json") + 1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps({"clips": {}}), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _empty_b_json)
+    b_passed, b_rep = _run_quality_and_bench_gates(
+        staging_model_root=tmp_path,
+        precision="q4",
+        eval_stream_bin=None,
+        bench_bin=tmp_path / "ane-dictate",
+        baseline_quality_json=None,
+        baseline_bench_json=None,
+        lang="en",
+        snr_sweep=False,
+        eval_mode="batch",
+        artifacts_dir=tmp_path / "art_empty_b",
+    )
+    assert b_passed is False
+    assert b_rep["bench"]["passed"] is False
+
+
+def test_p06_honest_latency_bench_and_pipeline_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0.6: uncached bench rejects hits/zero-encoder/nonfinite JSON; pipeline enforces --max-regression-pct 2."""
+    import importlib.util
+    import subprocess
+    import sys
+
+    bench_path = Path(__file__).resolve().parents[2] / "bench" / "latency.py"
+    spec = importlib.util.spec_from_file_location("silba_bench_latency_test", bench_path)
+    assert spec is not None and spec.loader is not None
+    bench_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench_mod)
+
+    valid_serial = {
+        "mode": "serial",
+        "clips": 1,
+        "pieces": 1,
+        "repeat": 2,
+        "warmup": 1,
+        "total_audio_sec": 4.0,
+        "total_words": 12,
+        "wall_sec": 0.2,
+        "steady_state_rtfx": 20.0,
+        "words_per_sec": 60.0,
+        "frontend_ms": 2.0,
+        "encoder_ms": 30.0,
+        "decoder_ms": 40.0,
+        "p50_ms": 36.0,
+        "p99_ms": 38.0,
+        "min_ms": 34.0,
+        "max_ms": 38.0,
+        "exact_window_hits": 0,
+    }
+    parsed = bench_mod.parse_serial_bench_json(json.dumps(valid_serial), runs=2, voiced=True)
+    assert parsed["exact_window_hits"] == 0
+    assert parsed["encoder"] == pytest.approx(15.0)
+    assert parsed["total"] == pytest.approx(36.0)
+
+    # Voiced clip with exact_window_hits > 0 fails loudly in uncached serial mode.
+    cached_serial = dict(valid_serial, exact_window_hits=1)
+    with pytest.raises(ValueError, match="exact_window_hits=1"):
+        bench_mod.parse_serial_bench_json(json.dumps(cached_serial), runs=2, voiced=True)
+
+    # Voiced clip with encoder_ms == 0 fails loudly in uncached serial mode.
+    zero_enc_serial = dict(valid_serial, encoder_ms=0.0)
+    with pytest.raises(ValueError, match="encoder_ms=0.0"):
+        bench_mod.parse_serial_bench_json(json.dumps(zero_enc_serial), runs=2, voiced=True)
+
+    # Non-finite JSON constant fails loudly.
+    with pytest.raises(ValueError, match="non-finite"):
+        bench_mod.parse_serial_bench_json(
+            json.dumps(dict(valid_serial, encoder_ms="PLACEHOLDER")).replace('"PLACEHOLDER"', "NaN"),
+            runs=2,
+            voiced=True,
+        )
+
+    # Empty stdout fails loudly.
+    with pytest.raises(ValueError, match="empty output"):
+        bench_mod.parse_serial_bench_json("", runs=2, voiced=True)
+
+    # Daemon mode uncached check rejects exact_window_hits > 0 and voiced encoder_ms == 0.
+    daemon_ok = {
+        "audio_s": 2.0,
+        "frontend": 1.0,
+        "encoder": 10.0,
+        "decoder": 12.0,
+        "total": 23.0,
+        "load_ms": 100.0,
+        "peak_mb": 200.0,
+        "rss_mb": 180.0,
+        "exact_window_hits": 2,
+    }
+    bench_mod.validate_daemon_metrics(daemon_ok, voiced=True, require_uncached=False)
+    with pytest.raises(ValueError, match="exact_window_hits=2"):
+        bench_mod.validate_daemon_metrics(daemon_ok, voiced=True, require_uncached=True)
+    with pytest.raises(ValueError, match="encoder_ms=0.0"):
+        bench_mod.validate_daemon_metrics(
+            dict(daemon_ok, exact_window_hits=0, encoder=0.0), voiced=True, require_uncached=True
+        )
+
+    # find_regressions refuses comparing serial run against daemon baseline.
+    reasons = bench_mod.find_regressions(
+        {"backend": "cohere-coreml", "precision": "q4", "mode": "serial", "clips": {"short_en": {"total_ms": 10.0}}},
+        {"backend": "cohere-coreml", "precision": "q4", "mode": "daemon", "clips": {"short_en": {"total_ms": 10.0}}},
+        2.0,
+    )
+    assert any("mode" in r for r in reasons)
+
+    # pipeline.py passes --mode serial and --max-regression-pct 2 and rejects malformed/cached bench JSON.
+    seen_cmds: list[list[str]] = []
+
+    def _capture_good_bench(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        out_path = Path(cmd[cmd.index("--json") + 1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(
+                {
+                    "mode": "serial",
+                    "clips": {"short_en": {"total_ms": 20.0, "encoder_ms": 8.0, "exact_window_hits": 0}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    baseline_path = tmp_path / "base_bench.json"
+    baseline_path.write_text(
+        json.dumps({"mode": "serial", "clips": {"short_en": {"total_ms": 20.0}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(subprocess, "run", _capture_good_bench)
+    ok, rep = _run_quality_and_bench_gates(
+        staging_model_root=tmp_path,
+        precision="q4",
+        eval_stream_bin=None,
+        bench_bin=tmp_path / "ane-dictate",
+        baseline_quality_json=None,
+        baseline_bench_json=baseline_path,
+        lang="en",
+        snr_sweep=False,
+        eval_mode="batch",
+        artifacts_dir=tmp_path / "art_good_b",
+    )
+    assert ok is True and rep["bench"]["passed"] is True
+    assert seen_cmds and seen_cmds[0][seen_cmds[0].index("--mode") + 1] == "serial"
+    assert seen_cmds[0][seen_cmds[0].index("--max-regression-pct") + 1] == "2"
+
+    # Malformed bench JSON fails loudly even when exit code is 0.
+    def _bad_b_json(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        out_path = Path(cmd[cmd.index("--json") + 1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("{corrupt", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _bad_b_json)
+    with pytest.raises(ValueError, match="malformed bench report"):
+        _run_quality_and_bench_gates(
+            staging_model_root=tmp_path,
+            precision="q4",
+            eval_stream_bin=None,
+            bench_bin=tmp_path / "ane-dictate",
+            baseline_quality_json=None,
+            baseline_bench_json=None,
+            lang="en",
+            snr_sweep=False,
+            eval_mode="batch",
+            artifacts_dir=tmp_path / "art_bad_b",
+        )
+
+    # Cached bench JSON (exact_window_hits > 0) fails loudly even when exit code is 0.
+    def _cached_b_json(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        out_path = Path(cmd[cmd.index("--json") + 1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(
+                {
+                    "mode": "serial",
+                    "clips": {"short_en": {"total_ms": 20.0, "encoder_ms": 8.0, "exact_window_hits": 2}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _cached_b_json)
+    with pytest.raises(ValueError, match="exact_window_hits=2"):
+        _run_quality_and_bench_gates(
+            staging_model_root=tmp_path,
+            precision="q4",
+            eval_stream_bin=None,
+            bench_bin=tmp_path / "ane-dictate",
+            baseline_quality_json=None,
+            baseline_bench_json=None,
+            lang="en",
+            snr_sweep=False,
+            eval_mode="batch",
+            artifacts_dir=tmp_path / "art_cached_b",
+        )
+
+    # Missing total_ms fails loudly even when exit code is 0.
+    def _missing_total_b_json(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        out_path = Path(cmd[cmd.index("--json") + 1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps({"mode": "serial", "clips": {"short_en": {"encoder_ms": 8.0}}}),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _missing_total_b_json)
+    with pytest.raises(ValueError, match="invalid total_ms"):
+        _run_quality_and_bench_gates(
+            staging_model_root=tmp_path,
+            precision="q4",
+            eval_stream_bin=None,
+            bench_bin=tmp_path / "ane-dictate",
+            baseline_quality_json=None,
+            baseline_bench_json=None,
+            lang="en",
+            snr_sweep=False,
+            eval_mode="batch",
+            artifacts_dir=tmp_path / "art_nototal_b",
+        )
+    assert sys.executable

@@ -1,6 +1,7 @@
 #pragma once
 #include "ane/fp16.hpp"
 #include "ane/safetensors.hpp"
+#include "asr/cohere/cohere_kernels.hpp"
 #include "asr/dsp_frontend.hpp"
 #include "asr/int8_gemv.hpp"
 #include "asr/transcriber.hpp"
@@ -140,11 +141,6 @@ struct CohereLinear {
     }
 };
 
-// Fast vectorized NEON SiLU activation: x / (1 + exp(-x)) with < 2e-6 max error across finite inputs, NaN-preserving.
-void silu_fast_inplace(float *buf, size_t len);
-
-inline constexpr int mels = 128, n_fft = 512, win_length = 400, hop = 160, bins = n_fft / 2 + 1;
-
 // Strips synthetic trailing exact-0.0f digital landing pads (>= n_fft = 512 samples, e.g. LiveStream's 240 ms pad)
 // so active-audio silence gates, cold-onset Bayes checks, and PrefixDraftCache see true spoken duration.
 constexpr size_t trim_trailing_zero_pad(const float *samples, size_t n) noexcept {
@@ -159,14 +155,6 @@ constexpr size_t trim_trailing_zero_pad(const float *samples, size_t n) noexcept
         return n;
     return end > size_t(2 * hop) ? end : size_t(2 * hop);
 }
-inline constexpr float preemphasis = 0.97f, log_guard = 0x1p-24f, norm_eps = 1e-5f;
-inline constexpr int sub_channels = 256, sub_freq = mels / 8;
-inline constexpr int bucket_small = 32, bucket_large = 112;
-// Prompt (6) + 42 draft tokens = 48 <= gemm_batch_blk(3072) and <= gemm_batch_blk(1024): every decoder Matrix8
-// streams in a single contiguous L1D-hot gemm8 pass during self-speculative live prefix verification.
-inline constexpr int max_spec_draft_tokens = 42;
-inline constexpr size_t frame_samples = size_t(hop) * 8; // 80 ms = 1,280 samples per 8x subsampled encoder frame
-inline constexpr size_t ane_max_chunk_samples = size_t(bucket_large) * frame_samples; // 143,360 samples = 8.96 s
 
 // Data-oriented flat string table: packs all token slices into one contiguous byte arena + uint32_t offset array
 // (2 heap allocations instead of N std::string headers/allocations, cache-line contiguous during decode, O(1) free).
@@ -471,18 +459,6 @@ template <typename T> struct SharedScratchVec {
         raw.resize(n * sizeof(T));
     }
 };
-
-struct LogitSummary {
-    double z_sum = 0.0;
-    int best_id = 0;
-    float best_logit = -std::numeric_limits<float>::infinity();
-    float second_logit = -std::numeric_limits<float>::infinity();
-    bool valid = false;
-};
-
-// Single-pass NEON logit summary and chunked monoid reduction (exposed for parity tests & microbenchmarks).
-LogitSummary summarize_logits(const float *logits, int n_vocab);
-LogitSummary summarize_logits_chunked(const float *logits, int n_vocab, int chunk_size);
 
 struct CohereMelScratch {
     std::vector<float> padded;

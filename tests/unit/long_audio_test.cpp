@@ -580,6 +580,58 @@ int main() {
         merge_overlap_words(cap_a, cap_b, 90000, 106000);
         check(texts(cap_a) == "ring buffers and queues.",
               "merge: interior lowercase hearing wins over chunk-start spurious capitalization");
+
+        // Chunk-cut period when match_11 is at j == 0 with chunk-start capitalization on head_b[0] ("across." / "Across"):
+        std::vector<Word> j0_a = {
+            {"inconsistencies", 90000, 101000, 0.95f, 0.90f},
+            {"across.", 101000, 107000, 0.95f, 0.90f},
+        };
+        const std::vector<Word> j0_b = {
+            {"Across", 101200, 107200, 0.95f, 0.90f},
+            {"distributed", 107200, 115000, 0.95f, 0.90f},
+        };
+        merge_overlap_words(j0_a, j0_b, 100000, 116000);
+        check(texts(j0_a) == "inconsistencies across distributed",
+              "merge: strips chunk-end period when matched j==0 word only capitalized at chunk B start");
+
+        // Unmatched seam edge: tail_a ends with "across." (before seam), head_b continues lowercase "distributed"
+        // (and continuous "track." -> "Of" within 400 ms), while real '?' and pause-separated '.' stay intact.
+        {
+            Seam s;
+            std::vector<Word> sa{{"across.", 104000, 107500, 0.95f, 0.90f}};
+            stitch_piece(s, sa, 120000, /*overlaps_next=*/true, /*has_model_timestamps=*/true);
+            std::vector<Word> sb{{"distributed", 113200, 125000, 0.95f, 0.90f}};
+            stitch_piece(s, sb, 140000, /*overlaps_next=*/false, /*has_model_timestamps=*/true);
+            check(texts(sb) == "across distributed",
+                  "stitch: strips unmatched chunk-cut period before lowercase continuation in chunk B");
+        }
+        {
+            Seam s;
+            std::vector<Word> sa{{"track.", 104000, 108000, 0.95f, 0.90f}};
+            stitch_piece(s, sa, 120000, /*overlaps_next=*/true, /*has_model_timestamps=*/true);
+            std::vector<Word> sb{{"Of", 110000, 114000, 0.95f, 0.90f}};
+            stitch_piece(s, sb, 140000, /*overlaps_next=*/false, /*has_model_timestamps=*/true);
+            check(texts(sb) == "track Of",
+                  "stitch: strips unmatched chunk-cut period across continuous <=400ms speech seam");
+        }
+        {
+            Seam s;
+            std::vector<Word> sa{{"done?", 104000, 108000, 0.95f, 0.90f}};
+            stitch_piece(s, sa, 120000, /*overlaps_next=*/true, /*has_model_timestamps=*/true);
+            std::vector<Word> sb{{"Next", 110000, 114000, 0.95f, 0.90f}};
+            stitch_piece(s, sb, 140000, /*overlaps_next=*/false, /*has_model_timestamps=*/true);
+            check(texts(sb) == "done? Next",
+                  "stitch: preserves genuine '?' across continuous overlap seam");
+        }
+        {
+            Seam s;
+            std::vector<Word> sa{{"end.", 104000, 108000, 0.95f, 0.90f}};
+            stitch_piece(s, sa, 120000, /*overlaps_next=*/true, /*has_model_timestamps=*/true);
+            std::vector<Word> sb{{"Next", 118000, 122000, 0.95f, 0.90f}};
+            stitch_piece(s, sb, 140000, /*overlaps_next=*/false, /*has_model_timestamps=*/true);
+            check(texts(sb) == "end. Next",
+                  "stitch: preserves genuine '.' across >=400ms pause seam");
+        }
     }
 
     {

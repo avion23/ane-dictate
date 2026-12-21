@@ -49,12 +49,9 @@ from ane_weights.safetensors_io import derived_safetensors_metadata, save_safete
 
 
 def _load_cohere_exporter():
-    script = Path(__file__).resolve().parents[2] / "export" / "cohere_coreml.py"
-    spec = importlib.util.spec_from_file_location("cohere_coreml_test", script)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    from ane_weights.cohere import exporter
+
+    return exporter
 
 
 def test_cohere_prompt_spec_and_6_token_control_prefix() -> None:

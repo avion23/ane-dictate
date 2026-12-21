@@ -11,6 +11,15 @@
 extern "C" {
 #endif
 
+typedef enum dictate_status_c {
+    DICTATE_OK = 0,
+    DICTATE_BUSY = 1,
+    DICTATE_STALE = 2,
+    DICTATE_INVALID = 3,
+    DICTATE_NOT_LOADED = 4,
+    DICTATE_FAILED = 5,
+} dictate_status_c;
+
 typedef enum dictate_precision_c {
     DICTATE_PRECISION_Q4 = 0,
 } dictate_precision_c;
@@ -218,10 +227,16 @@ bool dictate_engine_trim_scratch(dictate_engine_c *engine);
 /* Clears exact-window and mel-prefix inference caches while keeping loaded CoreML stages, weights, and
  * active vocab warm. Safe no-op when `engine` is NULL, unloaded, or busy. */
 void dictate_engine_reset_inference_cache(dictate_engine_c *engine);
+/* Strict status-returning variant of dictate_engine_reset_inference_cache():
+ * returns DICTATE_INVALID on NULL, DICTATE_BUSY while streaming/closing/trimming,
+ * DICTATE_NOT_LOADED when no model is installed, DICTATE_FAILED on exception, or DICTATE_OK on reset. */
+dictate_status_c dictate_engine_try_reset_inference_cache(dictate_engine_c *engine);
 
 bool dictate_engine_is_model_loaded(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 bool dictate_engine_has_native_clean_punctuation(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 bool dictate_engine_is_streaming(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
+/* Active nonzero stream binding ID (distinct from segment_epoch); returns 0 when idle/stopped. */
+uint64_t dictate_engine_stream_id(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 size_t dictate_engine_available_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 size_t dictate_engine_write_cursor(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 size_t dictate_engine_dropped_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
@@ -233,6 +248,14 @@ uint64_t dictate_engine_current_segment_epoch(const dictate_engine_c *engine) DI
  * and returns the previously installed model so the caller may destroy it outside the engine queue. */
 dictate_loaded_model_c *dictate_engine_exchange_model(dictate_engine_c *engine, dictate_loaded_model_c *new_model,
                                                       char *err_buf, size_t err_cap);
+/* Unambiguous ownership-transferring model exchange:
+ *   - Rejects NULL `engine`/`incoming`/`retired` and `incoming == retired` aliasing with DICTATE_INVALID.
+ *   - On DICTATE_OK: installs `*incoming` (may be NULL to unload), sets `*incoming = NULL`, and transfers the
+ *     previously installed model (possibly NULL) to `*retired`.
+ *   - On any failure: leaves `*incoming` owned by caller, sets `*retired = NULL`, and preserves the active model. */
+dictate_status_c dictate_engine_exchange_model_v2(dictate_engine_c *engine, dictate_loaded_model_c **incoming,
+                                                  dictate_loaded_model_c **retired, char *error,
+                                                  size_t error_capacity);
 
 int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate_precision_c precision,
                         bool allow_dual_buckets, dictate_load_info_c *out_info, char *err_buf, size_t err_cap);
@@ -255,6 +278,18 @@ void dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, s
  * sample or drop-counter contamination). */
 size_t dictate_engine_push_audio_checked(dictate_engine_c *engine, const float *samples, size_t count,
                                          float precomputed_rms) DICTATE_NONBLOCKING;
+/* Wait-free binding-checked real-time audio push using a single strong CAS on (stream_id, accepting, !active_producer).
+ * Returns accepted sample count (<= count); returns 0 immediately on stale/closed/busy binding without blocking. */
+size_t dictate_engine_push_for_stream(dictate_engine_c *engine, uint64_t stream_id, const float *pcm, size_t count,
+                                      float rms) DICTATE_NONBLOCKING;
+/* Non-sleeping input seal for `stream_id`. Clears accepting and sets close_requested atomically.
+ * Returns DICTATE_OK once no producer is in flight, DICTATE_BUSY while an admitted push is still running,
+ * DICTATE_STALE if `stream_id` does not match an open/closing binding, or DICTATE_INVALID on NULL engine. */
+dictate_status_c dictate_engine_close_input(dictate_engine_c *engine, uint64_t stream_id);
+/* Credited poll synchronized to a single session-local cumulative credit cursor (never samples a later write cursor
+ * ahead of consumed gate credits). Reconciles cleanly across dictate_reset_segment() / discard_up_to(). */
+dictate_status_c dictate_engine_poll_credited(dictate_engine_c *engine, uint64_t stream_id,
+                                              dictate_poll_gate_c *gate, dictate_poll_snapshot_c *out);
 void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot);
 void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot);
 void dictate_engine_abort_stream(dictate_engine_c *engine);

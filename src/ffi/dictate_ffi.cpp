@@ -1,6 +1,7 @@
 #include "ffi/ffi_internal.hpp"
 
 #include "asr/bundle_manifest.hpp"
+#include "asr/coreml_backend.hpp"
 #include "asr/transcriber.hpp"
 #include "core/audio_io.hpp"
 #include "core/sample_window.hpp"
@@ -24,7 +25,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <time.h>
 #include <utility>
 #include <vector>
 
@@ -127,7 +127,11 @@ struct alignas(128) EngineControlLine {
     std::atomic<bool> model_loaded{false};
     std::atomic<bool> has_native_clean_punct{false};
     mutable std::atomic<uint32_t> busy_state{0};
-    // Packed wait-free stream fence: bit 63 = streaming active, bits [62:0] = active push_audio_checked producers.
+    // Packed wait-free stream fence:
+    //   bits [63:16] = monotonic nonzero stream binding ID (48 bits)
+    //   bit  2       = close_requested (input sealed; awaiting active_producer == 0 and finalization)
+    //   bit  1       = active_producer (single SPSC producer currently inside push_*)
+    //   bit  0       = accepting (admitting new producer pushes)
     std::atomic<uint64_t> stream_state{0};
     alignas(16) std::atomic<SegmentResetState> reset_state{SegmentResetState{}};
 };
@@ -144,12 +148,26 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free,
               "stream_dropped_samples atomic must be lock-free on arm64");
 
 struct alignas(128) dictate_engine_c {
-    static constexpr uint64_t kStreamingBit = uint64_t(1) << 63;
-    static constexpr uint64_t kActiveProducersMask = kStreamingBit - 1u;
+    static constexpr unsigned kGenShift = 16u;
+    static constexpr uint64_t kMaxStreamGen = (uint64_t(1) << 48) - 1u;
+    static constexpr uint64_t kAcceptingBit = uint64_t(1) << 0;
+    static constexpr uint64_t kActiveProducerBit = uint64_t(1) << 1;
+    static constexpr uint64_t kCloseRequestedBit = uint64_t(1) << 2;
+    static constexpr uint64_t kActiveStateMask = kAcceptingBit | kActiveProducerBit | kCloseRequestedBit;
+
+    static constexpr uint64_t extract_gen(uint64_t state) noexcept DICTATE_NONBLOCKING {
+        return (state >> kGenShift) & kMaxStreamGen;
+    }
+
+    struct QuiesceResult {
+        bool was_open{false};
+        bool quiescent{false};
+    };
 
     EngineControlLine ctrl;
     EngineTelemetryLine telemetry;
     alignas(128) uint64_t active_segment_epoch{0};
+    uint64_t credited_cursor{0};
 
     SpscSampleRing audio_ring;
 
@@ -196,31 +214,74 @@ struct alignas(128) dictate_engine_c {
     std::string vocab_path;
 
     bool is_streaming() const noexcept DICTATE_NONBLOCKING {
-        return (ctrl.stream_state.load(std::memory_order_acquire) & kStreamingBit) != 0u;
+        return (ctrl.stream_state.load(std::memory_order_acquire) & kAcceptingBit) != 0u;
     }
 
-    // Clears kStreamingBit and waits (lock-free, bounded) for any in-flight DICTATE_NONBLOCKING
-    // push_audio_checked() producer to finish mutating audio_ring / telemetry before draining,
-    // snapshotting final stream_dropped_samples, or resetting stream state.
-    bool stop_and_quiesce_producers() noexcept {
-        const uint64_t prev = ctrl.stream_state.fetch_and(~kStreamingBit, std::memory_order_acq_rel);
-        const bool was_streaming = (prev & kStreamingBit) != 0u;
-        if ((prev & kActiveProducersMask) == 0u)
-            return was_streaming;
+    uint64_t stream_id() const noexcept DICTATE_NONBLOCKING {
+        const uint64_t st = ctrl.stream_state.load(std::memory_order_acquire);
+        return (st & (kAcceptingBit | kCloseRequestedBit)) != 0u ? extract_gen(st) : 0u;
+    }
+
+    bool stream_gen_exhausted() const noexcept DICTATE_NONBLOCKING {
+        return extract_gen(ctrl.stream_state.load(std::memory_order_acquire)) >= kMaxStreamGen;
+    }
+
+    uint64_t begin_stream_binding() noexcept DICTATE_NONBLOCKING {
+        uint64_t cur = ctrl.stream_state.load(std::memory_order_acquire);
+        for (;;) {
+            if ((cur & kActiveStateMask) != 0u)
+                return 0u;
+            const uint64_t gen = extract_gen(cur);
+            if (gen >= kMaxStreamGen)
+                return 0u;
+            const uint64_t next_gen = gen + 1u;
+            const uint64_t next = (next_gen << kGenShift) | kAcceptingBit;
+            if (ctrl.stream_state.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                                        std::memory_order_acquire)) {
+                return next_gen;
+            }
+        }
+    }
+
+    void clear_closed_binding() noexcept DICTATE_NONBLOCKING {
+        ctrl.stream_state.fetch_and(~(kAcceptingBit | kCloseRequestedBit), std::memory_order_release);
+    }
+
+    void advance_credited_cursor(uint64_t consumed, uint64_t write_cursor) noexcept DICTATE_NONBLOCKING {
+        const uint64_t dist = static_cast<uint64_t>(write_cursor - credited_cursor);
+        if (dist < (uint64_t(1) << 63)) {
+            credited_cursor += std::min<uint64_t>(consumed, dist);
+        }
+    }
+
+    // Atomically seals kAcceptingBit (setting kCloseRequestedBit if open/closing) and performs a
+    // short yield-only check for any in-flight DICTATE_NONBLOCKING push_* producer to exit.
+    // Never sleeps, and never reports quiescent while kActiveProducerBit remains set.
+    QuiesceResult stop_and_quiesce_producers() noexcept {
+        uint64_t cur = ctrl.stream_state.load(std::memory_order_acquire);
+        uint64_t prev = cur;
+        for (;;) {
+            if ((cur & (kAcceptingBit | kCloseRequestedBit)) == 0u) {
+                prev = cur;
+                break;
+            }
+            const uint64_t next = (cur & ~kAcceptingBit) | kCloseRequestedBit;
+            if (cur == next || ctrl.stream_state.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                                                       std::memory_order_acquire)) {
+                prev = cur;
+                break;
+            }
+        }
+        const bool was_open = (prev & (kAcceptingBit | kCloseRequestedBit)) != 0u;
+        if ((prev & kActiveProducerBit) == 0u)
+            return QuiesceResult{was_open, true};
         constexpr uint32_t kSpinYields = 64u;
-        constexpr uint32_t kMaxSleepSteps = 20000u; // ~1 s worst-case bound under scheduler preemption
         for (uint32_t i = 0; i < kSpinYields; ++i) {
-            if ((ctrl.stream_state.load(std::memory_order_acquire) & kActiveProducersMask) == 0u)
-                return was_streaming;
+            if ((ctrl.stream_state.load(std::memory_order_acquire) & kActiveProducerBit) == 0u)
+                return QuiesceResult{was_open, true};
             std::this_thread::yield();
         }
-        const struct timespec pause_ns{0, 50000};
-        for (uint32_t i = 0; i < kMaxSleepSteps; ++i) {
-            if ((ctrl.stream_state.load(std::memory_order_acquire) & kActiveProducersMask) == 0u)
-                return was_streaming;
-            (void)::nanosleep(&pause_ns, nullptr);
-        }
-        return was_streaming;
+        return QuiesceResult{was_open, false};
     }
 
     uint64_t advance_reset_state(uint64_t cursor) noexcept DICTATE_NONBLOCKING {
@@ -238,8 +299,9 @@ struct alignas(128) dictate_engine_c {
         }
     }
 
-    void reset_session(bool reserve_audio = false) {
-        (void)stop_and_quiesce_producers();
+    bool reset_session(bool reserve_audio = false) {
+        if (!stop_and_quiesce_producers().quiescent)
+            return false;
         audio_ring.discard_all();
         audio.reset(SampleWindow::Mode::sliding_window, audio::window_cap_samples);
         if (!reserve_audio)
@@ -257,6 +319,9 @@ struct alignas(128) dictate_engine_c {
         metrics = {};
         const SegmentResetState st = ctrl.reset_state.load(std::memory_order_acquire);
         active_segment_epoch = st.epoch;
+        credited_cursor = static_cast<uint64_t>(audio_ring.write_cursor());
+        clear_closed_binding();
+        return true;
     }
 
     void apply_pending_segment_reset(bool allow_while_stopping = false) {
@@ -455,6 +520,34 @@ struct alignas(128) dictate_engine_c {
         return words;
     }
 
+    void run_poll_step(dictate_poll_snapshot_c &out_snapshot) {
+        audio.discard_before(stream.offset());
+        const SampleWindow::AudioView view = audio.view_from(stream.offset());
+        const double audio_sec = double(audio.end()) / double(audio::sample_rate);
+        const float rms = telemetry.latest_rms.load(std::memory_order_relaxed);
+        try {
+            bool ran = false;
+            // plan_tick() only populates step.settled on utterance-pause settle(), which returns Action::skip
+            // immediately without mutating stream.last_hypothesis(), so zero per-tick vector<Word> copy is needed.
+            const auto step =
+                stream.step(view.data, view.size, [this, &ran](const float *samples, size_t n, LiveStream::Pass) {
+                    return transcribe_pass(samples, n, ran);
+                });
+            audio.discard_before(stream.offset());
+            if (!step.settled.empty())
+                append_committed(step.settled, stream.last_hypothesis());
+            if (!step.typed.empty()) {
+                const auto &src = step.words.empty() ? stream.last_hypothesis() : step.words;
+                append_committed(step.typed, src, step.typed_word_begin, step.typed_word_end);
+            }
+            fill_snapshot(out_snapshot, /*finished=*/false, ran, rms, audio_sec, {});
+        } catch (const std::exception &e) {
+            fill_snapshot(out_snapshot, /*finished=*/false, false, rms, audio_sec, e.what());
+        } catch (...) {
+            fill_snapshot(out_snapshot, /*finished=*/false, false, rms, audio_sec, "Unknown error polling stream.");
+        }
+    }
+
     void write_error_snapshot(dictate_poll_snapshot_c &out, bool finished, bool use_reset_epoch,
                               std::string_view err) const noexcept {
         dictate_poll_snapshot_free(&out);
@@ -577,7 +670,7 @@ void dictate_sync_e5_cache_vault(void) {
 dictate_engine_c *dictate_engine_create(void) {
     return ffi_try_alloc<dictate_engine_c>([] {
         auto e = std::make_unique<dictate_engine_c>();
-        e->reset_session();
+        (void)e->reset_session();
         return e.release();
     });
 }
@@ -594,12 +687,12 @@ void dictate_engine_destroy(dictate_engine_c *engine) {
 bool dictate_engine_trim_scratch(dictate_engine_c *engine) {
     if (!engine)
         return false;
-    if (engine->ctrl.stream_state.load(std::memory_order_acquire) != 0u)
+    if ((engine->ctrl.stream_state.load(std::memory_order_acquire) & dictate_engine_c::kActiveStateMask) != 0u)
         return false;
     TrimGuard trim_guard(engine->ctrl.busy_state);
     if (!trim_guard.acquired())
         return false;
-    if (engine->ctrl.stream_state.load(std::memory_order_acquire) != 0u)
+    if ((engine->ctrl.stream_state.load(std::memory_order_acquire) & dictate_engine_c::kActiveStateMask) != 0u)
         return false;
     try {
         if (engine->model && engine->model->transcriber)
@@ -616,18 +709,28 @@ bool dictate_engine_trim_scratch(dictate_engine_c *engine) {
     }
 }
 
-void dictate_engine_reset_inference_cache(dictate_engine_c *engine) {
+dictate_status_c dictate_engine_try_reset_inference_cache(dictate_engine_c *engine) {
     if (!engine)
-        return;
-    if (engine->ctrl.stream_state.load(std::memory_order_acquire) != 0u)
-        return;
+        return DICTATE_INVALID;
+    if ((engine->ctrl.stream_state.load(std::memory_order_acquire) & dictate_engine_c::kActiveStateMask) != 0u)
+        return DICTATE_BUSY;
     TrimGuard trim_guard(engine->ctrl.busy_state);
     if (!trim_guard.acquired())
-        return;
-    ffi_try_ignore([&] {
-        if (engine->model && engine->model->transcriber)
-            engine->model->transcriber->reset_inference_cache();
-    });
+        return DICTATE_BUSY;
+    if ((engine->ctrl.stream_state.load(std::memory_order_acquire) & dictate_engine_c::kActiveStateMask) != 0u)
+        return DICTATE_BUSY;
+    if (!engine->model || !engine->model->transcriber)
+        return DICTATE_NOT_LOADED;
+    try {
+        engine->model->transcriber->reset_inference_cache();
+        return DICTATE_OK;
+    } catch (...) {
+        return DICTATE_FAILED;
+    }
+}
+
+void dictate_engine_reset_inference_cache(dictate_engine_c *engine) {
+    (void)dictate_engine_try_reset_inference_cache(engine);
 }
 
 bool dictate_engine_is_model_loaded(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
@@ -640,6 +743,10 @@ bool dictate_engine_has_native_clean_punctuation(const dictate_engine_c *engine)
 
 bool dictate_engine_is_streaming(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
     return engine && engine->is_streaming();
+}
+
+uint64_t dictate_engine_stream_id(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
+    return engine ? engine->stream_id() : 0u;
 }
 
 size_t dictate_engine_available_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
@@ -732,38 +839,63 @@ void dictate_model_destroy(dictate_loaded_model_c *model) {
     });
 }
 
-dictate_loaded_model_c *dictate_engine_exchange_model(dictate_engine_c *engine, dictate_loaded_model_c *new_model,
-                                                      char *err_buf, size_t err_cap) {
-    write_str(err_buf, err_cap, {});
-    if (!engine) {
-        write_str(err_buf, err_cap, "Engine handle is null.");
-        return new_model;
+dictate_status_c dictate_engine_exchange_model_v2(dictate_engine_c *engine, dictate_loaded_model_c **incoming,
+                                                  dictate_loaded_model_c **retired, char *error,
+                                                  size_t error_capacity) {
+    write_str(error, error_capacity, {});
+    if (incoming && retired && incoming == retired) {
+        write_str(error, error_capacity, "Incoming and retired model pointers must not alias.");
+        return DICTATE_INVALID;
+    }
+    if (retired)
+        *retired = nullptr;
+    if (!engine || !incoming || !retired) {
+        write_str(error, error_capacity,
+                  !engine ? "Engine handle is null."
+                          : (!incoming ? "Incoming model pointer slot is null." : "Retired model pointer slot is null."));
+        return DICTATE_INVALID;
     }
     BusyOpGuard op_guard(engine->ctrl.busy_state);
     if (!op_guard.acquired()) {
-        write_str(err_buf, err_cap, "Engine is busy trimming scratch memory.");
-        return new_model;
+        write_str(error, error_capacity, "Engine is busy trimming scratch memory.");
+        return DICTATE_BUSY;
     }
-    dictate_loaded_model_c *result = new_model;
-    (void)ffi_try_code(err_buf, err_cap, 1, "Unknown error exchanging model.", [&] {
+    if ((engine->ctrl.stream_state.load(std::memory_order_acquire) & dictate_engine_c::kActiveProducerBit) != 0u) {
+        write_str(error, error_capacity, "Stream producer is still active.");
+        return DICTATE_BUSY;
+    }
+    dictate_loaded_model_c *new_model = *incoming;
+    try {
         if (new_model && new_model->transcriber && !engine->vocab_path.empty()) {
-            const int vocab_rc = ffi_try_code(err_buf, err_cap, 6, "Unknown error applying vocabulary.", [&] {
-                new_model->transcriber->set_vocab(engine->vocab_path);
-                return 0;
-            });
-            if (vocab_rc != 0)
-                return vocab_rc;
+            new_model->transcriber->set_vocab(engine->vocab_path);
         }
-        engine->reset_session();
-        result = engine->model.release();
+        if (!engine->reset_session()) {
+            write_str(error, error_capacity, "Stream producer is still active.");
+            return DICTATE_BUSY;
+        }
+        *retired = engine->model.release();
         engine->model.reset(new_model);
+        *incoming = nullptr;
         const bool loaded = engine->model && engine->model->transcriber != nullptr;
         engine->ctrl.has_native_clean_punct.store(
             loaded && engine->model->transcriber->has_native_clean_punctuation(), std::memory_order_release);
         engine->ctrl.model_loaded.store(loaded, std::memory_order_release);
-        return 0;
-    });
-    return result;
+        return DICTATE_OK;
+    } catch (const std::exception &e) {
+        write_str(error, error_capacity, e.what());
+        return DICTATE_FAILED;
+    } catch (...) {
+        write_str(error, error_capacity, "Unknown error exchanging model.");
+        return DICTATE_FAILED;
+    }
+}
+
+dictate_loaded_model_c *dictate_engine_exchange_model(dictate_engine_c *engine, dictate_loaded_model_c *new_model,
+                                                      char *err_buf, size_t err_cap) {
+    dictate_loaded_model_c *incoming = new_model;
+    dictate_loaded_model_c *retired = nullptr;
+    const dictate_status_c st = dictate_engine_exchange_model_v2(engine, &incoming, &retired, err_buf, err_cap);
+    return (st == DICTATE_OK) ? retired : incoming;
 }
 
 int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate_precision_c precision,
@@ -790,16 +922,17 @@ int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate
         if (!loaded)
             return err_code != 0 ? err_code : 5;
         char exch_err[512]{};
-        dictate_loaded_model_c *retired =
-            dictate_engine_exchange_model(engine, loaded, exch_err, sizeof(exch_err));
-        const bool rejected = (retired == loaded);
+        dictate_loaded_model_c *retired = nullptr;
+        const dictate_status_c st =
+            dictate_engine_exchange_model_v2(engine, &loaded, &retired, exch_err, sizeof(exch_err));
         dictate_model_destroy(retired);
-        if (rejected) {
+        if (st != DICTATE_OK) {
+            dictate_model_destroy(loaded);
             if (out_info)
                 *out_info = {};
             write_str(err_buf, err_cap,
                       exch_err[0] != char(0) ? std::string_view(exch_err)
-                                          : std::string_view("Failed to apply vocabulary to loaded model."));
+                                             : std::string_view("Failed to apply vocabulary to loaded model."));
             return 6;
         }
         write_str(err_buf, err_cap, {});
@@ -811,8 +944,10 @@ void dictate_engine_unload(dictate_engine_c *engine) {
     if (!engine)
         return;
     ffi_try_ignore([&] {
-        dictate_loaded_model_c *retired = dictate_engine_exchange_model(engine, nullptr, nullptr, 0);
-        dictate_model_destroy(retired);
+        dictate_loaded_model_c *incoming = nullptr;
+        dictate_loaded_model_c *retired = nullptr;
+        if (dictate_engine_exchange_model_v2(engine, &incoming, &retired, nullptr, 0) == DICTATE_OK)
+            dictate_model_destroy(retired);
     });
 }
 
@@ -857,52 +992,161 @@ int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_c
             if (const auto parsed_mask = LanguageMask::parse_lenient(std::string_view(language_code)))
                 active_mask = *parsed_mask;
         }
-        engine->reset_session(/*reserve_audio=*/true);
+        if (!engine->reset_session(/*reserve_audio=*/true)) {
+            write_str(err_buf, err_cap, "Previous stream producer is still active.");
+            return 10;
+        }
+        if (engine->stream_gen_exhausted()) {
+            write_str(err_buf, err_cap, "Stream generation exhausted.");
+            return 10;
+        }
         const uint64_t next_epoch =
             engine->advance_reset_state(static_cast<uint64_t>(engine->audio_ring.write_cursor()));
         engine->active_segment_epoch = next_epoch;
+        engine->credited_cursor = static_cast<uint64_t>(engine->audio_ring.write_cursor());
         engine->model->transcriber->set_active_languages(active_mask);
         engine->model->transcriber->set_clean_mode(clean_mode);
         engine->session_language = active_mask.primary_or_detect();
-        engine->ctrl.stream_state.fetch_or(dictate_engine_c::kStreamingBit, std::memory_order_release);
+        if (engine->begin_stream_binding() == 0u) {
+            write_str(err_buf, err_cap, "Stream generation exhausted or producer active.");
+            return 10;
+        }
         started = true;
         return 0;
     });
-    if (!started)
-        (void)engine->stop_and_quiesce_producers();
+    if (!started) {
+        if (engine->stop_and_quiesce_producers().quiescent)
+            engine->clear_closed_binding();
+    }
     return rc;
+}
+
+size_t dictate_engine_push_for_stream(dictate_engine_c *engine, uint64_t stream_id, const float *pcm, size_t count,
+                                      float rms) DICTATE_NONBLOCKING {
+    if (!engine || !pcm || count == 0 || stream_id == 0u || stream_id > dictate_engine_c::kMaxStreamGen)
+        return 0;
+    const uint64_t expected = (stream_id << dictate_engine_c::kGenShift) | dictate_engine_c::kAcceptingBit;
+    uint64_t cur = expected;
+    if (!engine->ctrl.stream_state.compare_exchange_strong(cur, expected | dictate_engine_c::kActiveProducerBit,
+                                                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return 0;
+    }
+    const size_t kept = engine->audio_ring.push_sanitized(pcm, count);
+    if (kept < count) {
+        engine->telemetry.stream_dropped_samples.fetch_add(uint64_t(count - kept), std::memory_order_relaxed);
+    }
+    if (kept > 0) {
+        if (rms >= 0.f && detail::is_finite_f32(rms) && kept == count) {
+            engine->telemetry.latest_rms.store(rms, std::memory_order_relaxed);
+        } else {
+            engine->telemetry.latest_rms.store(detail::rms_unit_f32(pcm, kept), std::memory_order_relaxed);
+        }
+    }
+    engine->ctrl.stream_state.fetch_and(~dictate_engine_c::kActiveProducerBit, std::memory_order_release);
+    return kept;
 }
 
 size_t dictate_engine_push_audio_checked(dictate_engine_c *engine, const float *samples, size_t count,
                                          float precomputed_rms) DICTATE_NONBLOCKING {
     if (!engine || !samples || count == 0)
         return 0;
-    if ((engine->ctrl.stream_state.load(std::memory_order_acquire) & dictate_engine_c::kStreamingBit) == 0u)
-        return 0;
-    const uint64_t prev = engine->ctrl.stream_state.fetch_add(1u, std::memory_order_acq_rel);
-    if ((prev & dictate_engine_c::kStreamingBit) == 0u) {
-        engine->ctrl.stream_state.fetch_sub(1u, std::memory_order_release);
+    const uint64_t st = engine->ctrl.stream_state.load(std::memory_order_acquire);
+    if ((st & dictate_engine_c::kAcceptingBit) == 0u ||
+        (st & (dictate_engine_c::kActiveProducerBit | dictate_engine_c::kCloseRequestedBit)) != 0u) {
         return 0;
     }
-    const size_t kept = engine->audio_ring.push_sanitized(samples, count);
-    if (kept < count) {
-        engine->telemetry.stream_dropped_samples.fetch_add(uint64_t(count - kept), std::memory_order_relaxed);
-    }
-    if (kept > 0) {
-        if (precomputed_rms >= 0.f && detail::is_finite_f32(precomputed_rms) && kept == count) {
-            engine->telemetry.latest_rms.store(precomputed_rms, std::memory_order_relaxed);
-        } else {
-            engine->telemetry.latest_rms.store(detail::rms_unit_f32(samples, kept),
-                                               std::memory_order_relaxed);
-        }
-    }
-    engine->ctrl.stream_state.fetch_sub(1u, std::memory_order_release);
-    return kept;
+    return dictate_engine_push_for_stream(engine, dictate_engine_c::extract_gen(st), samples, count, precomputed_rms);
 }
 
 void dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, size_t count,
                                float precomputed_rms) DICTATE_NONBLOCKING {
     (void)dictate_engine_push_audio_checked(engine, samples, count, precomputed_rms);
+}
+
+dictate_status_c dictate_engine_close_input(dictate_engine_c *engine, uint64_t stream_id) {
+    if (!engine)
+        return DICTATE_INVALID;
+    if (stream_id == 0u || stream_id > dictate_engine_c::kMaxStreamGen)
+        return DICTATE_STALE;
+    uint64_t cur = engine->ctrl.stream_state.load(std::memory_order_acquire);
+    for (;;) {
+        if (dictate_engine_c::extract_gen(cur) != stream_id ||
+            (cur & (dictate_engine_c::kAcceptingBit | dictate_engine_c::kCloseRequestedBit)) == 0u) {
+            return DICTATE_STALE;
+        }
+        const uint64_t next = (cur & ~dictate_engine_c::kAcceptingBit) | dictate_engine_c::kCloseRequestedBit;
+        if (cur == next) {
+            return (cur & dictate_engine_c::kActiveProducerBit) != 0u ? DICTATE_BUSY : DICTATE_OK;
+        }
+        if (engine->ctrl.stream_state.compare_exchange_strong(cur, next, std::memory_order_acq_rel,
+                                                              std::memory_order_acquire)) {
+            return (next & dictate_engine_c::kActiveProducerBit) != 0u ? DICTATE_BUSY : DICTATE_OK;
+        }
+    }
+}
+
+dictate_status_c dictate_engine_poll_credited(dictate_engine_c *engine, uint64_t stream_id,
+                                              dictate_poll_gate_c *gate, dictate_poll_snapshot_c *out) {
+    if (out)
+        *out = {};
+    if (!engine || !gate || !out)
+        return DICTATE_INVALID;
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired()) {
+        engine->write_error_snapshot(*out, /*finished=*/false, /*use_reset_epoch=*/true,
+                                     "Engine is busy trimming scratch memory.");
+        return DICTATE_BUSY;
+    }
+    const uint64_t initial_st = engine->ctrl.stream_state.load(std::memory_order_acquire);
+    if (stream_id == 0u || stream_id > dictate_engine_c::kMaxStreamGen ||
+        dictate_engine_c::extract_gen(initial_st) != stream_id ||
+        (initial_st & (dictate_engine_c::kAcceptingBit | dictate_engine_c::kCloseRequestedBit)) == 0u) {
+        engine->write_error_snapshot(*out, /*finished=*/false, /*use_reset_epoch=*/true,
+                                     "Stream binding is stale.");
+        return DICTATE_STALE;
+    }
+    try {
+        // Consume credits once before reading write_cursor (acquire synchronizes with producer push -> gate arrive).
+        const size_t consumed = dictate_consume_pending_samples(gate, nullptr);
+        const uint64_t write_cur = static_cast<uint64_t>(engine->audio_ring.write_cursor());
+        engine->advance_credited_cursor(uint64_t(consumed), write_cur);
+
+        constexpr int kMaxDrainRetries = 4;
+        for (int attempt = 0; attempt < kMaxDrainRetries; ++attempt) {
+            engine->apply_pending_segment_reset(/*allow_while_stopping=*/true);
+            const uint64_t cur_st = engine->ctrl.stream_state.load(std::memory_order_acquire);
+            if (dictate_engine_c::extract_gen(cur_st) != stream_id ||
+                (cur_st & (dictate_engine_c::kAcceptingBit | dictate_engine_c::kCloseRequestedBit)) == 0u) {
+                engine->write_error_snapshot(*out, /*finished=*/false, /*use_reset_epoch=*/true,
+                                             "Stream binding is stale.");
+                return DICTATE_STALE;
+            }
+            const SegmentResetState rs = engine->ctrl.reset_state.load(std::memory_order_acquire);
+            if (rs.epoch > engine->active_segment_epoch)
+                continue;
+            (void)engine->audio_ring.drain_up_to(engine->audio, static_cast<size_t>(engine->credited_cursor));
+            if (engine->ctrl.reset_state.load(std::memory_order_acquire).epoch > engine->active_segment_epoch) {
+                engine->apply_pending_segment_reset(/*allow_while_stopping=*/true);
+                continue;
+            }
+            break;
+        }
+        if (!engine->model || !engine->model->transcriber) {
+            const double audio_sec = double(engine->audio.end()) / double(audio::sample_rate);
+            engine->fill_snapshot(*out, /*finished=*/true, /*ran_inference=*/false, 0.f, audio_sec,
+                                  "No model loaded.");
+            return DICTATE_NOT_LOADED;
+        }
+        engine->run_poll_step(*out);
+        return DICTATE_OK;
+    } catch (const std::exception &e) {
+        engine->write_error_snapshot(*out, /*finished=*/false, /*use_reset_epoch=*/false, e.what());
+        return DICTATE_FAILED;
+    } catch (...) {
+        engine->write_error_snapshot(*out, /*finished=*/false, /*use_reset_epoch=*/false,
+                                     "Internal error polling credited stream.");
+        return DICTATE_FAILED;
+    }
 }
 
 void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot) {
@@ -914,41 +1158,23 @@ void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_
             engine->fill_snapshot(*out_snapshot, /*finished=*/true, /*ran_inference=*/false, 0.f, audio_sec, {});
             return;
         }
-        engine->audio.discard_before(engine->stream.offset());
-        const SampleWindow::AudioView view = engine->audio.view_from(engine->stream.offset());
-        const float rms = engine->telemetry.latest_rms.load(std::memory_order_relaxed);
-        try {
-            bool ran = false;
-            // plan_tick() only populates step.settled on utterance-pause settle(), which returns Action::skip
-            // immediately without mutating stream.last_hypothesis(), so zero per-tick vector<Word> copy is needed.
-            const auto step =
-                engine->stream.step(view.data, view.size, [engine, &ran](const float *samples, size_t n, LiveStream::Pass) {
-                    return engine->transcribe_pass(samples, n, ran);
-                });
-            engine->audio.discard_before(engine->stream.offset());
-            if (!step.settled.empty())
-                engine->append_committed(step.settled, engine->stream.last_hypothesis());
-            if (!step.typed.empty()) {
-                const auto &src = step.words.empty() ? engine->stream.last_hypothesis() : step.words;
-                engine->append_committed(step.typed, src, step.typed_word_begin, step.typed_word_end);
-            }
-            engine->fill_snapshot(*out_snapshot, /*finished=*/false, ran, rms, audio_sec, {});
-        } catch (const std::exception &e) {
-            engine->fill_snapshot(*out_snapshot, /*finished=*/false, false, rms, audio_sec, e.what());
-        } catch (...) {
-            engine->fill_snapshot(*out_snapshot, /*finished=*/false, false, rms, audio_sec,
-                                  "Unknown error polling stream.");
-        }
+        engine->run_poll_step(*out_snapshot);
     });
 }
 
 void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot) {
     run_snapshot_op(engine, out_snapshot, /*finished_on_error=*/true, "Internal error stopping stream.", [&] {
-        const bool was_streaming = engine->stop_and_quiesce_producers();
+        const auto q = engine->stop_and_quiesce_producers();
+        if (!q.quiescent) {
+            engine->write_error_snapshot(*out_snapshot, /*finished=*/false, /*use_reset_epoch=*/true,
+                                         "Stream producer is still active.");
+            return;
+        }
         engine->telemetry.latest_rms.store(0.f, std::memory_order_relaxed);
-        if (was_streaming)
+        if (q.was_open)
             (void)engine->audio_ring.drain(engine->audio);
-        engine->apply_pending_segment_reset(/*allow_while_stopping=*/was_streaming);
+        engine->apply_pending_segment_reset(/*allow_while_stopping=*/q.was_open);
+        engine->clear_closed_binding();
         const double audio_sec = double(engine->audio.end()) / double(audio::sample_rate);
         const size_t offset_before = engine->stream.offset();
         // Read directly from view_from(offset_before) during finish_with() to avoid take_from()'s up-to-512 KiB
@@ -1024,9 +1250,10 @@ void dictate_engine_abort_stream(dictate_engine_c *engine) {
     if (!op_guard.acquired())
         return;
     try {
-        engine->reset_session();
+        (void)engine->reset_session();
     } catch (...) {
-        (void)engine->stop_and_quiesce_producers();
+        if (engine->stop_and_quiesce_producers().quiescent)
+            engine->clear_closed_binding();
     }
 }
 
@@ -1247,7 +1474,31 @@ namespace dictate::detail {
 
 ::dictate_engine_c *create_test_engine_at_cursor(size_t initial_cursor) {
     auto e = std::make_unique<::dictate_engine_c>(initial_cursor);
-    e->reset_session();
+    (void)e->reset_session();
     return e.release();
+}
+
+void test_set_engine_stream_gen(::dictate_engine_c *e, uint64_t gen) {
+    if (!e)
+        return;
+    e->ctrl.stream_state.store((gen & ::dictate_engine_c::kMaxStreamGen) << ::dictate_engine_c::kGenShift,
+                               std::memory_order_release);
+}
+
+uint64_t test_max_stream_gen() { return ::dictate_engine_c::kMaxStreamGen; }
+
+bool test_try_acquire_producer(::dictate_engine_c *e, uint64_t stream_id) {
+    if (!e || stream_id == 0u || stream_id > ::dictate_engine_c::kMaxStreamGen)
+        return false;
+    const uint64_t expected = (stream_id << ::dictate_engine_c::kGenShift) | ::dictate_engine_c::kAcceptingBit;
+    uint64_t cur = expected;
+    return e->ctrl.stream_state.compare_exchange_strong(cur, expected | ::dictate_engine_c::kActiveProducerBit,
+                                                        std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+void test_release_producer(::dictate_engine_c *e) {
+    if (!e)
+        return;
+    e->ctrl.stream_state.fetch_and(~::dictate_engine_c::kActiveProducerBit, std::memory_order_release);
 }
 } // namespace dictate::detail

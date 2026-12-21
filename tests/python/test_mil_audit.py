@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
-import cohere_coreml
+from ane_weights.cohere import exporter as cohere_coreml
 from ane_weights.cohere import pipeline as cohere_pipeline
 from ane_weights.cohere.spec import COHERE_SUPPORTED_LANGUAGES
 from ane_weights.mil_audit import audit_coreml_bundle_mil, parse_mil_functions
@@ -237,12 +237,17 @@ def test_export_cohere_bundle_rejects_bad_multifunction_and_duplicate_buckets(tm
                 multifunction=mf,
             )
 
-    script = Path(__file__).resolve().parents[2] / "export" / "cohere_coreml.py"
+    import os
+
+    sub_env = dict(os.environ)
+    py_root = str(Path(__file__).resolve().parents[2] / "python")
+    sub_env["PYTHONPATH"] = f"{py_root}{os.pathsep}{sub_env['PYTHONPATH']}" if sub_env.get("PYTHONPATH") else py_root
     for cli_buckets in ("112", "112,112"):
         proc = subprocess.run(
             [
                 sys.executable,
-                str(script),
+                "-m",
+                "ane_weights.cohere.exporter",
                 "--model",
                 str(tmp_path),
                 "--multifunction",
@@ -252,6 +257,7 @@ def test_export_cohere_bundle_rejects_bad_multifunction_and_duplicate_buckets(tm
             capture_output=True,
             text=True,
             check=False,
+            env=sub_env,
         )
         assert proc.returncode != 0
 

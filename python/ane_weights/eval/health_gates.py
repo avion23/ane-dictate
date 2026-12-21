@@ -489,9 +489,9 @@ def add_health_gates_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument(
         "--model",
         default=None,
-        help="Model directory (default: cohere for cohere-* backends, parakeet otherwise)",
+        help="Model directory (default: cohere)",
     )
-    ap.add_argument("--backend", default="cohere-coreml", choices=("cohere-coreml", "cohere-cpu", "parakeet-coreml"))
+    ap.add_argument("--backend", default="cohere-coreml", choices=("cohere-coreml", "cohere-cpu"))
     ap.add_argument("--precision", default="q4", choices=("q4", "q8"))
     ap.add_argument(
         "--audit-mil",
@@ -506,7 +506,7 @@ def run_health_gates_args(args: argparse.Namespace) -> int:
     resolved_model = (
         Path(args.model).expanduser().resolve()
         if args.model
-        else default_model_dir("cohere" if str(args.backend).startswith("cohere") else "parakeet")
+        else default_model_dir("cohere")
     )
     verdict = run_live_health_gates(
         eval_stream_bin=Path(args.eval_stream).expanduser().resolve(),

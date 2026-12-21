@@ -1,6 +1,7 @@
-#include "asr/cohere/cohere_coreml.hpp"
+#include "asr/coreml_backend.hpp"
 #include "asr/cohere/cohere_cpu.hpp"
 #include "asr/cohere/cohere_internal.hpp"
+#include "asr/cohere/cohere_kernels.hpp"
 #include "asr/cohere/e5rt_cache.hpp"
 #include "asr/long_audio.hpp"
 #include "core/audio_io.hpp"
@@ -674,7 +675,7 @@ void test_decoder_bounds_rep_cjk_nan_and_validation() {
         }
         std::string err;
         try {
-            (void)dictate::make_cohere_coreml_transcriber(root.string(), dictate::Precision::q4);
+            (void)dictate::make_coreml_transcriber(root.string(), dictate::Precision::q4);
         } catch (const std::runtime_error &e) {
             err = e.what();
         }
@@ -688,7 +689,7 @@ void test_decoder_bounds_rep_cjk_nan_and_validation() {
         }
         err.clear();
         try {
-            (void)dictate::make_cohere_coreml_transcriber(root.string(), dictate::Precision::q4);
+            (void)dictate::make_coreml_transcriber(root.string(), dictate::Precision::q4);
         } catch (const std::runtime_error &e) {
             err = e.what();
         }
@@ -703,7 +704,7 @@ void test_decoder_bounds_rep_cjk_nan_and_validation() {
         }
         err.clear();
         try {
-            (void)dictate::make_cohere_coreml_transcriber(root.string(), dictate::Precision::q4);
+            (void)dictate::make_coreml_transcriber(root.string(), dictate::Precision::q4);
         } catch (const std::runtime_error &e) {
             err = e.what();
         }
@@ -1502,7 +1503,7 @@ void test_real_cohere_if_installed() {
     if (!fs::is_regular_file(wav))
         return;
 
-    auto tr = dictate::make_cohere_coreml_transcriber(bundle.string(), dictate::Precision::q4);
+    auto tr = dictate::make_coreml_transcriber(bundle.string(), dictate::Precision::q4);
     const auto samples = dictate::read_wav(wav.string());
     const auto words = tr->words(samples, dictate::Language::en);
     check(!words.empty(), "Cohere 2.0B transcribed non-empty words on sample_en.wav");
@@ -3451,7 +3452,52 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
         check(fs::is_regular_file(heal_vault / "unrelated.txt"),
               "e5rt: purge preserves non-E5 files in shared vault parent");
 
-        // 7b. VaultFileLease preserves .e5vault.lock inode across purge and stamp-gates stale async snapshots.
+        // 7b. Blueprint B3 pure policy matrix (e5rt::decide).
+        {
+            const uint64_t req = 500ULL << 20;
+            check(e5rt::decide(e5rt::Observation{3, 3, 0, req, true, true, false, false}) == e5rt::Action::use_warm,
+                  "e5rt::decide: coherent matching warm cache uses warm even with 0 free cold bytes");
+            check(e5rt::decide(e5rt::Observation{3, 3, req, req, false, true, true, false}) == e5rt::Action::restore,
+                  "e5rt::decide: missing/stale stamp with verified vault restores");
+            check(e5rt::decide(e5rt::Observation{2, 3, 0, req, true, true, true, false}) == e5rt::Action::restore,
+                  "e5rt::decide: entries < required with verified vault restores");
+            check(e5rt::decide(e5rt::Observation{3, 3, req, req, true, false, true, false}) == e5rt::Action::restore,
+                  "e5rt::decide: incoherent cache with verified vault restores");
+            check(e5rt::decide(e5rt::Observation{3, 3, req, req, false, true, false, false}) ==
+                      e5rt::Action::compile_cold,
+                  "e5rt::decide: stale stamp without verified vault compiles cold at threshold");
+            check(e5rt::decide(e5rt::Observation{3, 3, UINT64_MAX, req, false, true, false, false}) ==
+                      e5rt::Action::compile_cold,
+                  "e5rt::decide: unknown free bytes allows cold compile");
+            check(e5rt::decide(e5rt::Observation{3, 3, req - 1, req, false, true, false, false}) ==
+                      e5rt::Action::refuse,
+                  "e5rt::decide: insufficient free bytes refuses cold compile");
+            check(e5rt::decide(e5rt::Observation{0, 3, req, req, false, false, false, true}) ==
+                      e5rt::Action::compile_cold,
+                  "e5rt::decide: already_retried allows single cold compile when space suffices");
+            check(e5rt::decide(e5rt::Observation{0, 3, req - 1, req, false, false, false, true}) ==
+                      e5rt::Action::refuse,
+                  "e5rt::decide: already_retried refuses cold compile below threshold");
+            check(e5rt::decide(e5rt::Observation{3, 3, req, req, true, true, false, true}) ==
+                      e5rt::Action::compile_cold,
+                  "e5rt::decide: already_retried never loops use_warm");
+            check(e5rt::decide(e5rt::Observation{2, 3, req, req, false, false, true, true}) ==
+                      e5rt::Action::compile_cold,
+                  "e5rt::decide: already_retried never loops restore");
+            check(e5rt::decide(e5rt::Observation{0, 0, req, req, true, true, false, false}) ==
+                      e5rt::Action::compile_cold,
+                  "e5rt::decide: zero required entries never returns use_warm");
+            check(e5rt::should_retry_cold_after_failure(true, false, true),
+                  "e5rt::should_retry_cold_after_failure: allows single cold retry with prior artifacts");
+            check(!e5rt::should_retry_cold_after_failure(true, true, true),
+                  "e5rt::should_retry_cold_after_failure: denies second cold retry");
+            check(!e5rt::should_retry_cold_after_failure(true, false, false),
+                  "e5rt::should_retry_cold_after_failure: denies retry without prior artifacts");
+            check(!e5rt::should_retry_cold_after_failure(false, false, true),
+                  "e5rt::should_retry_cold_after_failure: denies retry when self-heal disabled");
+        }
+
+        // 7c. Zero-file-lease stamped snapshot semantics: returns false on purged stamp or empty/incoherent source.
         const std::string h1 = std::string(40, '1');
         const std::string h2 = std::string(40, '2');
         write_bytes(heal_os / h1 / "H15.bundle" / "H15.e5", std::string(64, 'E'));
@@ -3460,41 +3506,136 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
         e5rt::write_warm_stamp(stamp_a, "fp_stamp_a");
         check(e5rt::snapshot_e5_cache_to_vault_if_stamped(heal_os, heal_vault, "24C69", stamp_a, "fp_stamp_a"),
               "e5rt: stamped snapshot copies coherent E5 cache into vault");
-        const fs::path lock_path = heal_vault / std::string(e5rt::kVaultLeaseFileName);
-        struct stat lock_ino_before {};
-        check(::stat(lock_path.c_str(), &lock_ino_before) == 0, "e5rt: VaultFileLease creates .e5vault.lock");
-        {
-            e5rt::VaultFileLease lease(heal_vault);
-            check(lease.acquired(), "e5rt: VaultFileLease acquires LOCK_EX");
-            (void)e5rt::purge_e5_cache_vault_and_stamps(heal_os, heal_vault, "24C69");
-        }
-        struct stat lock_ino_after {};
-        check(::stat(lock_path.c_str(), &lock_ino_after) == 0 && lock_ino_after.st_ino == lock_ino_before.st_ino,
-              "e5rt: purge_e5_cache_vault_and_stamps preserves .e5vault.lock inode");
+        const fs::path empty_os = root / "empty_os_for_snap";
+        fs::create_directories(empty_os);
+        check(!e5rt::snapshot_e5_cache_to_vault_if_stamped(empty_os, heal_vault, "24C69", stamp_a, "fp_stamp_a"),
+              "e5rt: stamped snapshot returns false when source cache is empty/incoherent");
+        (void)e5rt::purge_e5_cache_vault_and_stamps(heal_os, heal_vault, "24C69");
         check(!e5rt::has_any_e5_cache_or_vault_artifacts(heal_os, heal_vault, "24C69"),
-              "e5rt: .e5vault.lock does not count as a prior E5 artifact");
+              "e5rt: zero artifacts remain after purge");
         write_bytes(heal_os / h1 / "H15.bundle" / "H15.e5", std::string(64, 'E'));
         write_bytes(heal_os / h2 / "model.milhash", h1 + "\n");
         check(!e5rt::snapshot_e5_cache_to_vault_if_stamped(heal_os, heal_vault, "24C69", stamp_a, "fp_stamp_a"),
-              "e5rt: stale async snapshot aborts in O(1) after self-heal purge removed its warm stamp");
+              "e5rt: stale async snapshot aborts after self-heal purge removed its warm stamp");
         check(!fs::exists(heal_vault / "24C69"),
               "e5rt: aborted stale snapshot leaves purged vault untouched");
 
-        // 7c. Separate lock_dir keeps .e5vault.lock out of shared App Group vault_root (0xdead10cc prevention).
-        const fs::path sep_vault = root / "sep_vault";
-        const fs::path sep_lock_dir = root / "sep_private_lock";
-        fs::create_directories(sep_vault);
-        const fs::path sep_stamp = e5rt::warm_stamp_path(sep_vault, "fp_stamp_sep");
-        e5rt::write_warm_stamp(sep_stamp, "fp_stamp_sep");
-        check(e5rt::snapshot_e5_cache_to_vault_if_stamped(heal_os, sep_vault, "24C69", sep_stamp, "fp_stamp_sep",
-                                                           e5rt::kDefaultMaxE5Entries, sep_lock_dir),
-              "e5rt: stamped snapshot with separate lock_dir succeeds");
-        check(fs::exists(sep_lock_dir / std::string(e5rt::kVaultLeaseFileName)),
-              "e5rt: separate lock_dir holds .e5vault.lock");
-        check(!fs::exists(sep_vault / std::string(e5rt::kVaultLeaseFileName)),
-              "e5rt: shared vault_root contains no .e5vault.lock file");
-        check(fs::is_regular_file(sep_vault / "24C69" / h1 / "H15.bundle" / "H15.e5"),
-              "e5rt: separate lock_dir snapshot still copies .e5 descriptor into vault_root");
+        // 7d. Immutable generation publish_snapshot: monotonicity, stale fingerprint rejection,
+        //     failed copy preserving previous snapshot, concurrent staging integrity, and zero .lock files.
+        const fs::path pub_src1 = root / "pub_src_g1";
+        const fs::path pub_src2 = root / "pub_src_g2";
+        const fs::path pub_bad = root / "pub_src_bad";
+        const fs::path pub_vault = root / "pub_vault";
+        write_bytes(pub_src1 / h1 / "H15.bundle" / "H15.e5", std::string(64, '1'));
+        write_bytes(pub_src1 / h2 / "model.milhash", h1 + "\n");
+        write_bytes(pub_src2 / h1 / "H15.bundle" / "H15.e5", std::string(64, '2'));
+        write_bytes(pub_src2 / h2 / "model.milhash", h1 + "\n");
+
+        const e5rt::SnapshotKey key_g1{"24C69", "bin_v1", "fp_v1", 1};
+        const e5rt::SnapshotKey key_g0{"24C69", "bin_v1", "fp_v0", 0};
+        const e5rt::SnapshotKey key_g2{"24C69", "bin_v2", "fp_v2", 2};
+        check(e5rt::publish_snapshot(pub_src1, pub_vault, key_g1) == e5rt::SnapshotResult::published,
+              "e5rt: publish_snapshot publishes initial generation 1");
+        const auto m1 = e5rt::read_snapshot_manifest(pub_vault / "24C69");
+        check(m1.has_value() && m1->os_build == "24C69" && m1->binary_id == "bin_v1" && m1->fingerprint == "fp_v1" &&
+                  m1->generation == 1,
+              "e5rt: read_snapshot_manifest roundtrips exact generation 1 key");
+
+        check(e5rt::publish_snapshot(pub_src2, pub_vault, key_g1) == e5rt::SnapshotResult::superseded,
+              "e5rt: publish_snapshot rejects equal generation as superseded");
+        check(e5rt::publish_snapshot(pub_src2, pub_vault, key_g0) == e5rt::SnapshotResult::superseded,
+              "e5rt: publish_snapshot rejects older generation as superseded");
+        const auto m1_after = e5rt::read_snapshot_manifest(pub_vault / "24C69");
+        check(m1_after.has_value() && m1_after->fingerprint == "fp_v1" && m1_after->generation == 1,
+              "e5rt: superseded publishes leave generation 1 intact");
+
+        // Stale binary fingerprint rejection: manifest binary_id/fingerprint differs from current build.
+        const bool vault_matches_v2 = m1_after.has_value() && m1_after->binary_id == "bin_v2" &&
+                                      m1_after->fingerprint == "fp_v2";
+        check(!vault_matches_v2, "e5rt: stale binary_id/fingerprint in vault manifest is rejected");
+        check(e5rt::decide(e5rt::Observation{0, 3, 500ULL << 20, 500ULL << 20, false, false, vault_matches_v2,
+                                             false}) == e5rt::Action::compile_cold,
+              "e5rt: rejected stale vault fingerprint forces compile_cold instead of restore");
+
+        check(e5rt::publish_snapshot(pub_src2, pub_vault, key_g2) == e5rt::SnapshotResult::published,
+              "e5rt: publish_snapshot publishes newer generation 2");
+        const auto m2 = e5rt::read_snapshot_manifest(pub_vault / "24C69");
+        check(m2.has_value() && m2->binary_id == "bin_v2" && m2->fingerprint == "fp_v2" && m2->generation == 2,
+              "e5rt: generation 2 manifest atomically replaces generation 1");
+
+        // Invalid keys fail loudly with io_error without touching destination.
+        check(e5rt::publish_snapshot(pub_src1, pub_vault, e5rt::SnapshotKey{"../escape", "b", "fp", 9}) ==
+                  e5rt::SnapshotResult::io_error,
+              "e5rt: publish_snapshot rejects path-traversal os_build");
+        check(e5rt::publish_snapshot(pub_src1, pub_vault, e5rt::SnapshotKey{"24C69", "b\ninj", "fp", 9}) ==
+                  e5rt::SnapshotResult::io_error,
+              "e5rt: publish_snapshot rejects newline injection in binary_id");
+        check(e5rt::publish_snapshot(pub_src1, pub_vault, e5rt::SnapshotKey{"24C69", "b", "", 9}) ==
+                  e5rt::SnapshotResult::io_error,
+              "e5rt: publish_snapshot rejects empty fingerprint");
+
+        // Interrupted/failed copy (unreadable source file) returns io_error and preserves generation 2 intact.
+        const fs::path bad_e5 = pub_bad / h1 / "H15.bundle" / "H15.e5";
+        write_bytes(bad_e5, std::string(64, 'X'));
+        ::chmod(bad_e5.c_str(), 0000);
+        const e5rt::SnapshotKey key_g3{"24C69", "bin_v3", "fp_v3", 3};
+        const auto bad_res = e5rt::publish_snapshot(pub_bad, pub_vault, key_g3);
+        ::chmod(bad_e5.c_str(), 0644);
+        check(bad_res == e5rt::SnapshotResult::io_error,
+              "e5rt: failed copy returns SnapshotResult::io_error");
+        const auto m2_intact = e5rt::read_snapshot_manifest(pub_vault / "24C69");
+        check(m2_intact.has_value() && m2_intact->generation == 2 && m2_intact->fingerprint == "fp_v2",
+              "e5rt: failed copy leaves previous generation 2 manifest completely intact");
+        check(fs::is_regular_file(pub_vault / "24C69" / h1 / "H15.bundle" / "H15.e5") &&
+                  fs::file_size(pub_vault / "24C69" / h1 / "H15.bundle" / "H15.e5") == 64,
+              "e5rt: failed copy leaves previous generation 2 bundle completely intact");
+        std::ifstream verify_g2(pub_vault / "24C69" / h1 / "H15.bundle" / "H15.e5", std::ios::binary);
+        std::string g2_bytes((std::istreambuf_iterator<char>(verify_g2)), std::istreambuf_iterator<char>());
+        check(g2_bytes == std::string(64, '2'),
+              "e5rt: failed copy preserves exact byte contents of previous snapshot");
+
+        // Failed atomic_copy_dir_tree also never unlinks existing destination directory.
+        const fs::path dst_keep = root / "dst_keep_bundle";
+        write_bytes(dst_keep / "H15.e5", std::string(32, 'K'));
+        check(!e5rt::atomic_copy_dir_tree(root / "missing_src_bundle", dst_keep),
+              "e5rt: atomic_copy_dir_tree fails on missing source");
+        check(fs::is_regular_file(dst_keep / "H15.e5") && fs::file_size(dst_keep / "H15.e5") == 32,
+              "e5rt: failed atomic_copy_dir_tree leaves existing destination intact");
+
+        // Concurrent staging against the same vault root: unique per-attempt staging dirs, zero leftovers,
+        // and the published snapshot is always a complete, self-consistent generation.
+        std::array<e5rt::SnapshotResult, 4> pub_results{};
+        std::vector<std::thread> pub_workers;
+        for (size_t t = 0; t < pub_results.size(); ++t) {
+            pub_workers.emplace_back([&, t] {
+                const e5rt::SnapshotKey k{"24C69", "bin_c", "fp_c" + std::to_string(t),
+                                          static_cast<uint64_t>(10 + t)};
+                pub_results[t] = e5rt::publish_snapshot(pub_src2, pub_vault, k);
+            });
+        }
+        for (auto &w : pub_workers)
+            w.join();
+        check(std::any_of(pub_results.begin(), pub_results.end(),
+                          [](e5rt::SnapshotResult r) { return r == e5rt::SnapshotResult::published; }),
+              "e5rt: concurrent publish_snapshot has at least one published winner");
+        check(std::all_of(pub_results.begin(), pub_results.end(),
+                          [](e5rt::SnapshotResult r) { return r != e5rt::SnapshotResult::io_error; }),
+              "e5rt: concurrent publish_snapshot produces zero io_error failures");
+        const auto m_conc = e5rt::read_snapshot_manifest(pub_vault / "24C69");
+        check(m_conc.has_value() && m_conc->generation >= 10 &&
+                  fs::is_regular_file(pub_vault / "24C69" / h1 / "H15.bundle" / "H15.e5"),
+              "e5rt: concurrent publish_snapshot leaves complete self-consistent generation");
+        for (const auto &entry : fs::directory_iterator(pub_vault)) {
+            check(entry.path().filename().string().find(".snapshot_stage_") == std::string::npos,
+                  "e5rt: zero .snapshot_stage_ leftovers after failed and concurrent publishes");
+        }
+
+        // Verify zero .lock files anywhere under the test root.
+        for (const auto &entry : fs::recursive_directory_iterator(root)) {
+            const std::string fname = entry.path().filename().string();
+            check(fname != ".e5vault.lock" && !e5rt::has_nonempty_stem_ext(fname, ".lock"),
+                  "e5rt: zero .lock files created anywhere under test root");
+        }
     }
 
     fs::remove_all(root);

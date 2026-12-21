@@ -15,7 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 coreml = [
-    "coremltools>=9.0",
+    "coremltools>=9.0,<10.0",
     "scikit-learn>=1.3",
 ]
 # `ane-weights eval corpus` reads Hugging Face Parquet shards.
@@ -39,7 +39,7 @@ packages = ["python/ane_weights"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
-pythonpath = ["python", "export"]
+pythonpath = ["python"]
 
 [tool.ruff]
 line-length = 120

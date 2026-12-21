@@ -375,7 +375,7 @@ def test_bench_rejects_nan_timings_standalone(monkeypatch: pytest.MonkeyPatch, t
         },
     )
     with pytest.raises(SystemExit, match="non-finite"):
-        bench.main(["--binary", str(fake_bin)])
+        bench.main(["--mode", "daemon", "--binary", str(fake_bin)])
 
     # parse_timings -> bench_one also rejects nan/inf directly from daemon log output.
     monkeypatch.undo()

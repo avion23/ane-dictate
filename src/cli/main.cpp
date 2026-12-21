@@ -1,4 +1,5 @@
 #include "asr/bundle_manifest.hpp"
+#include "asr/coreml_backend.hpp"
 #include "asr/long_audio.hpp"
 #include "asr/transcriber.hpp"
 #include "cli/batch.hpp"

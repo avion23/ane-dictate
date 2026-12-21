@@ -3078,6 +3078,115 @@ int main() {
                "genuine repeat: disjoint consecutive identical word across anchor drift is preserved");
     }
 
+    {
+        // Underestimated final-word end_sample + premature Phase::paused settlement regression:
+        // "probably" has onset-derived span [960 ms, 1120 ms] while contiguous speech actually runs to 1540 ms,
+        // followed by a 500 ms pause (< 900 ms utterance_pause) and resumed speech at 2040 ms.
+        // LiveStream must extend end_sample to the contiguous voiced end (~1540 ms), must NOT bridge across the
+        // 500 ms pause into resumed speech, and must NOT settle '.' before 900 ms of actual post-word silence.
+        const size_t sr = stream_rate;
+        std::vector<float> audio(sr * 35 / 10, 0.f);
+        // Word 1 ("I think we should probably") spans [200, 1540] ms with a 60 ms internal stop dip at [1240, 1300] ms.
+        for (size_t i = sr * 20 / 100; i < sr * 154 / 100; ++i) {
+            if (i >= sr * 124 / 100 && i < sr * 130 / 100)
+                continue;
+            audio[i] = 0.16f * std::sin(2.0f * 3.1415926f * 360.0f * float(i) / float(sr));
+        }
+        // 500 ms pause [1540, 2040] ms, then resumed speech ("go") [2040, 2600] ms.
+        for (size_t i = sr * 204 / 100; i < sr * 260 / 100; ++i)
+            audio[i] = 0.16f * std::sin(2.0f * 3.1415926f * 420.0f * float(i) / float(sr));
+
+        const std::vector<Word> clause{
+            {"I", sr * 20 / 100, sr * 48 / 100, 0.96f, 0.9f},
+            {"probably.", sr * 96 / 100, sr * 112 / 100, 0.96f, 0.9f},
+        };
+        LiveStream ls;
+        std::string settled;
+        const size_t t_end = sr * 154 / 100;
+        // At 1540 ms and 1880 ms (340 ms into pause): still active/word-pause; after 2 ticks commit "probably" open.
+        (void)ls.plan_tick(audio.data(), t_end, settled);
+        (void)ls.apply_words(audio.data(), t_end, clause, 1);
+        const size_t p_open = sr * 190 / 100; // 360 ms real silence after 1540 ms (780 ms past stale 1120 ms!)
+        auto plan = ls.plan_tick(audio.data(), p_open, settled);
+        expect(ls.apply_words(audio.data(), p_open, clause, plan.hold_words), "I probably",
+               "extended end_sample: commits clause without '.' at 360 ms word pause");
+        expect(ls.phase() == LiveStream::Phase::paused && ls.agreement().open_tail ? "paused_open" : "other",
+               "paused_open", "extended end_sample: enters Phase::paused with open_tail");
+        // Verify last_words_.back().end_sample was extended to ~1540 ms and did NOT bridge past 1540 ms.
+        const size_t ext_end = ls.last_hypothesis().back().end_sample;
+        expect(ext_end >= sr * 150 / 100 && ext_end <= sr * 158 / 100 ? "exact" : "bad", "exact",
+               "extended end_sample: bridges 60 ms internal stop dip to 1540 ms acoustic end");
+
+        // At 2040 ms (500 ms real silence, >= 900 ms past stale 1120 ms!): MUST NOT settle '.' prematurely!
+        const size_t p_mid = sr * 204 / 100;
+        plan = ls.plan_tick(audio.data(), p_mid, settled);
+        expect(settled, "", "no premature settle: unheard_quiet bypass removed before 900 ms real pause");
+        expect(ls.phase() == LiveStream::Phase::paused && ls.agreement().open_tail ? "paused_open" : "other",
+               "paused_open", "no premature settle: stays paused with open_tail at 500 ms real pause");
+
+        // Resumed speech at 2040..2600 ms must NOT allow extend_contiguous_word_end to jump across the 500 ms pause.
+        {
+            LiveStream ls_no_bridge;
+            std::string s2;
+            (void)ls_no_bridge.plan_tick(audio.data(), sr * 260 / 100, s2);
+            (void)ls_no_bridge.apply_words(audio.data(), sr * 260 / 100, clause, 1);
+            const size_t capped_end = ls_no_bridge.last_hypothesis().back().end_sample;
+            expect(capped_end >= sr * 150 / 100 && capped_end <= sr * 158 / 100 ? "no_bridge" : "bridged", "no_bridge",
+                   "extended end_sample: stops at >= 120 ms pause and never bridges into resumed speech");
+        }
+
+        // Continuation word without period cancels open_tail cleanly without emitting '.'.
+        const std::vector<Word> cont{
+            {"I", sr * 20 / 100, sr * 48 / 100, 0.96f, 0.9f},
+            {"probably", sr * 96 / 100, sr * 204 / 100, 0.96f, 0.9f},
+            {"go.", sr * 204 / 100, sr * 260 / 100, 0.96f, 0.9f},
+        };
+        std::string tail_out;
+        for (const size_t n : {sr * 230 / 100, sr * 246 / 100, sr * 260 / 100}) {
+            plan = ls.plan_tick(audio.data(), n, settled);
+            tail_out += settled;
+            if (plan.action == LiveStream::Action::run_words)
+                tail_out += ls.apply_words(audio.data(), n, cont, plan.hold_words);
+        }
+        tail_out += ls.finish_with(audio.data(), sr * 260 / 100, [&](const std::vector<float> &, LiveStream::Pass) {
+            return cont;
+        }).text();
+        expect(tail_out, " go.", "extended end_sample: continuation emits no spurious mid-sentence '.'");
+    }
+
+    {
+        // Code-switch stall-guard cut regression ("vegetables. vegetables." on pause_1050ms.wav):
+        // When committed.back() ("vegetables.") ends at stall_frontier and 2 consecutive active ticks stall with
+        // >1.5 s of speech beyond stall_frontier, the stall guard must cut at or past stall_frontier (never inside
+        // committed.back()'s audio span) so the evicted word is never re-transcribed and doubled.
+        const size_t sr = stream_rate;
+        std::vector<float> audio(sr * 5, 0.f);
+        // "vegetables." [0.30, 0.90] s, brief dip [0.90, 1.05] s, then resumed speech [1.05, 3.20] s.
+        for (size_t i = sr * 30 / 100; i < sr * 90 / 100; ++i)
+            audio[i] = 0.16f * std::sin(2.0f * 3.1415926f * 360.0f * float(i) / float(sr));
+        for (size_t i = sr * 105 / 100; i < sr * 320 / 100; ++i)
+            audio[i] = 0.16f * std::sin(2.0f * 3.1415926f * 420.0f * float(i) / float(sr));
+        const size_t veg_end = sr * 90 / 100;
+        const std::vector<Word> veg{
+            {"fresh", sr * 10 / 100, sr * 30 / 100, 0.96f, 0.9f},
+            {"vegetables.", sr * 30 / 100, veg_end, 0.96f, 0.9f},
+        };
+        LiveStream ls;
+        std::string out;
+        // Commit "fresh" + "vegetables" (open_tail, stall_frontier == veg_end) via 5 mature_tail_release ticks
+        // while speech stays active past veg_end.
+        for (const size_t n : {sr * 150 / 100, sr * 166 / 100, sr * 182 / 100, sr * 198 / 100, sr * 214 / 100})
+            out += ls.step(audio.data(), n, [&](const std::vector<float> &, LiveStream::Pass) { return veg; }).text();
+        expect(out, "fresh vegetables", "stall guard setup: committed 'fresh vegetables' with frontier at veg_end");
+        // Trigger stall guard with >1.5 s active energy beyond veg_end (900 ms + 1500 ms = 2400 ms) while still
+        // returning only `veg` on two consecutive active ticks.
+        for (const size_t n : {sr * 260 / 100, sr * 280 / 100})
+            out += ls.step(audio.data(), n, [&](const std::vector<float> &, LiveStream::Pass) { return veg; }).text();
+        expect(ls.offset() >= veg_end ? "at_or_past_frontier" : "inside_word", "at_or_past_frontier",
+               "stall guard: never cuts inside committed.back() audio span");
+        expect(out, "fresh vegetables", "stall guard: committed words emitted once without mid-word cut");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

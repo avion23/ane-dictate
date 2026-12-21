@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -187,10 +188,81 @@ void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, const std:
                                         bool reset_if_incomplete,
                                         size_t max_e5_entries = kDefaultMaxE5Entries);
 
-// Sanitizes os_dir to <= max_e5_entries coherent pairs and mirrors small (< 4 MiB per sub-bundle) compiled E5
-// descriptors and model.milhash indices into vault_os with preserved file mtimes.
-void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, const std::filesystem::path &vault_os,
-                                       size_t max_e5_entries = kDefaultMaxE5Entries);
+// Pure E5 cache policy (Blueprint B3): maps an immutable observation snapshot to a single bounded action.
+struct Observation {
+    std::size_t entries = 0;
+    std::size_t required = 0;
+    std::uint64_t available_bytes = 0;
+    std::uint64_t required_cold_bytes = 0;
+    bool stamp_matches = false;
+    bool coherent = false;
+    bool verified_vault = false;
+    bool already_retried = false;
+};
+
+enum class Action : std::uint8_t { use_warm, restore, compile_cold, refuse };
+
+constexpr Action decide(Observation obs) noexcept {
+    const bool has_warm = obs.required > 0 && obs.stamp_matches && obs.coherent && obs.entries >= obs.required;
+    if (has_warm && !obs.already_retried)
+        return Action::use_warm;
+    if (obs.verified_vault && !obs.already_retried)
+        return Action::restore;
+    const bool has_storage = (obs.available_bytes == std::numeric_limits<std::uint64_t>::max()) ||
+                             (obs.available_bytes >= obs.required_cold_bytes);
+    if (!has_storage)
+        return Action::refuse;
+    return Action::compile_cold;
+}
+
+static_assert(decide(Observation{3, 3, 0, 500, true, true, false, false}) == Action::use_warm);
+static_assert(decide(Observation{3, 3, 0, 500, false, true, true, false}) == Action::restore);
+static_assert(decide(Observation{2, 3, 0, 500, true, true, true, false}) == Action::restore);
+static_assert(decide(Observation{3, 3, 500, 500, false, true, false, false}) == Action::compile_cold);
+static_assert(decide(Observation{3, 3, 499, 500, false, true, false, false}) == Action::refuse);
+static_assert(decide(Observation{0, 3, 500, 500, false, false, false, true}) == Action::compile_cold);
+static_assert(decide(Observation{0, 3, 499, 500, false, false, false, true}) == Action::refuse);
+static_assert(decide(Observation{3, 3, 500, 500, true, true, false, true}) == Action::compile_cold);
+static_assert(decide(Observation{3, 3, 499, 500, true, true, false, true}) == Action::refuse);
+static_assert(decide(Observation{2, 3, 500, 500, false, false, true, true}) == Action::compile_cold);
+static_assert(decide(Observation{0, 0, 500, 500, true, true, false, false}) == Action::compile_cold);
+
+// Bounds self-healing cold retry to at most once when prior cache/vault artifacts existed.
+constexpr bool should_retry_cold_after_failure(bool allow_self_heal, bool already_retried, bool had_prior) noexcept {
+    return allow_self_heal && !already_retried && had_prior;
+}
+
+static_assert(should_retry_cold_after_failure(true, false, true));
+static_assert(!should_retry_cold_after_failure(false, false, true));
+static_assert(!should_retry_cold_after_failure(true, true, true));
+static_assert(!should_retry_cold_after_failure(true, false, false));
+
+enum class SnapshotResult : std::uint8_t { published, superseded, io_error };
+
+struct SnapshotKey {
+    std::string os_build;
+    std::string binary_id;
+    std::string fingerprint;
+    std::uint64_t generation = 0;
+};
+
+inline constexpr std::string_view kSnapshotManifestFileName = ".snapshot_manifest";
+
+// Reads and validates a published generation manifest inside vault_os (returns nullopt if missing or corrupt).
+std::optional<SnapshotKey> read_snapshot_manifest(const std::filesystem::path &vault_os);
+
+// Publishes an immutable verified E5 snapshot generation from source -> vault/key.os_build using a unique
+// per-attempt staging directory, file-size completeness verification, manifest fsync, and atomic same-volume
+// rename/RENAME_SWAP. Never unlinks an existing destination on copy or publish failure.
+SnapshotResult publish_snapshot(const std::filesystem::path &source,
+                                const std::filesystem::path &vault,
+                                const SnapshotKey &key);
+
+// Sanitizes os_dir to <= max_e5_entries coherent pairs and atomically mirrors small (< 4 MiB per sub-bundle)
+// compiled E5 descriptors and model.milhash indices into vault_os with preserved file mtimes.
+// Returns true iff a coherent non-empty snapshot was verified and atomically published.
+bool snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, const std::filesystem::path &vault_os,
+                                size_t max_e5_entries = kDefaultMaxE5Entries);
 
 // Container-UUID-invariant stage cache fingerprint: hashes OS build + optional MultiFunction entrypoint + optional
 // signed Mach-O LC_UUID (isolating warm stamps across re-signed/re-linked binaries whose CDHash changed) + canonical
@@ -260,29 +332,14 @@ uint64_t required_cold_e5_storage_bytes(const std::vector<std::filesystem::path>
 void verify_cold_e5_storage_or_throw(const std::vector<std::filesystem::path> &stage_paths, size_t compiled_e5,
                                             uint64_t avail_bytes);
 
-inline constexpr std::string_view kVaultLeaseFileName = ".e5vault.lock";
-
-// Advisory POSIX flock(2) file lease serializing vault/E5BundleCache restore, async post-load snapshot, and
-// self-healing purge across concurrent GCD tasks and extensions without process-local mutexes or globals.
-class VaultFileLease {
-    int fd_ = -1;
-
-  public:
-    explicit VaultFileLease(const std::filesystem::path &lock_dir) noexcept;
-    ~VaultFileLease() noexcept;
-    bool acquired() const noexcept { return fd_ >= 0; }
-    VaultFileLease(const VaultFileLease &) = delete;
-    VaultFileLease &operator=(const VaultFileLease &) = delete;
-};
-
-// Atomically snapshots os_dir -> vault_root/os_ver under VaultFileLease only if expected_stamp_file still matches
-// expected_stamp_fp (preventing a queued async post-load snapshot from resurrecting artifacts after a self-heal purge).
+// Atomically snapshots os_dir -> vault_root/os_ver only if expected_stamp_file still matches expected_stamp_fp
+// (preventing a stale post-load snapshot from resurrecting artifacts after a self-heal purge).
+// Returns true iff the stamp matched before and after publishing and the snapshot actually succeeded.
 bool snapshot_e5_cache_to_vault_if_stamped(const std::filesystem::path &os_dir,
-                                                  const std::filesystem::path &vault_root, std::string_view os_ver,
-                                                  const std::filesystem::path &expected_stamp_file,
-                                                  std::string_view expected_stamp_fp,
-                                                  size_t max_e5_entries = kDefaultMaxE5Entries,
-                                                  const std::filesystem::path &lock_dir = {});
+                                           const std::filesystem::path &vault_root, std::string_view os_ver,
+                                           const std::filesystem::path &expected_stamp_file,
+                                           std::string_view expected_stamp_fp,
+                                           size_t max_e5_entries = kDefaultMaxE5Entries);
 
 inline bool is_e5_vault_metadata_file_name(std::string_view name) noexcept {
     return starts_with(name, "ane-dictate-e5rt-warm-") || starts_with(name, "ane-dictate-plan-");

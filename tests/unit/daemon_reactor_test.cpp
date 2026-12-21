@@ -134,6 +134,7 @@ class GatedTranscriber final : public Transcriber {
     std::atomic<int> calls{0};
     std::atomic<int> vocab_reloads{0};
     std::atomic<int> trim_calls{0};
+    std::atomic<size_t> next_exact_window_hits{0};
     std::chrono::milliseconds hold_timeout{400};
     WakeSignal entered;
     WakeSignal release;
@@ -145,6 +146,7 @@ class GatedTranscriber final : public Transcriber {
   protected:
     std::string transcribe(const float *, size_t, Language) override {
         calls.fetch_add(1, std::memory_order_acq_rel);
+        timing_.exact_window_hits = next_exact_window_hits.load(std::memory_order_acquire);
         if (hold_next.exchange(false, std::memory_order_acq_rel)) {
             entered.signal();
             (void)release.wait_until(Clock::now() + hold_timeout);
@@ -361,6 +363,30 @@ int main() {
               "EngineActor parks cleanly after idle scratch trim without repeated wakeups");
         const auto post_trim = request(sock_path, "TRANSCRIBE " + wav_path + " en");
         check(post_trim && *post_trim == "OK hello from test", "TRANSCRIBE succeeds cleanly after idle scratch trim");
+
+        // 4d. P0.6: Daemon logs exact_window_hits on stderr while keeping TRANSCRIBE reply wire-compatible.
+        model.next_exact_window_hits.store(3, std::memory_order_release);
+        int err_pipe[2] = {-1, -1};
+        check(pipe(err_pipe) == 0, "create stderr capture pipe for exact_window_hits check");
+        const int saved_stderr = dup(STDERR_FILENO);
+        std::fflush(stderr);
+        check(saved_stderr >= 0 && dup2(err_pipe[1], STDERR_FILENO) >= 0, "redirect stderr for exact_window_hits");
+        close(err_pipe[1]);
+        const auto hits_reply = request(sock_path, "TRANSCRIBE " + wav_path + " en");
+        std::fflush(stderr);
+        check(dup2(saved_stderr, STDERR_FILENO) >= 0, "restore stderr after exact_window_hits check");
+        close(saved_stderr);
+        std::string stderr_log;
+        char buf[512];
+        ssize_t nread = 0;
+        while ((nread = read(err_pipe[0], buf, sizeof(buf))) > 0)
+            stderr_log.append(buf, static_cast<size_t>(nread));
+        close(err_pipe[0]);
+        model.next_exact_window_hits.store(0, std::memory_order_release);
+        check(hits_reply && *hits_reply == "OK hello from test",
+              "TRANSCRIBE reply remains wire-compatible when exact_window_hits > 0");
+        check(stderr_log.find("exact_window_hits 3)") != std::string::npos,
+              "daemon stderr timing line reports exact_window_hits");
     }
 
     // 5. Clean shutdown via EVFILT_USER.

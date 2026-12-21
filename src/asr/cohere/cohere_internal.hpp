@@ -1,5 +1,6 @@
 #pragma once
 #include "asr/cohere/cohere_cpu.hpp"
+#include "asr/cohere/cohere_kernels.hpp"
 #include "ane/safetensors.hpp"
 #include "asr/dsp_frontend.hpp"
 #include "core/utf8.hpp"
@@ -22,39 +23,6 @@ inline constexpr int feat_dim = sub_channels * sub_freq; // 4096
 inline constexpr int conv0_block = 16;
 inline constexpr int sub_tile_h3 = 16;
 constexpr size_t align_up_32(size_t n) noexcept { return (n + 31u) & ~size_t(31u); }
-
-// cohere_kernels.cpp (pure NEON activations, RMSNorm, RoPE, attention, logit summary)
-void silu_add_bias_inplace(float *buf, size_t len, float bias);
-void rmsnorm_inplace(float *x, const float *w, size_t dim, float eps) noexcept;
-bool rmsnorm_to_f16(const float *x, const float *w, size_t dim, float eps, float16_t *out) noexcept;
-void rmsnorm_and_quantize_b64(const float *x, const float *w, size_t dim, float eps, float *norm_out, int8_t *q_out,
-                              float *scales_out, int32_t *bias8_out);
-void add_rmsnorm_and_quantize_b64(float *x, const float *delta, const float *w, size_t dim, float eps, float *norm_out,
-                                  int8_t *q_out, float *scales_out, int32_t *bias8_out);
-void swiglu_and_quantize_b64(const float *gu, size_t d_ffn, int8_t *q_out, float *scales_out, int32_t *bias8_out);
-void add_inplace_neon(float *dst, const float *src, size_t n) noexcept;
-void rmsnorm_and_rope_vec(const float *src, float *dst, const float *w, const float *cos_tab, const float *sin_tab,
-                          int head_dim, float eps) noexcept;
-[[nodiscard]] bool rmsnorm_and_rope_to_f16(const float *src, float16_t *dst, const float *w, const float *cos_tab,
-                                           const float *sin_tab, int head_dim, float eps) noexcept;
-[[nodiscard]] bool softmax_inplace(float *scores, int len) noexcept;
-float dot_neon_f32(const float *a, const float *b, int dim) noexcept;
-float dot_neon_f16(const float *a, const float16_t *b, int dim) noexcept;
-void attn_scores_f32(const float *q, const float *k_rows, int n_rows, int hd, float scale, float *scores) noexcept;
-void attn_scores_f16(const float *q, const float16_t *k_rows, int n_rows, int hd, float scale, float *scores) noexcept;
-void attn_scores_gqa2_f32(const float *q0, const float *q1, const float *k_rows, int n_rows, int hd, float scale,
-                          float *scores0, float *scores1) noexcept;
-void attn_scores_gqa2_f16(const float *q0, const float *q1, const float16_t *k_rows, int n_rows, int hd, float scale,
-                          float *scores0, float *scores1) noexcept;
-void weighted_sum_rows_f32(const float *probs, const float *rows, int n_rows, int head_dim, float *out) noexcept;
-void weighted_sum_rows_f16(const float *probs, const float16_t *rows, int n_rows, int head_dim, float *out) noexcept;
-void weighted_sum_gqa2_f32(const float *probs0, const float *probs1, const float *rows, int n_rows, int head_dim,
-                           float *out0, float *out1) noexcept;
-void weighted_sum_gqa2_f16(const float *probs0, const float *probs1, const float16_t *rows, int n_rows, int head_dim,
-                           float *out0, float *out1) noexcept;
-LogitSummary summarize_logits_chunk_neon(const float *logits, int len, int base_offset) noexcept;
-LogitSummary merge_logit_summary(LogitSummary a, LogitSummary b) noexcept;
-LogitSummary summarize_logits_neon(const float *logits, int n_vocab);
 
 // cohere_vocab.cpp (cold vocab decode, validation & punctuation helpers)
 inline constexpr std::string_view kSentencePieceSpace = "\xE2\x96\x81";

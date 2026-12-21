@@ -28,12 +28,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _load_cohere_exporter():
-    script = REPO_ROOT / "export" / "cohere_coreml.py"
-    spec = importlib.util.spec_from_file_location("cohere_coreml_eternal_test", script)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    from ane_weights.cohere import exporter
+
+    return exporter
 
 
 def _load_pipeline_test_module():

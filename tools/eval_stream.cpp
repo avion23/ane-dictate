@@ -1,3 +1,4 @@
+#include "asr/coreml_backend.hpp"
 #include "asr/transcriber.hpp"
 #include "core/audio_io.hpp"
 #include "core/stream.hpp"

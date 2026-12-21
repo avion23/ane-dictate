@@ -1,12 +1,16 @@
-#include "asr/cohere/cohere_internal.hpp"
+#include "asr/cohere/cohere_kernels.hpp"
+#include "ane/fp16.hpp"
+#include "asr/int8_gemv.hpp"
 
 #include <algorithm>
 #include <arm_neon.h>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace dictate::cohere_detail {
 

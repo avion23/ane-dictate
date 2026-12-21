@@ -154,6 +154,35 @@ constexpr bool same_word(std::string_view a, std::string_view b) noexcept {
     return detail::eq_utf8_ci(detail::fold_title_alias(sa), detail::fold_title_alias(sb));
 }
 
+// True when `word` ends with a single synthetic boundary ASCII '.' (excluding '...', '?', '!', title abbreviations
+// such as "Mr."/"Mrs."/"Dr.", and single-letter initials such as "J.").
+constexpr bool has_synthetic_boundary_period(std::string_view word) noexcept {
+    if (word.size() < 2 || word.back() != '.' || word[word.size() - 2] == '.')
+        return false;
+    const std::string_view body = word.substr(0, word.size() - 1);
+    const std::string_view st = detail::stem(body);
+    if (st.empty())
+        return false;
+    if (st.size() == 1 && st.front() >= 'A' && st.front() <= 'Z')
+        return false;
+    if (detail::eq_utf8_ci(st, "mr") || detail::eq_utf8_ci(st, "mrs") || detail::eq_utf8_ci(st, "dr"))
+        return false;
+    return true;
+}
+
+inline bool strip_synthetic_boundary_period(std::string &word) noexcept {
+    if (!has_synthetic_boundary_period(word))
+        return false;
+    word.pop_back();
+    return true;
+}
+
+static_assert(has_synthetic_boundary_period("across.") && has_synthetic_boundary_period("kann.") &&
+              !has_synthetic_boundary_period("Mr.") && !has_synthetic_boundary_period("dr.") &&
+              !has_synthetic_boundary_period("Mrs.") && !has_synthetic_boundary_period("J.") &&
+              !has_synthetic_boundary_period("wait...") && !has_synthetic_boundary_period("done?") &&
+              !has_synthetic_boundary_period("done!") && !has_synthetic_boundary_period("."));
+
 static_assert(detail::stem("\xC2\xABHello!\xC2\xBB") == "Hello" && detail::fold_case_cp(0x0152u) == 0x0153u &&
               detail::fold_case_cp(0x0391u) == 0x03B1u && detail::fold_case_cp(0x0386u) == 0x03ACu &&
               detail::fold_case_cp(0x038Fu) == 0x03CEu && detail::fold_case_cp(0x03C2u) == 0x03C3u &&

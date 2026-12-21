@@ -1,5 +1,6 @@
 #include "daemon/server.hpp"
 
+#include "asr/coreml_backend.hpp"
 #include "asr/transcriber.hpp"
 #include "core/audio_io.hpp"
 #include "core/diag_trace.hpp"
@@ -165,9 +166,11 @@ struct Engine {
 
     void log_pass(const char *source, size_t samples, Clock::time_point start) const {
         const auto &timing = transcriber.timing();
-        std::fprintf(stderr, "ane-dictate: %s %.2f s in %zu chunk(s): %.1f ms (frontend %.1f, %s %.1f, decoder %.1f)\n",
+        std::fprintf(stderr,
+                     "ane-dictate: %s %.2f s in %zu chunk(s): %.1f ms (frontend %.1f, %s %.1f, decoder %.1f, "
+                     "exact_window_hits %zu)\n",
                      source, double(samples) / sample_rate, timing.chunks, ms_since(start), timing.frontend_ms,
-                     transcriber.encoder_device(), timing.encoder_ms, timing.decoder_ms);
+                     transcriber.encoder_device(), timing.encoder_ms, timing.decoder_ms, timing.exact_window_hits);
     }
 
     bool scratch_dirty() const noexcept { return scratch_dirty_; }
