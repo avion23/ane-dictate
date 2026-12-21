@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import gc
 import json
-import math
 import os
 import shutil
 import subprocess
@@ -25,6 +24,19 @@ from pathlib import Path
 
 import numpy as np
 
+from ane_weights.cohere.calibration import (  # noqa: F401
+    augment_gptq_calibration_clips,
+    augment_gptq_calibration_clips_weighted,
+    cohere_mel_spectrogram,
+    cohere_subsampling_forward,
+    extract_cohere_calibration_chunks,
+    extract_cohere_calibration_hidden_states,
+    fit_cohere_encoder_jlens_sensitivity,
+)
+from ane_weights.cohere.compute_plan import (  # noqa: F401
+    inspect_compute_plan,
+    inspect_compute_plans_batch,
+)
 from ane_weights.cohere.cpu_head_export import (  # noqa: F401
     _map_hf_decoder_key_to_cpu_head_keys,
     _OverlayWeights,
@@ -36,18 +48,19 @@ from ane_weights.cohere.encoder_gptq import (  # noqa: F401
     _apply_gptaq_teacher_shift,
     _inv_residual_frame_weights,
     _normalize_bounded_row_weights,
-    augment_gptq_calibration_clips,
-    augment_gptq_calibration_clips_weighted,
-    cohere_mel_spectrogram,
-    cohere_subsampling_forward,
-    extract_cohere_calibration_chunks,
-    extract_cohere_calibration_hidden_states,
-    fit_cohere_encoder_jlens_sensitivity,
     run_sequential_cohere_gptq_w4,
 )
 from ane_weights.cohere.hf_bundle import (
     verify_cohere_bundle_manifest,
     write_cohere_bundle_manifest,
+)
+from ane_weights.cohere.mil_encoder import (  # noqa: F401
+    _make_replay_q4_lut_fn,
+    _reset_stale_palettize_pool,
+    audit_compressed_encoder_mil,
+    build_stage_mil_program,
+    compress_cohere_encoder,
+    extract_compressed_q4_luts,
 )
 from ane_weights.cohere.model import _conv2d_3x3_s2_pad1, fold_depthwise_bn  # noqa: F401
 from ane_weights.cohere.quant_pack import (  # noqa: F401
@@ -81,14 +94,12 @@ from ane_weights.cohere.spec import (
     CohereConfig,
     DecoderQ4Policy,
     PrecisionTier,
-    ane_rmsnorm_exponent_gauge,
     build_encoder_q4_protection_plan,
     classify_tensor_role,
     cohere_ane_residual_scale,
     cpu_head_schema_for_policy,
     estimate_bundle_footprint_bytes,
     plan_runtime_ane_stages,
-    qk_subnormal_lift_scale,
     resolve_decoder_q4_policy,
     resolve_encoder_op_fp8_scales,
     validate_bundle_jetsam_budget,
@@ -104,45 +115,6 @@ from ane_weights.safetensors_io import (
 )
 
 BUCKETS: tuple[int, ...] = (32, 64, 112)
-
-
-def _reset_stale_palettize_pool() -> None:
-    """Clears coremltools 9.x dead class-level `_compress_pool` before `palettize_weights` runs.
-
-    CoreMLTools' `palettize_weights.__del__` closes its class-level `_compress_pool` without
-    clearing the attribute, causing subsequent passes in the same process to fail with
-    "Pool not running". Never clear a live pool afterwards because CoreMLTools registers an
-    atexit callback calling `_compress_pool.terminate()`. Fails loudly if the private API shifts.
-    """
-    from multiprocessing import pool as _mp_pool
-
-    import coremltools as ct
-    from coremltools.optimize.coreml import _quantization_passes
-
-    ct_ver = getattr(ct, "__version__", "")
-    if not isinstance(ct_ver, str) or not ct_ver.startswith("9."):
-        raise RuntimeError(
-            "coremltools private palettize_weights._compress_pool workaround is only verified for "
-            f"coremltools 9.x, got {ct_ver!r}; re-verify coremltools.optimize.coreml._quantization_passes"
-        )
-    pw_cls = getattr(_quantization_passes, "palettize_weights", None)
-    if pw_cls is None or not hasattr(pw_cls, "_compress_pool"):
-        raise RuntimeError(
-            f"coremltools {ct_ver!r} missing expected private attribute "
-            "coremltools.optimize.coreml._quantization_passes.palettize_weights._compress_pool"
-        )
-    stale_pool = pw_cls._compress_pool
-    if stale_pool is None:
-        return
-    if not hasattr(stale_pool, "_state"):
-        raise RuntimeError(
-            f"coremltools {ct_ver!r} palettize_weights._compress_pool ({type(stale_pool).__name__}) "
-            "missing expected private attribute '_state'"
-        )
-    if stale_pool._state != _mp_pool.RUN:
-        stale_pool.terminate()
-        stale_pool.join()
-        pw_cls._compress_pool = None
 
 
 def plan_cohere_ane_stages(cfg: CohereConfig) -> list[dict[str, object]]:
@@ -169,859 +141,130 @@ def plan_cohere_ane_stages(cfg: CohereConfig) -> list[dict[str, object]]:
         )
     return stages
 
-def build_stage_mil_program(
-    weights: Mapping[str, np.ndarray],
-    cfg: CohereConfig,
-    *,
-    layer_start: int,
-    layer_end: int,
-    t_frames: int,
-    include_final_norm: bool,
-    include_attn_mask: bool = False,
-    single_output: bool = False,
-    override_linear_ops: Mapping[str, np.ndarray] | None = None,
-    override_biases: Mapping[str, np.ndarray] | None = None,
-    fold_qnorm_scale: bool = False,
-    use_rcp_guard: bool = False,
-    use_split: bool = True,
-    use_sdpa: bool = False,
-) -> object:
-    """Builds a CoreML MIL FP16 program for `layers[layer_start:layer_end]` in 4D `[1, C, 1, T]` ANE layout.
 
-    Applies `ane_rmsnorm_exponent_gauge` consistently across the residual stream: when `x` enters scaled by
-    `res_scale = cohere_ane_residual_scale(cfg)` (`2.0` on 48L 2.0B, `cfg.residual_stream_scale` on shallower
-    configs), every residual-entering
-    projection (`ff1_down`, `att_out`, `pw2`, `ff2_down`) is scaled by `res_scale`, lifting `RMSNorm` epsilon from
-    `2^-32` into FP16 normal range while `enc_final_norm` automatically normalizes `enc_final` back to the exact
-    `O(1)` unscaled gauge.
-
-    Also applies the exact power-of-two `SWIGLU_DOWN_GAUGE` (`16.0`, `inv = 0.0625 = 2^-4`) to both SwiGLU
-    subblocks (`ff1` and `ff2`): `u` is pre-scaled by `1 / 16` before `silu(g) * u` and `down_proj.weight` is
-    multiplied by `ff_res_scale * 16` (leaving `down_proj.bias * ff_res_scale` unchanged). Because ANE's INT8
-    `constexpr_blockwise_shift_scale` conv datapath applies a `2^4 = 16x` input pre-scale before the MAC
-    (`4096 * 16 = 65,536 -> FP16 Inf`), any individual activation `|x_j| >= 4096.0` (`2^12`) poisons every
-    output channel with `q[i, j] != 0` to `+-Inf` even when `fp8_scales` underestimates peak spikes; this gauge
-    keeps `|mid| <= 4094` up to `|silu(g) * u| <= 65,504` (`FP16_MAX`) with zero FP16 mantissa rounding.
-    Likewise applies `PW2_DOWN_GAUGE` (`4.0`, `inv = 0.25 = 2^-2`) to Conformer `conv.pointwise_conv2` (`pw2`):
-    `silu(dw)` is scaled by `1 / 4` and `pointwise_conv2.weight` by `conv_res_scale * 4` (bias at
-    `conv_res_scale`), lifting both ANE Q8 input pre-scale and running INT8 MAC headroom on unprofiled `pw2` by `4x`.
-    """
-    import coremltools as ct
-    from coremltools.converters.mil import Builder as mb
-    from coremltools.converters.mil.mil import types
-
-    if use_sdpa and fold_qnorm_scale:
-        raise ValueError(
-            "use_sdpa=True already applies 1/sqrt(head_dim) scaling and cannot be combined with fold_qnorm_scale=True"
-        )
-
-    res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
-    eps_f16 = np.float16(max(lifted_eps, 9.536743e-7))
-    inv_sqrt_d = np.float16(1.0 / math.sqrt(cfg.enc_head_dim))
-    inv_swiglu_gauge = np.float16(1.0 / SWIGLU_DOWN_GAUGE)
-    inv_pw2_gauge = np.float16(1.0 / PW2_DOWN_GAUGE)
-    ff_res_scale = float(cfg.ffn_residual_scale) * float(res_scale)
-    ff_down_weight_scale = ff_res_scale * float(SWIGLU_DOWN_GAUGE)
-    att_res_scale = float(res_scale)
-    conv_res_scale = float(res_scale)
-    pw2_weight_scale = conv_res_scale * float(PW2_DOWN_GAUGE)
-    cos_tbl, sin_tbl = rope_cos_sin_tables(t_frames, cfg.enc_head_dim, cfg.rope_theta)
-    half_d = cfg.enc_head_dim // 2
-
-    use_peak_guard = cfg.enc_layers >= 48
-    valid_ops = _expected_encoder_linear_ops(cfg)
-    if override_linear_ops is not None:
-        unknown_ops = sorted(set(override_linear_ops) - valid_ops)
-        if unknown_ops:
-            raise ValueError(f"override_linear_ops contains unknown Cohere op(s): {unknown_ops[:5]}")
-    if override_biases is not None:
-        unknown_biases = sorted(set(override_biases) - valid_ops)
-        if unknown_biases:
-            raise ValueError(f"override_biases contains unknown Cohere op(s): {unknown_biases[:5]}")
-
-    def resolve_weight_4d(op_name: str, default_w: np.ndarray) -> np.ndarray:
-        expected_2d = np.asarray(default_w, dtype=np.float32).reshape(default_w.shape[0], -1)
-        if override_linear_ops is not None and op_name in override_linear_ops:
-            raw_cand = override_linear_ops[op_name]
-            cand = raw_cand if raw_cand.dtype == np.float16 else np.asarray(raw_cand, dtype=np.float32)
-            if cand.ndim < 2 or cand.shape[0] != expected_2d.shape[0] or cand.size != expected_2d.size:
-                raise ValueError(
-                    f"{op_name}: override weight shape {cand.shape} incompatible with expected {expected_2d.shape}"
-                )
-            if not np.all(np.isfinite(cand)):
-                raise ValueError(f"{op_name}: override weight contains non-finite entries")
-            w_f16 = (
-                cand.reshape(expected_2d.shape)
-                if cand.dtype == np.float16
-                else cand.reshape(expected_2d.shape).astype(np.float16)
-            )
-        else:
-            w_f16 = expected_2d.astype(np.float16)
-        if not np.all(np.isfinite(w_f16)):
-            raise ValueError(f"{op_name}: FP16 weight overflowed to non-finite")
-        return w_f16[:, :, None, None]
-
-    def resolve_bias_1d(op_name: str, default_b: np.ndarray) -> np.ndarray:
-        expected_1d = np.asarray(default_b, dtype=np.float32).reshape(-1)
-        if override_biases is not None and op_name in override_biases:
-            cand = np.asarray(override_biases[op_name], dtype=np.float32).reshape(-1)
-            if cand.shape != expected_1d.shape:
-                raise ValueError(
-                    f"{op_name}: override bias shape {cand.shape} incompatible with expected {expected_1d.shape}"
-                )
-            if not np.all(np.isfinite(cand)):
-                raise ValueError(f"{op_name}: override bias contains non-finite entries")
-            b_f16 = cand.astype(np.float16)
-        else:
-            b_f16 = expected_1d.astype(np.float16)
-        if not np.all(np.isfinite(b_f16)):
-            raise ValueError(f"{op_name}: FP16 bias overflowed to non-finite")
-        return b_f16
-
-    def mil_rmsnorm(x, gamma_1d: np.ndarray, prefix: str, *, guarded: bool = use_peak_guard):
-        if guarded:
-            # Peak-guarded scale-invariant RMSNorm: identity when peak <= 4.0, prevents x^2 > FP16_MAX (65,504)
-            # on massive activation-sink frames (2.0B L5..L47 sink channels).
-            peak = mb.reduce_max(x=mb.abs(x=x, name=f"{prefix}_abs"), axes=[1], keep_dims=True, name=f"{prefix}_peak")
-            guard = mb.maximum(
-                x=mb.mul(x=peak, y=np.float16(0.25), name=f"{prefix}_p4"), y=np.float16(1.0), name=f"{prefix}_guard"
-            )
-            if use_rcp_guard:
-                inv_guard = mb.real_div(x=np.float16(1.0), y=guard, name=f"{prefix}_rcp_guard")
-                xs = mb.mul(x=x, y=inv_guard, name=f"{prefix}_scaled")
-            else:
-                xs = mb.real_div(x=x, y=guard, name=f"{prefix}_scaled")
-        else:
-            xs = x
-        x2 = mb.mul(x=xs, y=xs, name=f"{prefix}_x2")
-        ms = mb.reduce_mean(x=x2, axes=[1], keep_dims=True, name=f"{prefix}_ms")
-        ms_eps = mb.add(x=ms, y=eps_f16, name=f"{prefix}_eps")
-        inv = mb.rsqrt(x=ms_eps, name=f"{prefix}_rsqrt")
-        g = _checked_f16(gamma_1d, prefix).reshape(1, -1, 1, 1)
-        normed = mb.mul(x=xs, y=inv, name=f"{prefix}_norm")
-        return mb.mul(x=normed, y=g, name=f"{prefix}_out")
-
-    def mil_head_rmsnorm(qh, gamma_hd: np.ndarray, prefix: str):
-        q2 = mb.mul(x=qh, y=qh, name=f"{prefix}_q2")
-        ms = mb.reduce_mean(x=q2, axes=[2], keep_dims=True, name=f"{prefix}_ms")
-        inv = mb.rsqrt(x=mb.add(x=ms, y=eps_f16), name=f"{prefix}_rsqrt")
-        g = _checked_f16(gamma_hd, prefix).reshape(1, 1, cfg.enc_head_dim, 1)
-        return mb.mul(x=mb.mul(x=qh, y=inv), y=g, name=f"{prefix}_out")
-
-    def mil_rope(qh, prefix: str):
-        if use_split:
-            q1, q2 = mb.split(x=qh, num_splits=2, axis=2, name=f"{prefix}_split")
-        else:
-            q1 = mb.slice_by_index(
-                x=qh, begin=[0, 0, 0, 0], end=[1, cfg.enc_heads, half_d, t_frames], name=f"{prefix}_1"
-            )
-            q2 = mb.slice_by_index(
-                x=qh, begin=[0, 0, half_d, 0], end=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames], name=f"{prefix}_2"
-            )
-        r1 = mb.sub(x=mb.mul(x=q1, y=cos_tbl), y=mb.mul(x=q2, y=sin_tbl), name=f"{prefix}_r1")
-        r2 = mb.add(x=mb.mul(x=q2, y=cos_tbl), y=mb.mul(x=q1, y=sin_tbl), name=f"{prefix}_r2")
-        return mb.concat(values=[r1, r2], axis=2, name=f"{prefix}_rot")
-
-    def build_body(x, attn_mask, valid_mask):
-        h = x
-        taps: dict[int, object] = {}
-        for l_idx in range(layer_start, layer_end):
-            p = f"encoder.layers.{l_idx}."
-            # 1. Macaron SwiGLU FFN 1 (fused gate+up conv1x1)
-            n1 = mil_rmsnorm(h, weights[p + "norm_feed_forward1.weight"], f"l{l_idx}_n1")
-            gu1_w = resolve_weight_4d(
-                f"l{l_idx}_ff1_gu",
-                np.concatenate(
-                    [weights[p + "feed_forward1.gate_proj.weight"], weights[p + "feed_forward1.up_proj.weight"]],
-                    axis=0,
-                ),
-            )
-            gu1_b = resolve_bias_1d(
-                f"l{l_idx}_ff1_gu",
-                np.concatenate(
-                    [weights[p + "feed_forward1.gate_proj.bias"], weights[p + "feed_forward1.up_proj.bias"]], axis=0
-                ),
-            )
-            gu1 = mb.conv(x=n1, weight=gu1_w, bias=gu1_b, name=f"l{l_idx}_ff1_gu")
-            if use_split:
-                g1, u1 = mb.split(x=gu1, num_splits=2, axis=1, name=f"l{l_idx}_ff1_split")
-            else:
-                g1 = mb.slice_by_index(x=gu1, begin=[0, 0, 0, 0], end=[1, cfg.enc_ffn, 1, t_frames])
-                u1 = mb.slice_by_index(x=gu1, begin=[0, cfg.enc_ffn, 0, 0], end=[1, 2 * cfg.enc_ffn, 1, t_frames])
-            mid1 = mb.mul(
-                x=mb.silu(x=g1),
-                y=mb.mul(x=u1, y=inv_swiglu_gauge, name=f"l{l_idx}_ff1_u_gauge"),
-                name=f"l{l_idx}_ff1_mid",
-            )
-            d1 = mb.conv(
-                x=mid1,
-                weight=resolve_weight_4d(
-                    f"l{l_idx}_ff1_down", weights[p + "feed_forward1.down_proj.weight"] * ff_down_weight_scale
-                ),
-                bias=resolve_bias_1d(f"l{l_idx}_ff1_down", weights[p + "feed_forward1.down_proj.bias"] * ff_res_scale),
-                name=f"l{l_idx}_ff1_down",
-            )
-            h = mb.add(x=h, y=d1, name=f"l{l_idx}_res1")
-
-            # 2. QK-RMSNorm + 1D RoPE Multi-Head Self-Attention (fused QKV conv1x1 + exact <=16x Q/K subnormal lift)
-            na = mil_rmsnorm(h, weights[p + "norm_self_att.weight"], f"l{l_idx}_na")
-            w_q = weights[p + "self_attn.linear_q.weight"]
-            w_k = weights[p + "self_attn.linear_k.weight"]
-            qk_lift = qk_subnormal_lift_scale(w_q, w_k)
-            qkv_w = resolve_weight_4d(
-                f"l{l_idx}_qkv",
-                np.concatenate(
-                    [
-                        w_q * qk_lift,
-                        w_k * qk_lift,
-                        weights[p + "self_attn.linear_v.weight"],
-                    ],
-                    axis=0,
-                ),
-            )
-            qkv = mb.conv(x=na, weight=qkv_w, name=f"l{l_idx}_qkv")
-            if use_split:
-                q, k, v = mb.split(x=qkv, num_splits=3, axis=1, name=f"l{l_idx}_qkv_split")
-            else:
-                q = mb.slice_by_index(x=qkv, begin=[0, 0, 0, 0], end=[1, cfg.enc_hidden, 1, t_frames])
-                k = mb.slice_by_index(x=qkv, begin=[0, cfg.enc_hidden, 0, 0], end=[1, 2 * cfg.enc_hidden, 1, t_frames])
-                v = mb.slice_by_index(
-                    x=qkv, begin=[0, 2 * cfg.enc_hidden, 0, 0], end=[1, 3 * cfg.enc_hidden, 1, t_frames]
-                )
-            q_norm_w = weights[p + "self_attn.q_norm.weight"]
-            if fold_qnorm_scale:
-                q_norm_w = (np.asarray(q_norm_w, dtype=np.float64) * float(inv_sqrt_d)).astype(np.float32)
-            qh = mil_rope(
-                mil_head_rmsnorm(
-                    mb.reshape(x=q, shape=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames]),
-                    q_norm_w,
-                    f"l{l_idx}_qn",
-                ),
-                f"l{l_idx}_qr",
-            )
-            kh = mil_rope(
-                mil_head_rmsnorm(
-                    mb.reshape(x=k, shape=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames]),
-                    weights[p + "self_attn.k_norm.weight"],
-                    f"l{l_idx}_kn",
-                ),
-                f"l{l_idx}_kr",
-            )
-            vh = mb.reshape(x=v, shape=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames])
-            if use_sdpa:
-                # Experimental opt-in only: on real 16L Cohere 2.0B masked inputs (t32_masked_24, sink ch=1276 ~11,312),
-                # iOS 18 scaled_dot_product_attention diverges on ANE vs CPU (max=232.0, p99=0.2798 vs 0.0067 on CPU)
-                # and adds zero net op reduction after the 4 layout transposes. Keep default False.
-                q_sdpa = mb.transpose(x=qh, perm=[0, 1, 3, 2], name=f"l{l_idx}_q_sdpa")
-                k_sdpa = mb.transpose(x=kh, perm=[0, 1, 3, 2], name=f"l{l_idx}_k_sdpa")
-                v_sdpa = mb.transpose(x=vh, perm=[0, 1, 3, 2], name=f"l{l_idx}_v_sdpa")
-                if attn_mask is not None:
-                    ctx_sdpa = mb.scaled_dot_product_attention(
-                        query=q_sdpa, key=k_sdpa, value=v_sdpa, attn_mask=attn_mask, name=f"l{l_idx}_sdpa"
-                    )
-                else:
-                    ctx_sdpa = mb.scaled_dot_product_attention(
-                        query=q_sdpa, key=k_sdpa, value=v_sdpa, name=f"l{l_idx}_sdpa"
-                    )
-                ctx = mb.transpose(x=ctx_sdpa, perm=[0, 1, 3, 2], name=f"l{l_idx}_ctx")
-            else:
-                qh_attn = qh if fold_qnorm_scale else mb.mul(x=qh, y=inv_sqrt_d)
-                scores = mb.matmul(x=qh_attn, y=kh, transpose_x=True, name=f"l{l_idx}_scores_raw")
-                if attn_mask is not None:
-                    scores = mb.add(x=scores, y=attn_mask, name=f"l{l_idx}_scores")
-                probs = mb.softmax(x=scores, axis=-1, name=f"l{l_idx}_probs")
-                ctx = mb.matmul(x=vh, y=probs, transpose_y=True, name=f"l{l_idx}_ctx")
-            ctx_flat = mb.reshape(x=ctx, shape=[1, cfg.enc_hidden, 1, t_frames])
-            ao = mb.conv(
-                x=ctx_flat,
-                weight=resolve_weight_4d(
-                    f"l{l_idx}_att_out", weights[p + "self_attn.linear_out.weight"] * att_res_scale
-                ),
-                bias=resolve_bias_1d(f"l{l_idx}_att_out", weights[p + "self_attn.linear_out.bias"] * att_res_scale),
-                name=f"l{l_idx}_att_out",
-            )
-            h = mb.add(x=h, y=ao, name=f"l{l_idx}_res2")
-
-            # 3. Conformer GLU + BN-Folded Depthwise Conv
-            nc = mil_rmsnorm(h, weights[p + "norm_conv.weight"], f"l{l_idx}_nc")
-            pw1 = mb.conv(
-                x=nc,
-                weight=resolve_weight_4d(f"l{l_idx}_pw1", weights[p + "conv.pointwise_conv1.weight"]),
-                bias=resolve_bias_1d(f"l{l_idx}_pw1", weights[p + "conv.pointwise_conv1.bias"]),
-                name=f"l{l_idx}_pw1",
-            )
-            if use_split:
-                pw1_a, pw1_b = mb.split(x=pw1, num_splits=2, axis=1, name=f"l{l_idx}_pw1_split")
-            else:
-                pw1_a = mb.slice_by_index(x=pw1, begin=[0, 0, 0, 0], end=[1, cfg.enc_hidden, 1, t_frames])
-                pw1_b = mb.slice_by_index(
-                    x=pw1, begin=[0, cfg.enc_hidden, 0, 0], end=[1, 2 * cfg.enc_hidden, 1, t_frames]
-                )
-            glu = mb.mul(x=mb.mul(x=pw1_a, y=mb.sigmoid(x=pw1_b)), y=valid_mask)
-            dw_w, dw_b = fold_depthwise_bn(
-                weights[p + "conv.depthwise_conv.weight"],
-                weights.get(p + "conv.depthwise_conv.bias"),
-                weights[p + "conv.batch_norm.weight"],
-                weights[p + "conv.batch_norm.bias"],
-                weights[p + "conv.batch_norm.running_mean"],
-                weights[p + "conv.batch_norm.running_var"],
-            )
-            pad = cfg.conv_kernel // 2
-            dw = mb.conv(
-                x=glu,
-                weight=_checked_f16(dw_w, "depthwise weight")[:, :, None, :],
-                bias=_checked_f16(dw_b, "depthwise bias"),
-                pad_type="custom",
-                pad=[0, 0, pad, pad],
-                groups=cfg.enc_hidden,
-                name=f"l{l_idx}_dw",
-            )
-            pw2_silu = mb.silu(x=dw, name=f"l{l_idx}_pw2_silu")
-            pw2_in = mb.mul(x=pw2_silu, y=inv_pw2_gauge, name=f"l{l_idx}_pw2_gauge")
-            pw2 = mb.conv(
-                x=pw2_in,
-                weight=resolve_weight_4d(
-                    f"l{l_idx}_pw2", weights[p + "conv.pointwise_conv2.weight"] * pw2_weight_scale
-                ),
-                bias=resolve_bias_1d(f"l{l_idx}_pw2", weights[p + "conv.pointwise_conv2.bias"] * conv_res_scale),
-                name=f"l{l_idx}_pw2",
-            )
-            h = mb.add(x=h, y=pw2, name=f"l{l_idx}_res3")
-
-            # 4. Macaron SwiGLU FFN 2 (fused gate+up conv1x1)
-            n2 = mil_rmsnorm(h, weights[p + "norm_feed_forward2.weight"], f"l{l_idx}_n2")
-            gu2_w = resolve_weight_4d(
-                f"l{l_idx}_ff2_gu",
-                np.concatenate(
-                    [weights[p + "feed_forward2.gate_proj.weight"], weights[p + "feed_forward2.up_proj.weight"]],
-                    axis=0,
-                ),
-            )
-            gu2_b = resolve_bias_1d(
-                f"l{l_idx}_ff2_gu",
-                np.concatenate(
-                    [weights[p + "feed_forward2.gate_proj.bias"], weights[p + "feed_forward2.up_proj.bias"]], axis=0
-                ),
-            )
-            gu2 = mb.conv(x=n2, weight=gu2_w, bias=gu2_b, name=f"l{l_idx}_ff2_gu")
-            if use_split:
-                g2, u2 = mb.split(x=gu2, num_splits=2, axis=1, name=f"l{l_idx}_ff2_split")
-            else:
-                g2 = mb.slice_by_index(x=gu2, begin=[0, 0, 0, 0], end=[1, cfg.enc_ffn, 1, t_frames])
-                u2 = mb.slice_by_index(x=gu2, begin=[0, cfg.enc_ffn, 0, 0], end=[1, 2 * cfg.enc_ffn, 1, t_frames])
-            mid2 = mb.mul(
-                x=mb.silu(x=g2),
-                y=mb.mul(x=u2, y=inv_swiglu_gauge, name=f"l{l_idx}_ff2_u_gauge"),
-                name=f"l{l_idx}_ff2_mid",
-            )
-            d2 = mb.conv(
-                x=mid2,
-                weight=resolve_weight_4d(
-                    f"l{l_idx}_ff2_down", weights[p + "feed_forward2.down_proj.weight"] * ff_down_weight_scale
-                ),
-                bias=resolve_bias_1d(f"l{l_idx}_ff2_down", weights[p + "feed_forward2.down_proj.bias"] * ff_res_scale),
-                name=f"l{l_idx}_ff2_down",
-            )
-            h = mb.add(x=h, y=d2, name=f"l{l_idx}_out")
-            taps[l_idx + 1] = h
-
-        if include_final_norm:
-            h = mil_rmsnorm(h, weights["encoder.final_norm.weight"], "enc_final_norm")
-            h = mb.mul(x=h, y=valid_mask, name="enc_final_masked")
-        if cfg.ctc_layer in taps and not include_final_norm and not single_output:
-            return mb.identity(x=taps[cfg.ctc_layer], name="h_ctc"), mb.identity(x=h, name="h_wb")
-        return mb.identity(x=h, name="enc_final")
-
-    if include_attn_mask:
-        @mb.program(
-            input_specs=[
-                mb.TensorSpec(shape=(1, cfg.enc_hidden, 1, t_frames), dtype=types.fp16),
-                mb.TensorSpec(shape=(1, 1, 1, t_frames), dtype=types.fp16),
-                mb.TensorSpec(shape=(1, 1, 1, t_frames), dtype=types.fp16),
-            ],
-            opset_version=ct.target.iOS18,
-        )
-        def prog_masked(x, attn_mask, valid_mask):
-            return build_body(x, attn_mask, valid_mask)
-
-        prog_obj = prog_masked
-    else:
-        @mb.program(
-            input_specs=[
-                mb.TensorSpec(shape=(1, cfg.enc_hidden, 1, t_frames), dtype=types.fp16),
-                mb.TensorSpec(shape=(1, 1, 1, t_frames), dtype=types.fp16),
-            ],
-            opset_version=ct.target.iOS18,
-        )
-        def prog_unmasked(x, valid_mask):
-            return build_body(x, None, valid_mask)
-
-        prog_obj = prog_unmasked
-
-    return ct.convert(
-        prog_obj,
-        convert_to="mlprogram",
-        compute_precision=ct.precision.FLOAT16,
-        minimum_deployment_target=ct.target.iOS18,
-        skip_model_load=True,
-    )
-
-
-def audit_compressed_encoder_mil(
-    mlmodel,
-    cfg: CohereConfig,
-    *,
-    layer_start: int = 0,
-    layer_end: int | None = None,
-) -> dict[str, object]:
-    """Fail-closed audit asserting zero non-layer constants (`mul_*_y`, `cos_tbl`, `sin_tbl`, `l*_dw`) are quantized.
-
-    Every `constexpr_*` weight producer in the compressed MIL program must exclusively feed the `weight` input
-    of an allowlisted encoder linear conv op `l{i}_{suffix}` in `[layer_start, layer_end)`.
-    """
-    hi = cfg.enc_layers if layer_end is None else layer_end
-    allowed_linear_ops = frozenset(
-        f"l{i}_{suffix}"
-        for i in range(layer_start, hi)
-        for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
-    )
-    ops = list(mlmodel._mil_program.functions["main"].operations)
-    violations: list[str] = []
-    quantized_linear_producers: dict[str, str] = {}
-
-    for op in ops:
-        if not op.op_type.startswith("constexpr_"):
-            continue
-        out_vars = list(op.outputs)
-        names_to_check = [n for n in (op.name, *(v.name for v in out_vars)) if n]
-        for nm in names_to_check:
-            lower = nm.lower()
-            if "cos_tbl" in lower or "sin_tbl" in lower or (lower.startswith("mul_") and "_y" in lower):
-                violations.append(
-                    f"non-layer constant {nm!r} quantized via {op.op_type}"
-                )
-        children_seen = 0
-        for out_var in out_vars:
-            for child in out_var.child_ops:
-                children_seen += 1
-                is_allowed_weight = (
-                    child.op_type == "conv"
-                    and child.name in allowed_linear_ops
-                    and child.inputs.get("weight") is out_var
-                )
-                if not is_allowed_weight:
-                    violations.append(
-                        f"{op.op_type}({op.name or out_var.name}) feeds non-allowlisted consumer "
-                        f"{child.op_type}({child.name!r})"
-                    )
-                else:
-                    quantized_linear_producers[str(child.name)] = str(op.op_type)
-        if children_seen == 0:
-            violations.append(f"dangling {op.op_type}({op.name!r}) with zero consumers")
-
-    for op in ops:
-        if op.op_type == "conv" and op.name and op.name.endswith("_dw"):
-            w_op = op.inputs["weight"].op
-            if w_op is None or w_op.op_type != "const":
-                violations.append(
-                    f"depthwise conv {op.name} weight must remain FP16 const, got "
-                    f"{w_op.op_type if w_op is not None else None!r}"
-                )
-
-    if violations:
-        raise ValueError(
-            "Compressed MIL non-layer quantization audit FAILED: " + "; ".join(violations[:8])
-        )
-
-    return {
-        "layer_start": layer_start,
-        "layer_end": hi,
-        "quantized_linear_ops": len(quantized_linear_producers),
-        "quantized_non_layer_ops": 0,
-        "op_producers": quantized_linear_producers,
+def _stage_op_sets(
+    q4_plan_use: Mapping[str, tuple[PrecisionTier, str]],
+    override_linear_ops: Mapping[str, np.ndarray] | None,
+    l_lo: int,
+    l_hi: int,
+) -> tuple[set[str], set[str], set[str] | None]:
+    stage_fp16_ops = {
+        op
+        for op, (tier, _) in q4_plan_use.items()
+        if tier is PrecisionTier.FP16 and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
     }
+    stage_q8_ops = {
+        op
+        for op, (tier, _) in q4_plan_use.items()
+        if tier is PrecisionTier.Q8_CHANNEL and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+    }
+    stage_pre_pal_ops = (
+        {op for op in override_linear_ops if l_lo <= int(op.split("_", 1)[0][1:]) < l_hi}
+        if override_linear_ops is not None
+        else None
+    )
+    return stage_fp16_ops, stage_q8_ops, stage_pre_pal_ops
 
 
-def extract_compressed_q4_luts(mlmodel) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """Extracts exact `(lut_mat [G, 16], idx_mat [G, R*C])` pairs from compressed Q4 ops for reuse across buckets."""
-    luts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for op in mlmodel._mil_program.functions["main"].operations:
-        if op.op_type == "conv" and op.name:
-            wp = op.inputs["weight"].op
-            if wp is not None and wp.op_type == "constexpr_lut_to_dense":
-                lut = wp.inputs["lut"].val
-                idx = wp.inputs["indices"].val
-                n_g = int(lut.shape[0])
-                luts[str(op.name)] = (
-                    np.ascontiguousarray(lut.reshape(n_g, 16)),
-                    np.ascontiguousarray(idx.reshape(n_g, -1).astype(np.uint8)),
-                )
-    return luts
+def _initial_cached_q4_luts(
+    precision: str,
+    stage_pre_pal_ops: set[str] | None,
+    override_linear_ops: Mapping[str, np.ndarray] | None,
+) -> dict[str, tuple[np.ndarray, np.ndarray]] | None:
+    if precision == "q4" and stage_pre_pal_ops and isinstance(override_linear_ops, _PackedQ4Weights):
+        return {op: override_linear_ops.unpack_lut_and_indices(op) for op in stage_pre_pal_ops}
+    return None
 
 
-def _make_replay_q4_lut_fn(op_name: str, lut_mat: np.ndarray, idx_mat: np.ndarray):
-    cursor = [0]
-    n_groups = int(lut_mat.shape[0])
+def _compile_mlpackages(pkg_paths: Sequence[Path], out_dir: Path) -> list[float]:
+    def _compile_one(pkg_p: Path) -> float:
+        tc = time.time()
+        subprocess.run(
+            ["xcrun", "coremlcompiler", "compile", str(pkg_p), str(out_dir)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return time.time() - tc
 
-    def _replay(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        g = cursor[0]
-        if g >= n_groups:
-            raise ValueError(f"Cached Q4 LUT replay exhausted for {op_name}: group {g} >= {n_groups}")
-        if group_weight.size != idx_mat.shape[1]:
-            raise ValueError(
-                f"Cached Q4 LUT size mismatch for {op_name} group {g}: "
-                f"got {group_weight.size}, expected {idx_mat.shape[1]}"
-            )
-        cursor[0] = g + 1
-        return lut_mat[g], idx_mat[g]
-
-    return _replay
+    max_workers = max(1, min(len(pkg_paths), min((os.cpu_count() or 2) // 2, 3)))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        return list(pool.map(_compile_one, pkg_paths))
 
 
-def compress_cohere_encoder(
-    mlmodel,
+def _build_and_compress_stage(
+    weights: Mapping[str, np.ndarray],
     cfg: CohereConfig,
     precision: str,
     *,
-    layer_start: int = 0,
-    layer_end: int | None = None,
-    q8_protected_ops: set[str] | None = None,
-    fp16_protected_ops: set[str] | None = None,
-    pre_palettized_ops: set[str] | None = None,
-    cached_q4_luts: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
+    l_lo: int,
+    l_hi: int,
+    t_cap: int,
+    is_last: bool,
+    override_linear_ops: Mapping[str, np.ndarray] | None,
+    override_biases: Mapping[str, np.ndarray] | None,
+    stage_fp16_ops: set[str],
+    stage_q8_ops: set[str],
+    stage_pre_pal_ops: set[str] | None,
+    cached_q4_luts: Mapping[str, tuple[np.ndarray, np.ndarray]] | None,
 ):
-    """Applies W4 group-32 palettization to general body ops, Q8 to low-activation protected ops, and FP16 to
-    high-activation ops (`fp8_scale >= 150`) so ANE INT8 convs obey both the `|x_j| < 4096.0` (`2^12`, 16x
-    pre-scale) per-element input ceiling and the `+-32,768` (`x127` pre-scale) MAC accumulator limit.
-
-    Uses `global_config=None` with an explicit allowlist of stage linear conv ops (`l{i}_{suffix}`) so non-layer
-    constants — including RoPE `cos_tbl`/`sin_tbl` (`mul_*_y_0`), depthwise convs (`l{i}_dw`), and RMSNorm gammas —
-    always remain untouched FP16 `const` tensors, verified fail-closed by `audit_compressed_encoder_mil`.
-
-    When `pre_palettized_ops` is provided (from `--gptq-w4`), those ops extract their exact zero-loss 16-entry
-    FP16 LUTs directly via `_exact_q4_lut_fn` rather than re-running activation-blind k-means.
-
-    NOTE: `enable_per_channel_scale=False` is mandatory on CoreML iOS18/macOS15 because enabling it emits
-    chained `constexpr_blockwise_shift_scale` ops that fall back 100% to CPU (7.9x slower, 3x larger).
-    """
-    import coremltools as ct
-
-    hi = cfg.enc_layers if layer_end is None else layer_end
-    stage_linear_ops: tuple[str, ...] = tuple(
-        f"l{i}_{suffix}"
-        for i in range(layer_start, hi)
-        for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
+    fp16_model = build_stage_mil_program(
+        weights,
+        cfg,
+        layer_start=l_lo,
+        layer_end=l_hi,
+        t_frames=t_cap,
+        include_final_norm=is_last,
+        include_attn_mask=True,
+        single_output=True,
+        override_linear_ops=override_linear_ops,
+        override_biases=override_biases,
     )
-    dw_op_names = frozenset(f"l{i}_dw" for i in range(layer_start, hi))
-    valid_all_linear_ops = _expected_encoder_linear_ops(cfg)
-    fp16_ops = set(fp16_protected_ops) if fp16_protected_ops is not None else set()
-    q8_ops_raw = set(q8_protected_ops) if q8_protected_ops is not None else set()
-    pre_pal_ops = set(pre_palettized_ops) if pre_palettized_ops is not None else set()
-
-    if precision == "q8":
-        if pre_pal_ops:
-            raise ValueError("pre_palettized_ops is only valid when precision='q4'")
-        unknown_ops = sorted(fp16_ops - valid_all_linear_ops)
-        if unknown_ops:
-            raise ValueError(f"fp16_protected_ops contains unknown Cohere linear op(s): {unknown_ops[:5]}")
-        q8_op_cfg = ct.optimize.coreml.OpLinearQuantizerConfig(
-            mode="linear_symmetric",
-            dtype="int8",
-            granularity="per_channel",
-            weight_threshold=2048,
-        )
-        q8_configs: dict[str, object] = {
-            op_name: q8_op_cfg for op_name in stage_linear_ops if op_name not in fp16_ops
-        }
-        if q8_configs:
-            q_cfg = ct.optimize.coreml.OptimizationConfig(
-                global_config=None,
-                op_name_configs=q8_configs,
-            )
-            compressed = ct.optimize.coreml.linear_quantize_weights(mlmodel, config=q_cfg)
-        else:
-            compressed = mlmodel
-        audit_compressed_encoder_mil(compressed, cfg, layer_start=layer_start, layer_end=hi)
-        return compressed
-
-    if precision == "q4":
-        q8_ops = q8_ops_raw - fp16_ops
-        if pre_pal_ops:
-            collision = sorted(pre_pal_ops & (fp16_ops | q8_ops | dw_op_names))
-            if collision:
-                raise ValueError(
-                    f"pre_palettized_ops collides with protected/dw ops: {collision[:5]}"
-                )
-        unknown_ops = sorted((fp16_ops | q8_ops_raw | pre_pal_ops) - valid_all_linear_ops)
-        if unknown_ops:
-            raise ValueError(f"Protected/pre-palettized ops contain unknown Cohere linear op(s): {unknown_ops[:5]}")
-        kmeans_cfg = ct.optimize.coreml.OpPalettizerConfig(
-            nbits=4,
-            mode="kmeans",
-            granularity="per_grouped_channel",
-            group_size=32,
-            enable_per_channel_scale=False,
-            num_kmeans_workers=min(os.cpu_count() or 4, 8),
-            weight_threshold=2048,
-        )
-        custom_cfg = ct.optimize.coreml.OpPalettizerConfig(
-            mode="custom",
-            lut_function=_exact_q4_lut_fn,
-            granularity="per_grouped_channel",
-            group_size=32,
-            enable_per_channel_scale=False,
-            weight_threshold=2048,
-        )
-        pal_configs: dict[str, object] = {}
-        for op_name in stage_linear_ops:
-            if op_name in fp16_ops or op_name in q8_ops:
-                continue
-            if cached_q4_luts is not None and op_name in cached_q4_luts:
-                lm, im = cached_q4_luts[op_name]
-                pal_configs[op_name] = ct.optimize.coreml.OpPalettizerConfig(
-                    mode="custom",
-                    lut_function=_make_replay_q4_lut_fn(op_name, lm, im),
-                    granularity="per_grouped_channel",
-                    group_size=32,
-                    enable_per_channel_scale=False,
-                    weight_threshold=2048,
-                )
-            else:
-                pal_configs[op_name] = custom_cfg if op_name in pre_pal_ops else kmeans_cfg
-        if pal_configs:
-            pal_cfg = ct.optimize.coreml.OptimizationConfig(
-                global_config=None,
-                op_name_configs=pal_configs,
-            )
-            _reset_stale_palettize_pool()
-            palettized = ct.optimize.coreml.palettize_weights(mlmodel, config=pal_cfg)
-        else:
-            palettized = mlmodel
-        q8_promote = {
-            op_name: ct.optimize.coreml.OpLinearQuantizerConfig(
-                mode="linear_symmetric",
-                dtype="int8",
-                granularity="per_channel",
-                weight_threshold=2048,
-            )
-            for op_name in stage_linear_ops
-            if op_name in q8_ops
-        }
-        if q8_promote:
-            q8_cfg = ct.optimize.coreml.OptimizationConfig(global_config=None, op_name_configs=q8_promote)
-            compressed = ct.optimize.coreml.linear_quantize_weights(palettized, config=q8_cfg)
-        else:
-            compressed = palettized
-        audit_compressed_encoder_mil(compressed, cfg, layer_start=layer_start, layer_end=hi)
-        return compressed
-
-    raise ValueError(f"Unsupported precision {precision!r}")
-
-
-def inspect_compute_plan(mlmodelc_dir: Path, *, function_name: str | None = None) -> dict[str, object]:
-    # CoreML Python MLComputePlan exposes functions by name on multi-function models when loaded with default config,
-    # and we verify exact function placement via Swift/CoreML MLModelConfiguration.functionName when specified.
-    if function_name is not None:
-        swift_src = (
-            "import CoreML\nimport Foundation\n"
-            f"let url = URL(fileURLWithPath: {json.dumps(str(mlmodelc_dir))})\n"
-            "let cfg = MLModelConfiguration()\n"
-            "cfg.computeUnits = .cpuAndNeuralEngine\n"
-            f"cfg.functionName = {json.dumps(function_name)}\n"
-            "let plan = try await MLComputePlan.load(contentsOf: url, configuration: cfg)\n"
-            f"guard case let .program(prog) = plan.modelStructure,\n"
-            f"      let fn = prog.functions[{json.dumps(function_name)}] else {{\n"
-            '  fputs("Missing function in compiled model\\n", stderr)\n'
-            "  exit(1)\n"
-            "}\n"
-            "var total = 0, ane = 0, cpu = 0, gpu = 0\n"
-            "var nonAne: [(String, String)] = []\n"
-            "func walk(_ block: MLModelStructure.Program.Block) {\n"
-            "  for op in block.operations {\n"
-            "    let name = op.operatorName\n"
-            '    let kind = name.split(separator: ".").last.map(String.init) ?? name\n'
-            "    let u = plan.deviceUsage(for: op)\n"
-            '    if u == nil && kind != "const" && !kind.hasPrefix("constexpr_") {\n'
-            '      fputs("Missing compute placement for \\(name)\\n", stderr)\n'
-            "      exit(1)\n"
-            "    }\n"
-            "    if let u = u {\n"
-            "      total += 1\n"
-            "      switch u.preferred {\n"
-            "      case .neuralEngine: ane += 1\n"
-            "      case .cpu:\n"
-            "        cpu += 1\n"
-            '        nonAne.append(("CPU", name))\n'
-            "      case .gpu:\n"
-            "        gpu += 1\n"
-            '        nonAne.append(("GPU", name))\n'
-            "      @unknown default:\n"
-            '        fputs("Unknown compute placement for \\(name)\\n", stderr)\n'
-            "        exit(1)\n"
-            "      }\n"
-            "    }\n"
-            "    for sub in op.blocks {\n"
-            "      walk(sub)\n"
-            "    }\n"
-            "  }\n"
-            "}\n"
-            "walk(fn.block)\n"
-            "for (dev, opName) in nonAne {\n"
-            '  print("NON_ANE\\t\\(dev)\\t\\(opName)")\n'
-            "}\n"
-            'print("TOTAL\\t\\(total)\\t\\(ane)\\t\\(cpu)\\t\\(gpu)")\n'
-        )
-        with tempfile.TemporaryDirectory(prefix="cohere_mf_plan_") as td:
-            sf = Path(td) / "plan.swift"
-            sf.write_text(swift_src, encoding="utf-8")
-            proc = subprocess.run(["swift", str(sf)], capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-            raise RuntimeError(f"MultiFunction compute placement failed for {function_name}: {detail}")
-        total = ane = cpu = gpu = 0
-        non_ane_ops: list[dict[str, str]] = []
-        found_total = False
-        for line in proc.stdout.strip().splitlines():
-            cols = line.split("\t")
-            if cols[0] == "NON_ANE" and len(cols) >= 3:
-                non_ane_ops.append({"op": cols[2], "device": cols[1]})
-            elif cols[0] == "TOTAL" and len(cols) == 5:
-                total, ane, cpu, gpu = (int(x) for x in cols[1:5])
-                found_total = True
-        if not found_total or not total:
-            raise RuntimeError(f"No compute placement evidence for compiled model function {function_name}")
-        return {"total_ops": total, "ane_ops": ane, "cpu_ops": cpu, "gpu_ops": gpu, "non_ane_ops": non_ane_ops}
-
-    import coremltools as ct
-
-    plan = ct.models.compute_plan.MLComputePlan.load_from_path(
-        str(mlmodelc_dir),
-        compute_units=ct.ComputeUnit.CPU_AND_NE,
+    compressed = compress_cohere_encoder(
+        fp16_model,
+        cfg,
+        precision,
+        layer_start=l_lo,
+        layer_end=l_hi,
+        q8_protected_ops=stage_q8_ops,
+        fp16_protected_ops=stage_fp16_ops,
+        pre_palettized_ops=stage_pre_pal_ops,
+        cached_q4_luts=cached_q4_luts,
     )
-    program = plan.model_structure.program
-    stats: dict[str, object] = {"total_ops": 0, "ane_ops": 0, "cpu_ops": 0, "gpu_ops": 0, "non_ane_ops": []}
-
-    def walk(block) -> None:
-        for op in block.operations:
-            usage = plan.get_compute_device_usage_for_mlprogram_operation(op)
-            kind = op.operator_name.rsplit(".", 1)[-1]
-            if usage is None and kind != "const" and not kind.startswith("constexpr_"):
-                raise RuntimeError(f"Missing compute placement for {op.operator_name}")
-            if usage is not None:
-                stats["total_ops"] = int(stats["total_ops"]) + 1
-                dev = type(usage.preferred_compute_device).__name__
-                if dev == "MLNeuralEngineComputeDevice":
-                    stats["ane_ops"] = int(stats["ane_ops"]) + 1
-                elif dev == "MLCPUComputeDevice":
-                    stats["cpu_ops"] = int(stats["cpu_ops"]) + 1
-                    stats["non_ane_ops"].append({"op": op.operator_name, "device": "CPU"})
-                elif dev == "MLGPUComputeDevice":
-                    stats["gpu_ops"] = int(stats["gpu_ops"]) + 1
-                    stats["non_ane_ops"].append({"op": op.operator_name, "device": "GPU"})
-                else:
-                    raise RuntimeError(f"Unknown compute placement for {op.operator_name}: {dev}")
-            for sub in getattr(op, "blocks", ()):
-                walk(sub)
-
-    walk(program.functions["main"].block)
-    if not stats["total_ops"]:
-        raise RuntimeError("No compute placement evidence for compiled model")
-    return stats
+    del fp16_model
+    return compressed
 
 
-def inspect_compute_plans_batch(targets: Sequence[tuple[Path, str | None]]) -> list[dict[str, object]]:
-    """Checks MLComputePlan placement for multiple targets, batching multifunction checks into one `swift` run."""
-    if not targets:
-        return []
-    if len(targets) == 1 or all(fn_name is None for _, fn_name in targets):
-        return [inspect_compute_plan(path, function_name=fn_name) for path, fn_name in targets]
-
-    entries_swift = ",\n".join(
-        f"  ({json.dumps(str(path))}, {json.dumps(fn_name) if fn_name is not None else 'nil'})"
-        for path, fn_name in targets
-    )
-    swift_src = (
-        "import CoreML\nimport Foundation\n"
-        f"let targets: [(String, String?)] = [\n{entries_swift}\n]\n"
-        "for (idx, item) in targets.enumerated() {\n"
-        "  let url = URL(fileURLWithPath: item.0)\n"
-        "  let cfg = MLModelConfiguration()\n"
-        "  cfg.computeUnits = .cpuAndNeuralEngine\n"
-        "  if let fnName = item.1 { cfg.functionName = fnName }\n"
-        "  let plan = try await MLComputePlan.load(contentsOf: url, configuration: cfg)\n"
-        '  let fnKey = item.1 ?? "main"\n'
-        "  guard case let .program(prog) = plan.modelStructure,\n"
-        "        let fn = prog.functions[fnKey] else {\n"
-        '    fputs("Missing function \\(fnKey) in \\(item.0)\\n", stderr)\n'
-        "    exit(1)\n"
-        "  }\n"
-        "  var total = 0, ane = 0, cpu = 0, gpu = 0\n"
-        "  var nonAne: [(String, String)] = []\n"
-        "  func walk(_ block: MLModelStructure.Program.Block) {\n"
-        "    for op in block.operations {\n"
-        "      let name = op.operatorName\n"
-        '      let kind = name.split(separator: ".").last.map(String.init) ?? name\n'
-        "      let u = plan.deviceUsage(for: op)\n"
-        '      if u == nil && kind != "const" && !kind.hasPrefix("constexpr_") {\n'
-        '        fputs("Missing compute placement for \\(name)\\n", stderr)\n'
-        "        exit(1)\n"
-        "      }\n"
-        "      if let u = u {\n"
-        "        total += 1\n"
-        "        switch u.preferred {\n"
-        "        case .neuralEngine: ane += 1\n"
-        "        case .cpu:\n"
-        "          cpu += 1\n"
-        '          nonAne.append(("CPU", name))\n'
-        "        case .gpu:\n"
-        "          gpu += 1\n"
-        '          nonAne.append(("GPU", name))\n'
-        "        @unknown default:\n"
-        '          fputs("Unknown compute placement for \\(name)\\n", stderr)\n'
-        "          exit(1)\n"
-        "        }\n"
-        "      }\n"
-        "      for sub in op.blocks { walk(sub) }\n"
-        "    }\n"
-        "  }\n"
-        "  walk(fn.block)\n"
-        "  for (dev, opName) in nonAne {\n"
-        '    print("NON_ANE\\t\\(idx)\\t\\(dev)\\t\\(opName)")\n'
-        "  }\n"
-        '  print("TOTAL\\t\\(idx)\\t\\(total)\\t\\(ane)\\t\\(cpu)\\t\\(gpu)")\n'
-        "}\n"
-    )
-    with tempfile.TemporaryDirectory(prefix="cohere_mf_plan_batch_") as td:
-        sf = Path(td) / "plan_batch.swift"
-        sf.write_text(swift_src, encoding="utf-8")
-        proc = subprocess.run(["swift", str(sf)], capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-        raise RuntimeError(f"Batched MultiFunction compute placement failed: {detail}")
-
-    results: list[dict[str, object] | None] = [None] * len(targets)
-    non_ane_by_idx: list[list[dict[str, str]]] = [[] for _ in targets]
-    for line in proc.stdout.strip().splitlines():
-        cols = line.split("\t")
-        if cols[0] == "NON_ANE" and len(cols) >= 4:
-            non_ane_by_idx[int(cols[1])].append({"op": cols[3], "device": cols[2]})
-        elif cols[0] == "TOTAL" and len(cols) == 6:
-            idx = int(cols[1])
-            total, ane, cpu, gpu = (int(x) for x in cols[2:6])
-            if not total:
-                raise RuntimeError(f"No compute placement evidence for {targets[idx]}")
-            results[idx] = {
-                "total_ops": total,
-                "ane_ops": ane,
-                "cpu_ops": cpu,
-                "gpu_ops": gpu,
-                "non_ane_ops": non_ane_by_idx[idx],
-            }
-    if any(r is None for r in results):
-        missing = [i for i, r in enumerate(results) if r is None]
-        raise RuntimeError(f"Missing batched MLComputePlan output for target indices {missing}")
-    return [r for r in results if r is not None]
-
+def _record_stage_plan_stats(
+    report: dict[str, object],
+    stage_bytes_by_bucket: dict[int, list[int]],
+    plan_stats: dict[str, object],
+    *,
+    key: str,
+    label: str,
+    l_lo: int,
+    l_hi: int,
+    t_cap: int,
+    t0: float,
+    compile_s: float,
+    size_b: int,
+    multifunction: bool,
+) -> None:
+    if not plan_stats["ane_ops"] or plan_stats["ane_ops"] != plan_stats["total_ops"]:
+        extra = "" if multifunction else f", non_ane={plan_stats['non_ane_ops'][:5]}"
+        raise RuntimeError(
+            f"ANE offload gate FAILED on {label}: cpu_ops={plan_stats['cpu_ops']}, "
+            f"gpu_ops={plan_stats['gpu_ops']}{extra}"
+        )
+    stage_bytes_by_bucket[t_cap].append(size_b)
+    plan_stats["layer_start"] = l_lo
+    plan_stats["layer_end"] = l_hi
+    plan_stats["compile_s"] = round(compile_s, 3)
+    plan_stats["export_s"] = round(time.time() - t0, 3)
+    plan_stats["size_bytes"] = size_b
+    if multifunction:
+        plan_stats["multifunction"] = True
+    report["buckets"][key] = plan_stats
 
 
 def export_cohere_bundle(
@@ -1198,7 +441,8 @@ def export_cohere_bundle(
         override_biases: dict[str, np.ndarray] | None = None
         gptq_report: dict[str, object] | None = None
         if gptq_w4:
-            assert loaded_calib_audio is not None and clean_calib_audio is not None
+            if loaded_calib_audio is None or clean_calib_audio is None:
+                raise RuntimeError("gptq_w4=True requires loaded clean and calibration audio clips")
             jlens_chan_w: np.ndarray | None = None
             jlens_report: dict[str, object] | None = None
             if gptq_jlens:
@@ -1381,58 +625,30 @@ def export_cohere_bundle(
                     t0 = time.time()
                     is_last = s_idx + 1 == len(stage_ranges)
                     stage_stem = "encoder" if len(stage_ranges) == 1 else f"encoder_s{s_idx}"
-                    stage_fp16_ops = {
-                        op
-                        for op, (tier, _) in q4_plan_use.items()
-                        if tier is PrecisionTier.FP16 and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
-                    }
-                    stage_q8_ops = {
-                        op
-                        for op, (tier, _) in q4_plan_use.items()
-                        if tier is PrecisionTier.Q8_CHANNEL and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
-                    }
-                    stage_pre_pal_ops = (
-                        {op for op in override_linear_ops if l_lo <= int(op.split("_", 1)[0][1:]) < l_hi}
-                        if override_linear_ops is not None
-                        else None
+                    stage_fp16_ops, stage_q8_ops, stage_pre_pal_ops = _stage_op_sets(
+                        q4_plan_use, override_linear_ops, l_lo, l_hi
                     )
                     tmp_s = tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix=f"cohere_{stage_stem}_mf_"))
                     desc = ct.utils.MultiFunctionDescriptor()
-                    cached_luts: dict[str, tuple[np.ndarray, np.ndarray]] | None = (
-                        {op: override_linear_ops.unpack_lut_and_indices(op) for op in stage_pre_pal_ops}
-                        if (
-                            precision == "q4"
-                            and stage_pre_pal_ops
-                            and isinstance(override_linear_ops, _PackedQ4Weights)
-                        )
-                        else None
-                    )
+                    cached_luts = _initial_cached_q4_luts(precision, stage_pre_pal_ops, override_linear_ops)
                     for b_idx, t_cap in enumerate(sorted_buckets):
                         print(
                             f"[cohere_coreml] Building shared-weight {stage_stem}:t{t_cap} L{l_lo}..L{l_hi - 1}...",
                             flush=True,
                         )
-                        fp16_model = build_stage_mil_program(
+                        compressed = _build_and_compress_stage(
                             weights,
                             cfg,
-                            layer_start=l_lo,
-                            layer_end=l_hi,
-                            t_frames=t_cap,
-                            include_final_norm=is_last,
-                            include_attn_mask=True,
-                            single_output=True,
+                            precision,
+                            l_lo=l_lo,
+                            l_hi=l_hi,
+                            t_cap=t_cap,
+                            is_last=is_last,
                             override_linear_ops=override_linear_ops,
                             override_biases=override_biases,
-                        )
-                        compressed = compress_cohere_encoder(
-                            fp16_model,
-                            cfg,
-                            precision,
-                            layer_start=l_lo,
-                            layer_end=l_hi,
-                            q8_protected_ops=stage_q8_ops,
-                            fp16_protected_ops=stage_fp16_ops,
-                            pre_palettized_ops=stage_pre_pal_ops,
+                            stage_fp16_ops=stage_fp16_ops,
+                            stage_q8_ops=stage_q8_ops,
+                            stage_pre_pal_ops=stage_pre_pal_ops,
                             cached_q4_luts=cached_luts,
                         )
                         if b_idx == 0 and precision == "q4":
@@ -1440,7 +656,7 @@ def export_cohere_bundle(
                         sub_pkg = Path(tmp_s) / f"{stage_stem}_t{t_cap}.mlpackage"
                         compressed.save(str(sub_pkg))
                         desc.add_function(str(sub_pkg), src_function_name="main", target_function_name=f"t{t_cap}")
-                        del fp16_model, compressed
+                        del compressed
                         gc.collect()
                     del cached_luts
                     desc.default_function_name = f"t{sorted_buckets[-1]}"
@@ -1451,19 +667,7 @@ def export_cohere_bundle(
                         shutil.rmtree(dst_mlmodelc)
                     stage_meta.append((stage_stem, l_lo, l_hi, t0, merged_pkg))
 
-                def _compile_pkg(pkg_p: Path) -> float:
-                    tc = time.time()
-                    subprocess.run(
-                        ["xcrun", "coremlcompiler", "compile", str(pkg_p), str(out_dir)],
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
-                    return time.time() - tc
-
-                max_workers = max(1, min(len(stage_meta), min((os.cpu_count() or 2) // 2, 3)))
-                with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    compile_times = list(pool.map(_compile_pkg, [m[4] for m in stage_meta]))
+                compile_times = _compile_mlpackages([m[4] for m in stage_meta], out_dir)
 
             plan_targets: list[tuple[Path, str | None]] = []
             plan_meta: list[tuple[str, int, int, int, float, float, int]] = []
@@ -1479,19 +683,20 @@ def export_cohere_bundle(
                 plan_meta, all_plans, strict=True
             ):
                 fn_name = f"t{t_cap}"
-                if not plan_stats["ane_ops"] or plan_stats["ane_ops"] != plan_stats["total_ops"]:
-                    raise RuntimeError(
-                        f"ANE offload gate FAILED on {stage_stem}:{fn_name}: "
-                        f"cpu_ops={plan_stats['cpu_ops']}, gpu_ops={plan_stats['gpu_ops']}"
-                    )
-                stage_bytes_by_bucket[t_cap].append(size_b)
-                plan_stats["layer_start"] = l_lo
-                plan_stats["layer_end"] = l_hi
-                plan_stats["compile_s"] = round(compile_s, 3)
-                plan_stats["export_s"] = round(time.time() - t0, 3)
-                plan_stats["size_bytes"] = size_b
-                plan_stats["multifunction"] = True
-                report["buckets"][f"{stage_stem}_{fn_name}"] = plan_stats
+                _record_stage_plan_stats(
+                    report,
+                    stage_bytes_by_bucket,
+                    plan_stats,
+                    key=f"{stage_stem}_{fn_name}",
+                    label=f"{stage_stem}:{fn_name}",
+                    l_lo=l_lo,
+                    l_hi=l_hi,
+                    t_cap=t_cap,
+                    t0=t0,
+                    compile_s=compile_s,
+                    size_b=size_b,
+                    multifunction=True,
+                )
                 print(
                     f"[cohere_coreml] {stage_stem}.mlmodelc[{fn_name}]: "
                     f"{plan_stats['ane_ops']}/{plan_stats['total_ops']} ANE ops, "
@@ -1507,24 +712,8 @@ def export_cohere_bundle(
                         t0 = time.time()
                         is_last = s_idx + 1 == len(stage_ranges)
                         stem = f"encoder_t{t_cap}" if len(stage_ranges) == 1 else f"encoder_s{s_idx}_t{t_cap}"
-                        stage_fp16_ops = {
-                            op
-                            for op, (tier, _) in q4_plan_use.items()
-                            if tier is PrecisionTier.FP16 and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
-                        }
-                        stage_q8_ops = {
-                            op
-                            for op, (tier, _) in q4_plan_use.items()
-                            if tier is PrecisionTier.Q8_CHANNEL and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
-                        }
-                        stage_pre_pal_ops = (
-                            {
-                                op
-                                for op in override_linear_ops
-                                if l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
-                            }
-                            if override_linear_ops is not None
-                            else None
+                        stage_fp16_ops, stage_q8_ops, stage_pre_pal_ops = _stage_op_sets(
+                            q4_plan_use, override_linear_ops, l_lo, l_hi
                         )
                         print(
                             f"[cohere_coreml] Building {stem} L{l_lo}..L{l_hi - 1} "
@@ -1532,41 +721,28 @@ def export_cohere_bundle(
                             f"GPTQ_W4_ops={len(stage_pre_pal_ops) if stage_pre_pal_ops else 0})...",
                             flush=True,
                         )
-                        fp16_model = build_stage_mil_program(
-                            weights,
-                            cfg,
-                            layer_start=l_lo,
-                            layer_end=l_hi,
-                            t_frames=t_cap,
-                            include_final_norm=is_last,
-                            include_attn_mask=True,
-                            single_output=True,
-                            override_linear_ops=override_linear_ops,
-                            override_biases=override_biases,
-                        )
+                        stage_cached_luts = cached_luts_by_stage.get(s_idx)
+                        if stage_cached_luts is None:
+                            stage_cached_luts = _initial_cached_q4_luts(
+                                precision, stage_pre_pal_ops, override_linear_ops
+                            )
                         print(
                             f"[cohere_coreml] Compressing {stem} (precision={precision}, T={t_cap})...",
                             flush=True,
                         )
-                        stage_cached_luts = cached_luts_by_stage.get(s_idx)
-                        if (
-                            stage_cached_luts is None
-                            and precision == "q4"
-                            and stage_pre_pal_ops
-                            and isinstance(override_linear_ops, _PackedQ4Weights)
-                        ):
-                            stage_cached_luts = {
-                                op: override_linear_ops.unpack_lut_and_indices(op) for op in stage_pre_pal_ops
-                            }
-                        compressed = compress_cohere_encoder(
-                            fp16_model,
+                        compressed = _build_and_compress_stage(
+                            weights,
                             cfg,
                             precision,
-                            layer_start=l_lo,
-                            layer_end=l_hi,
-                            q8_protected_ops=stage_q8_ops,
-                            fp16_protected_ops=stage_fp16_ops,
-                            pre_palettized_ops=stage_pre_pal_ops,
+                            l_lo=l_lo,
+                            l_hi=l_hi,
+                            t_cap=t_cap,
+                            is_last=is_last,
+                            override_linear_ops=override_linear_ops,
+                            override_biases=override_biases,
+                            stage_fp16_ops=stage_fp16_ops,
+                            stage_q8_ops=stage_q8_ops,
+                            stage_pre_pal_ops=stage_pre_pal_ops,
                             cached_q4_luts=stage_cached_luts,
                         )
                         if precision == "q4" and s_idx not in cached_luts_by_stage:
@@ -1577,40 +753,30 @@ def export_cohere_bundle(
                         dst_mlmodelc = out_dir / f"{stem}.mlmodelc"
                         if dst_mlmodelc.exists():
                             shutil.rmtree(dst_mlmodelc)
-                        del fp16_model, compressed
+                        del compressed
                         gc.collect()
                         job_meta.append((stem, l_lo, l_hi, t_cap, t0, pkg_path))
 
-                def _compile_stage(pkg_p: Path) -> float:
-                    tc = time.time()
-                    subprocess.run(
-                        ["xcrun", "coremlcompiler", "compile", str(pkg_p), str(out_dir)],
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
-                    return time.time() - tc
-
-                max_workers = max(1, min(len(job_meta), min((os.cpu_count() or 2) // 2, 3)))
-                with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    compile_times = list(pool.map(_compile_stage, [m[5] for m in job_meta]))
+                compile_times = _compile_mlpackages([m[5] for m in job_meta], out_dir)
 
             for (stem, l_lo, l_hi, t_cap, t0, _), compile_s in zip(job_meta, compile_times, strict=True):
                 dst_mlmodelc = out_dir / f"{stem}.mlmodelc"
                 plan_stats = inspect_compute_plan(dst_mlmodelc)
-                if not plan_stats["ane_ops"] or plan_stats["ane_ops"] != plan_stats["total_ops"]:
-                    raise RuntimeError(
-                        f"ANE offload gate FAILED on {stem}: cpu_ops={plan_stats['cpu_ops']}, "
-                        f"gpu_ops={plan_stats['gpu_ops']}, non_ane={plan_stats['non_ane_ops'][:5]}"
-                    )
                 size_b = sum(p.stat().st_size for p in dst_mlmodelc.rglob("*") if p.is_file())
-                stage_bytes_by_bucket[t_cap].append(size_b)
-                plan_stats["layer_start"] = l_lo
-                plan_stats["layer_end"] = l_hi
-                plan_stats["compile_s"] = round(compile_s, 3)
-                plan_stats["export_s"] = round(time.time() - t0, 3)
-                plan_stats["size_bytes"] = size_b
-                report["buckets"][stem] = plan_stats
+                _record_stage_plan_stats(
+                    report,
+                    stage_bytes_by_bucket,
+                    plan_stats,
+                    key=stem,
+                    label=stem,
+                    l_lo=l_lo,
+                    l_hi=l_hi,
+                    t_cap=t_cap,
+                    t0=t0,
+                    compile_s=compile_s,
+                    size_b=size_b,
+                    multifunction=False,
+                )
                 print(
                     f"[cohere_coreml] {stem}.mlmodelc: {plan_stats['ane_ops']}/{plan_stats['total_ops']} "
                     f"ANE ops, {size_b / (1024 * 1024):.1f} MiB, compiled in {compile_s:.2f}s",

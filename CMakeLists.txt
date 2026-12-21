@@ -89,7 +89,9 @@ target_link_libraries(dictate_int8 PRIVATE "-framework Accelerate")
 
 # 3a. Cohere Transcribe 2.0 CoreML ANE backend (CoreML ANE encoder + CPU INT8/Q4 GQA/SwiGLU decoder, 0% GPU).
 add_library(dictate_cohere_core STATIC
+  src/asr/cohere/cohere_align.cpp
   src/asr/cohere/cohere_cpu.cpp
+  src/asr/cohere/cohere_frontend.cpp
   src/asr/cohere/cohere_kernels.cpp
   src/asr/cohere/cohere_loader.cpp
   src/asr/cohere/cohere_vocab.cpp
@@ -101,7 +103,9 @@ target_link_libraries(dictate_cohere_core PUBLIC dictate_core dictate_asr dictat
 
 add_library(dictate_cohere_coreml STATIC
   src/asr/cohere/cohere_coreml.mm
-  src/asr/cohere/e5rt_cache.cpp)
+  src/asr/cohere/cohere_coreml_loader.mm
+  src/asr/cohere/e5rt_cache.cpp
+  src/asr/cohere/e5rt_platform.mm)
 target_include_directories(dictate_cohere_coreml PUBLIC src)
 target_compile_options(dictate_cohere_coreml PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_compile_definitions(dictate_cohere_coreml PRIVATE ACCELERATE_NEW_LAPACK)
@@ -141,6 +145,7 @@ target_link_libraries(dictate_platform PUBLIC dictate_core
 
 # 5. Daemon: Unix domain socket IPC + kqueue reactor + live dictation FSM.
 add_library(dictate_daemon STATIC
+  src/daemon/engine_actor.cpp
   src/daemon/ipc.cpp
   src/daemon/server.cpp)
 target_include_directories(dictate_daemon PUBLIC src)

@@ -1368,7 +1368,7 @@ def test_spanish_400_codeswitch_hesitation_clustered_sign_test_and_hirschberg() 
         assert tp == r_cnt
 
     # Also verify exactness when the Hirschberg recursion executes on a >250k-cell mismatched core.
-    rng = am.np.random.default_rng(7)
+    rng = np.random.default_rng(7)
     vocab = ["alpha", "beta", "gamma", "delta", "eps"]
     r_toks = [vocab[int(i)] + ("," if k % 4 == 0 else "") for k, i in enumerate(rng.integers(0, 5, size=550))]
     h_toks = [vocab[int(i)] + ("," if k % 4 == 0 else "") for k, i in enumerate(rng.integers(0, 5, size=550))]

@@ -191,6 +191,8 @@ class PackedStringTable {
     size_t size() const noexcept { return offsets_.empty() ? 0 : (offsets_.size() - 1); }
     bool empty() const noexcept { return size() == 0; }
     size_t arena_bytes() const noexcept { return bytes_.size(); }
+    const char *bytes_data() const noexcept { return bytes_.data(); }
+    const uint32_t *offsets_data() const noexcept { return offsets_.data(); }
 
     void clear() noexcept {
         std::vector<char>().swap(bytes_);

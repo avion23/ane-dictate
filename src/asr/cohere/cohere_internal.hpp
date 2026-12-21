@@ -1,9 +1,9 @@
 #pragma once
+#include "asr/cohere/cohere_align.hpp"
 #include "asr/cohere/cohere_cpu.hpp"
 #include "asr/cohere/cohere_kernels.hpp"
 #include "ane/safetensors.hpp"
 #include "asr/dsp_frontend.hpp"
-#include "core/utf8.hpp"
 
 #include <algorithm>
 #include <arm_neon.h>
@@ -28,30 +28,6 @@ constexpr size_t align_up_32(size_t n) noexcept { return (n + 31u) & ~size_t(31u
 inline constexpr std::string_view kSentencePieceSpace = "\xE2\x96\x81";
 void decode_vocab_piece_into(std::string_view piece, std::string &out);
 void validate_cohere_vocab(const CohereVocab &v);
-constexpr bool is_cohere_punct_cp(uint32_t cp) noexcept {
-    if (cp < 0x80u) {
-        return cp == '.' || cp == ',' || cp == '!' || cp == '?' || cp == ';' || cp == ':' || cp == '(' || cp == ')' ||
-               cp == '[' || cp == ']' || cp == '"' || cp == '\'';
-    }
-    return cp == 0x00A1u || cp == 0x00ABu || cp == 0x00BBu || cp == 0x00BFu || cp == 0x060Cu || cp == 0x061Bu ||
-           cp == 0x061Fu || (cp >= 0x2018u && cp <= 0x201Fu) || cp == 0x2026u || cp == 0x2039u || cp == 0x203Au ||
-           cp == 0x3001u || cp == 0x3002u || (cp >= 0x300Cu && cp <= 0x300Fu) || cp == 0xFF01u || cp == 0xFF08u ||
-           cp == 0xFF09u || cp == 0xFF0Cu || cp == 0xFF1Au || cp == 0xFF1Bu || cp == 0xFF1Fu;
-}
-
-constexpr bool is_punct_only_slice(std::string_view s) noexcept {
-    for (size_t pos = 0; pos < s.size();) {
-        if (!is_cohere_punct_cp(decode_utf8_advance(s, pos)))
-            return false;
-    }
-    return true;
-}
-
-static_assert(is_punct_only_slice("...\xE2\x80\x9D") && !is_punct_only_slice("a."));
-
-constexpr bool is_word_space_byte(char ch) noexcept {
-    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
-}
 
 template <typename Vec> inline size_t vec_capacity_bytes(const Vec &v) noexcept {
     return v.capacity() * sizeof(typename Vec::value_type);
