@@ -38,16 +38,16 @@ from ane_weights.cohere.compute_plan import (  # noqa: F401
     inspect_compute_plans_batch,
 )
 from ane_weights.cohere.cpu_head_export import (  # noqa: F401
-    _map_hf_decoder_key_to_cpu_head_keys,
-    _OverlayWeights,
-    _verify_and_extract_derived_head_deltas,
+    OverlayWeights,
     export_cpu_head_and_vocab,
+    map_hf_decoder_key_to_cpu_head_keys,
     reconcile_derived_cpu_head,
+    verify_and_extract_derived_head_deltas,
 )
 from ane_weights.cohere.encoder_gptq import (  # noqa: F401
-    _apply_gptaq_teacher_shift,
-    _inv_residual_frame_weights,
-    _normalize_bounded_row_weights,
+    apply_gptaq_teacher_shift,
+    inv_residual_frame_weights,
+    normalize_bounded_row_weights,
     run_sequential_cohere_gptq_w4,
 )
 from ane_weights.cohere.hf_bundle import (
@@ -55,35 +55,35 @@ from ane_weights.cohere.hf_bundle import (
     write_cohere_bundle_manifest,
 )
 from ane_weights.cohere.mil_encoder import (  # noqa: F401
-    _make_replay_q4_lut_fn,
-    _reset_stale_palettize_pool,
     audit_compressed_encoder_mil,
     build_stage_mil_program,
     compress_cohere_encoder,
     extract_compressed_q4_luts,
+    make_replay_q4_lut_fn,
+    reset_stale_palettize_pool,
 )
-from ane_weights.cohere.model import _conv2d_3x3_s2_pad1, fold_depthwise_bn  # noqa: F401
+from ane_weights.cohere.model import conv2d_3x3_s2_pad1, fold_depthwise_bn  # noqa: F401
 from ane_weights.cohere.quant_pack import (  # noqa: F401
     GptqMomentMode,
+    PackedQ4Weights,
     StreamingHessian,
-    _checked_f16,
-    _cohere_conv_dw_silu_gauged,
-    _cohere_q8_sym_codes,
-    _dequantize_matrix4_b64,
-    _exact_q4_lut_fn,
-    _expected_encoder_linear_ops,
-    _is_pre_palettized_q4,
-    _pack_q4_lut_tensor,
-    _PackedQ4Weights,
-    _sigmoid_np,
-    _silu_np,
-    _simulate_q8_per_channel,
+    checked_f16,
     cohere_ane_rmsnorm,
+    cohere_conv_dw_silu_gauged,
+    cohere_q8_sym_codes,
+    dequantize_matrix4_b64,
+    exact_q4_lut_fn,
+    expected_encoder_linear_ops,
+    is_pre_palettized_q4,
+    pack_q4_lut_tensor,
     profile_cohere_pw2_fp8_scales,
     psd_gram_factor,
     quantize_matrix4_b64,
     quantize_matrix8_i8,
     rope_cos_sin_tables,
+    sigmoid_np,
+    silu_np,
+    simulate_q8_per_channel,
 )
 from ane_weights.cohere.spec import (
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
@@ -171,7 +171,7 @@ def _initial_cached_q4_luts(
     stage_pre_pal_ops: set[str] | None,
     override_linear_ops: Mapping[str, np.ndarray] | None,
 ) -> dict[str, tuple[np.ndarray, np.ndarray]] | None:
-    if precision == "q4" and stage_pre_pal_ops and isinstance(override_linear_ops, _PackedQ4Weights):
+    if precision == "q4" and stage_pre_pal_ops and isinstance(override_linear_ops, PackedQ4Weights):
         return {op: override_linear_ops.unpack_lut_and_indices(op) for op in stage_pre_pal_ops}
     return None
 
@@ -411,7 +411,7 @@ def export_cohere_bundle(
                 require_complete_fp8=bool(fp8_scales),
             )
         else:
-            valid_ops = _expected_encoder_linear_ops(cfg)
+            valid_ops = expected_encoder_linear_ops(cfg)
             unknown_plan_ops = sorted(set(q4_plan) - valid_ops)
             if unknown_plan_ops:
                 raise ValueError(f"Precomputed q4_plan contains unknown op(s): {unknown_plan_ops[:5]}")

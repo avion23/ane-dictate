@@ -9,10 +9,10 @@ from enum import StrEnum
 import numpy as np
 
 from ane_weights.gptq import (
-    _quantize_groups_to_sorted_lut,
     batched_greedy_d2_kmeans_1d_fp16,
     gptq_quantize_matrix,
     oas_uncentered_moment,
+    quantize_groups_to_sorted_lut,
 )
 
 
@@ -154,7 +154,7 @@ class HealingFSM:
         )
 
 
-def _lloyd_1d_centroids(values: np.ndarray, n_centroids: int = 16, iters: int = 8) -> np.ndarray:
+def lloyd_1d_centroids(values: np.ndarray, n_centroids: int = 16, iters: int = 8) -> np.ndarray:
     """Deterministic quantile-seeded 1D Lloyd k-means centroids for 4-bit LUT palettization."""
     flat = values.reshape(-1)
     qs = np.linspace(0.5 / n_centroids, 1.0 - 0.5 / n_centroids, n_centroids)
@@ -350,7 +350,7 @@ def solve_moment_gptq_w4(
         ones = np.ones(in_c, dtype=np.float64)
         n_groups = out_c // group_rows
         c_rtn = batched_greedy_d2_kmeans_1d_fp16(w.reshape(n_groups, group_rows, in_c), ones, n_centroids=n_centroids)
-        w_rtn = _quantize_groups_to_sorted_lut(w, c_rtn, group_rows)
+        w_rtn = quantize_groups_to_sorted_lut(w, c_rtn, group_rows)
         diff_r = w - w_rtn
         mse_rtn = _checked_quadratic_mse(diff_r, "RTN")
     else:

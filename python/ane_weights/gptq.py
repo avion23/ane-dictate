@@ -614,7 +614,7 @@ def _fill_distinct_weighted_centroids(
     return np.sort(np.asarray(selected, dtype=np.float64))
 
 
-def _searchsorted_2d_left(b_v: np.ndarray, q: np.ndarray) -> np.ndarray:
+def searchsorted_2d_left(b_v: np.ndarray, q: np.ndarray) -> np.ndarray:
     """Vectorized branchless flat-indexed 2D lower-bound searchsorted (side='left') across G sorted rows."""
     n_g, b_len = b_v.shape
     if b_len == 0 or q.size == 0:
@@ -816,14 +816,14 @@ def batched_greedy_d2_kmeans_1d_fp16(
             idx_mid = np.where(has_l, b_len, 0)
         else:
             c_mids = 0.5 * (cents[:, :-1] + cents[:, 1:])  # [G, r - 1]
-            mid_pad = np.concatenate([zeros_col, _searchsorted_2d_left(b_v, c_mids), full_col], axis=1)
+            mid_pad = np.concatenate([zeros_col, searchsorted_2d_left(b_v, c_mids), full_col], axis=1)
             idx_mid = mid_pad[g_idx, j]
 
         x_l = np.where(has_l, 0.5 * (safe_cl + b_v), 0.0)
-        idx_l = np.where(has_l, np.minimum(_searchsorted_2d_left(b_v, x_l), idx_mid), 0)
+        idx_l = np.where(has_l, np.minimum(searchsorted_2d_left(b_v, x_l), idx_mid), 0)
 
         x_r = np.where(has_r, 0.5 * (b_v + safe_cr), 0.0)
-        idx_r = np.where(has_r, np.maximum(_searchsorted_2d_left(b_v, x_r), idx_mid), b_len)
+        idx_r = np.where(has_r, np.maximum(searchsorted_2d_left(b_v, x_r), idx_mid), b_len)
 
         w_l = p0[g_idx, idx_mid] - p0[g_idx, idx_l]
         wv_l = p1[g_idx, idx_mid] - p1[g_idx, idx_l]
@@ -847,7 +847,7 @@ def batched_greedy_d2_kmeans_1d_fp16(
         prev_splits: np.ndarray | None = None
         for _ in range(n_iter):
             mids = 0.5 * (cents[:, :-1] + cents[:, 1:])
-            splits = _searchsorted_2d_left(b_v, mids)
+            splits = searchsorted_2d_left(b_v, mids)
             if prev_splits is not None and np.array_equal(splits, prev_splits):
                 break
             splits_pad[:, 1:-1] = splits
@@ -938,7 +938,7 @@ def weighted_kmeans_1d_fp16(
     return u_c
 
 
-def _quantize_groups_to_sorted_lut(values_2d: np.ndarray, c_matrix: np.ndarray, group_size: int) -> np.ndarray:
+def quantize_groups_to_sorted_lut(values_2d: np.ndarray, c_matrix: np.ndarray, group_size: int) -> np.ndarray:
     """L2-tiled nearest-centroid LUT projection using stride-16 1D branchless binary search for 16-entry LUTs."""
     out_c, in_c = values_2d.shape
     n_groups, n_centroids = c_matrix.shape
@@ -1340,7 +1340,7 @@ def gptq_quantize_matrix(
                 row_weights=lut_rw,
                 n_centroids=n_centroids,
             )
-            q_rtn0 = _quantize_groups_to_sorted_lut(w_orig, c_mat, group_size).astype(np.float16)
+            q_rtn0 = quantize_groups_to_sorted_lut(w_orig, c_mat, group_size).astype(np.float16)
             if sweep_cache is not None and lut_key is not None:
                 sweep_cache._put_bounded(sweep_cache._lut_cache, lut_key, _CachedLutEntry(c_mat=c_mat, q_rtn0=q_rtn0))
 
@@ -1598,7 +1598,7 @@ def gptq_quantize_matrix(
     return out_f16.astype(np.float32).reshape(orig_shape)
 
 
-def _project_psd_symmetric(mat: np.ndarray, *, copy: bool = True) -> np.ndarray:
+def project_psd_symmetric(mat: np.ndarray, *, copy: bool = True) -> np.ndarray:
     """Symmetrizes a finite square matrix, clamps negative diagonal entries to zero, and projects PSD if needed."""
     cov = mat + mat.T
     cov *= 0.5
@@ -1641,7 +1641,7 @@ def centered_covariance(second_moment: np.ndarray, mean: np.ndarray) -> np.ndarr
     if s.shape[0] == 0:
         return s.copy()
 
-    return _project_psd_symmetric(s - np.outer(mu, mu), copy=False)
+    return project_psd_symmetric(s - np.outer(mu, mu), copy=False)
 
 
 def gptq_bias_correction(
@@ -1724,7 +1724,7 @@ def oas_uncentered_moment(
         raise ValueError(f"base_ridge must be finite and >= 0, got {base_ridge}")
 
     if covariance is not None:
-        cov = cov_in if assume_psd else _project_psd_symmetric(cov_in)
+        cov = cov_in if assume_psd else project_psd_symmetric(cov_in)
     else:
         cov = centered_covariance(s, mu)
     mu_outer = np.outer(mu, mu)

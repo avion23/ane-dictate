@@ -12,16 +12,16 @@ from ane_weights.cohere.model import fold_depthwise_bn
 from ane_weights.cohere.quant_pack import (
     AneEncoderGaugeContext,
     GptqMomentMode,
+    PackedQ4Weights,
     StreamingHessian,
-    _checked_f16,
-    _cohere_conv_dw_silu_gauged,
-    _cohere_q8_sym_codes,
-    _PackedQ4Weights,
-    _sigmoid_np,
-    _silu_np,
-    _simulate_q8_per_channel,
     build_ane_encoder_gauge_context,
+    checked_f16,
     cohere_ane_rmsnorm,
+    cohere_conv_dw_silu_gauged,
+    cohere_q8_sym_codes,
+    sigmoid_np,
+    silu_np,
+    simulate_q8_per_channel,
     validate_encoder_hidden_clips,
 )
 from ane_weights.cohere.spec import (
@@ -37,7 +37,7 @@ from ane_weights.cohere.spec import (
 )
 
 
-def _normalize_bounded_row_weights(
+def normalize_bounded_row_weights(
     raw_w: np.ndarray,
     *,
     lo: float = 0.35,
@@ -52,14 +52,14 @@ def _normalize_bounded_row_weights(
     return clipped / max(float(np.mean(clipped)), 1e-12)
 
 
-def _inv_residual_frame_weights(hc: np.ndarray, clip_weight: float) -> np.ndarray:
+def inv_residual_frame_weights(hc: np.ndarray, clip_weight: float) -> np.ndarray:
     ms = np.mean(np.asarray(hc, dtype=np.float64) ** 2, axis=-1)
     med = max(float(np.median(ms)), 1e-12)
     inv_rms = np.clip(np.sqrt(med / np.maximum(ms, 0.0625 * med)), 0.25, 4.0)
     return float(clip_weight) * inv_rms
 
 
-def _apply_gptaq_teacher_shift(
+def apply_gptaq_teacher_shift(
     w_base: np.ndarray,
     cross_rx_mean: np.ndarray,
     hess_acc: StreamingHessian,
@@ -122,13 +122,13 @@ def select_moment(
 
     Returns `(moment, mean_for_oas, cov_for_oas, cov_is_psd, use_oas)`.
     """
-    from ane_weights.gptq import _project_psd_symmetric, centered_covariance
+    from ane_weights.gptq import centered_covariance, project_psd_symmetric
 
     use_oas = bool(oas_shrink) and not (mode is GptqMomentMode.CENTERED and has_bias)
     cov_out = cov
     cov_is_psd = bool(covariance_is_psd)
     if use_oas and not cov_is_psd:
-        cov_out = _project_psd_symmetric(cov, copy=True)
+        cov_out = project_psd_symmetric(cov, copy=True)
         cov_is_psd = True
     if mode is GptqMomentMode.CENTERED and has_bias:
         moment = centered_covariance(cov_out, np.zeros_like(mean))
@@ -165,7 +165,7 @@ class _GptqLayerContext:
     h_clips: list[np.ndarray]
     h_teacher: list[np.ndarray]
     clip_bounds: list[tuple[int, int]]
-    override_linear_ops: _PackedQ4Weights
+    override_linear_ops: PackedQ4Weights
     override_biases: dict[str, np.ndarray]
     op_reports: dict[str, dict[str, float | int]]
     pw2_fp8_scales: dict[str, float]
@@ -186,7 +186,7 @@ def _slice_clips(mat_all: np.ndarray, clip_bounds: Sequence[tuple[int, int]]) ->
 
 def _frame_weights_for_clips(ctx: _GptqLayerContext) -> list[np.ndarray]:
     return [
-        _inv_residual_frame_weights(hc, cw) if ctx.jlens_weighting else np.full(hc.shape[0], cw, dtype=np.float64)
+        inv_residual_frame_weights(hc, cw) if ctx.jlens_weighting else np.full(hc.shape[0], cw, dtype=np.float64)
         for hc, cw in zip(ctx.h_clips, ctx.c_priors, strict=True)
     ]
 
@@ -270,7 +270,7 @@ def _solve_op(
         return w_f32.astype(np.float16).astype(np.float32), b_prop
     if tier is PrecisionTier.Q8_CHANNEL:
         b_prop = None if b_f32 is None else b_f32.astype(np.float16).astype(np.float32)
-        return _simulate_q8_per_channel(w_f32), b_prop
+        return simulate_q8_per_channel(w_f32), b_prop
 
     if hess_acc is None:
         raise RuntimeError(f"{op_name}: missing StreamingHessian for W4_LUT op")
@@ -284,15 +284,15 @@ def _solve_op(
         row_weights=row_weights,
         precomputed_moments=precomputed_moments,
     )
-    w_q_f16 = np.ascontiguousarray(_checked_f16(w_q, f"{op_name}.weight"))
+    w_q_f16 = np.ascontiguousarray(checked_f16(w_q, f"{op_name}.weight"))
     ctx.override_linear_ops.set_packed(op_name, w_q_f16, group_size=ctx.group_rows, n_centroids=ctx.n_centroids)
     w_q_f32 = w_q_f16.astype(np.float32)
-    b_prop = None if b_f32 is None else _checked_f16(b_f32, f"{op_name}.bias").astype(np.float32)
+    b_prop = None if b_f32 is None else checked_f16(b_f32, f"{op_name}.bias").astype(np.float32)
     if b_f32 is not None and ctx.bias_correction:
         b_out = gptq_bias_correction(w_f32, w_q_f32, b_f32, mu, weight_scale=1.0)
         if not np.all(np.isfinite(b_out)):
             raise ValueError(f"{op_name}: bias correction produced non-finite values")
-        b_out_f16 = _checked_f16(b_out, f"{op_name}: FP16-rounded bias overflowed to non-finite")
+        b_out_f16 = checked_f16(b_out, f"{op_name}: FP16-rounded bias overflowed to non-finite")
         ctx.override_biases[op_name] = np.ascontiguousarray(b_out, dtype=np.float32)
         b_prop = b_out_f16.astype(np.float32)
     op_rep: dict[str, float | int] = {
@@ -316,15 +316,15 @@ def _compute_gptaq_shifted_target(
     alpha: float,
 ) -> tuple[np.ndarray | None, tuple[np.ndarray, np.ndarray, float, bool] | None]:
     """Computes PSD-projected moments and Wiener-regularized GPTAQ weight target when cross-covariance exists."""
-    from ane_weights.gptq import _project_psd_symmetric
+    from ane_weights.gptq import project_psd_symmetric
 
     if hess_acc is None or cross_rx is None or cross_w_tot <= 0.0:
         return None, None
-    cov_p = _project_psd_symmetric(hess_acc.covariance(), copy=False)
+    cov_p = project_psd_symmetric(hess_acc.covariance(), copy=False)
     mu_p = hess_acc.mean()
     neff_p = hess_acc.kish_n_eff()
     moments = (cov_p, mu_p, neff_p, True)
-    target = _apply_gptaq_teacher_shift(
+    target = apply_gptaq_teacher_shift(
         w_base,
         cross_rx / max(cross_w_tot, 1e-30),
         hess_acc,
@@ -365,7 +365,7 @@ def _attn_forward_ctx(
     cfg = ctx.cfg
     gctx = ctx.gctx
     t_len = na.shape[0]
-    qkv = _checked_f16(_linear(na, wqkv_mat, None), f"{tag}_qkv").astype(np.float32)
+    qkv = checked_f16(_linear(na, wqkv_mat, None), f"{tag}_qkv").astype(np.float32)
     q = qkv[:, : cfg.enc_hidden].reshape(t_len, cfg.enc_heads, cfg.enc_head_dim).transpose(1, 0, 2)
     k = (
         qkv[:, cfg.enc_hidden : 2 * cfg.enc_hidden]
@@ -379,7 +379,7 @@ def _attn_forward_ctx(
     scores -= np.max(scores, axis=-1, keepdims=True)
     exp_s = np.exp(scores)
     probs = exp_s / np.sum(exp_s, axis=-1, keepdims=True)
-    return _checked_f16(
+    return checked_f16(
         (probs @ v.astype(np.float64)).transpose(1, 0, 2).reshape(t_len, cfg.enc_hidden), f"{tag}_ctx"
     ).astype(np.float32)
 
@@ -407,10 +407,10 @@ def _run_swiglu_subblock(
     )
     down_w = weights[p + f"{ff_key}.down_proj.weight"] * gctx.ff_down_weight_scale
     down_b = weights[p + f"{ff_key}.down_proj.bias"] * gctx.ff_res_scale
-    gu_w_f16 = _checked_f16(gu_w, f"{op_gu}.weight").astype(np.float32)
-    gu_b_f16 = _checked_f16(gu_b, f"{op_gu}.bias").astype(np.float32)
-    down_w_f16 = _checked_f16(down_w, f"{op_down}.weight").astype(np.float32)
-    down_b_f16 = _checked_f16(down_b, f"{op_down}.bias").astype(np.float32)
+    gu_w_f16 = checked_f16(gu_w, f"{op_gu}.weight").astype(np.float32)
+    gu_b_f16 = checked_f16(gu_b, f"{op_gu}.bias").astype(np.float32)
+    down_w_f16 = checked_f16(down_w, f"{op_down}.weight").astype(np.float32)
+    down_b_f16 = checked_f16(down_b, f"{op_down}.bias").astype(np.float32)
 
     h_all = np.concatenate(ctx.h_clips, axis=0)
     n_in_all = cohere_ane_rmsnorm(h_all, norm_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded)
@@ -435,15 +435,15 @@ def _run_swiglu_subblock(
                 gate_j_acc = fw_all @ ((dsilu_g * u_pre) ** 2)
                 up_j_acc = fw_all @ ((silu_g * float(gctx.inv_swiglu_gauge)) ** 2)
                 del gu_pre, g_pre, u_pre, sig_g, silu_g, dsilu_g
-                rw_gate = _normalize_bounded_row_weights(np.sqrt((gate_j_acc / w_tot) * down_col_e))
-                rw_up = _normalize_bounded_row_weights(np.sqrt((up_j_acc / w_tot) * down_col_e))
+                rw_gate = normalize_bounded_row_weights(np.sqrt((gate_j_acc / w_tot) * down_col_e))
+                rw_up = normalize_bounded_row_weights(np.sqrt((up_j_acc / w_tot) * down_col_e))
                 rw_gu = np.concatenate([rw_gate, rw_up], axis=0)
     w_gu_q, b_gu_q = _solve_op(ctx, op_gu, gu_w, gu_b, hess_gu, row_weights=rw_gu)
     del hess_gu
 
-    gu_all = _checked_f16(_linear(n_in_all, w_gu_q, b_gu_q), f"{op_gu}_out").astype(np.float32)
-    ug_all = _checked_f16(gu_all[:, cfg.enc_ffn :] * gctx.inv_swiglu_gauge, f"{op_down}_ug").astype(np.float32)
-    mid_all = _checked_f16(_silu_np(gu_all[:, : cfg.enc_ffn]) * ug_all, f"{op_down}_mid").astype(np.float32)
+    gu_all = checked_f16(_linear(n_in_all, w_gu_q, b_gu_q), f"{op_gu}_out").astype(np.float32)
+    ug_all = checked_f16(gu_all[:, cfg.enc_ffn :] * gctx.inv_swiglu_gauge, f"{op_down}_ug").astype(np.float32)
+    mid_all = checked_f16(silu_np(gu_all[:, : cfg.enc_ffn]) * ug_all, f"{op_down}_mid").astype(np.float32)
     del gu_all, ug_all
     mid_clips = _slice_clips(mid_all, ctx.clip_bounds)
 
@@ -453,11 +453,11 @@ def _run_swiglu_subblock(
     if ctx.use_gptaq:
         ht_all = np.concatenate(ctx.h_teacher, axis=0)
         nt_in_all = cohere_ane_rmsnorm(ht_all, norm_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded)
-        gu_t_all = _checked_f16(_linear(nt_in_all, gu_w_f16, gu_b_f16), f"{op_gu}_t").astype(np.float32)
-        ug_t_all = _checked_f16(gu_t_all[:, cfg.enc_ffn :] * gctx.inv_swiglu_gauge, f"{op_down}_ugt").astype(
+        gu_t_all = checked_f16(_linear(nt_in_all, gu_w_f16, gu_b_f16), f"{op_gu}_t").astype(np.float32)
+        ug_t_all = checked_f16(gu_t_all[:, cfg.enc_ffn :] * gctx.inv_swiglu_gauge, f"{op_down}_ugt").astype(
             np.float32
         )
-        mid_t_all = _checked_f16(_silu_np(gu_t_all[:, : cfg.enc_ffn]) * ug_t_all, f"{op_down}_midt").astype(np.float32)
+        mid_t_all = checked_f16(silu_np(gu_t_all[:, : cfg.enc_ffn]) * ug_t_all, f"{op_down}_midt").astype(np.float32)
         del nt_in_all, gu_t_all, ug_t_all
         dy_t_all = _linear(mid_t_all, down_w_f16, down_b_f16).astype(np.float64)
         del mid_t_all
@@ -465,7 +465,7 @@ def _run_swiglu_subblock(
             cross_rx, cross_w_tot = _compute_cross_rx(
                 ht_all, h_all, mid_all, down_w, down_b_f16, dy_t_all, fw_all
             )
-        ht_next_all = _checked_f16(ht_all.astype(np.float64) + dy_t_all, f"{op_down}_tres").astype(np.float32)
+        ht_next_all = checked_f16(ht_all.astype(np.float64) + dy_t_all, f"{op_down}_tres").astype(np.float32)
         del ht_all, dy_t_all
         for idx, (s, e) in enumerate(ctx.clip_bounds):
             ctx.h_teacher[idx] = ht_next_all[s:e]
@@ -487,7 +487,7 @@ def _run_swiglu_subblock(
     )
     del hess_down, n_in_clips, down_moments
 
-    h_next_all = _checked_f16(
+    h_next_all = checked_f16(
         h_all.astype(np.float64) + _linear(mid_all, w_down_q, b_down_q).astype(np.float64),
         f"l{l_idx}_{ff_tag}_res",
     ).astype(np.float32)
@@ -512,13 +512,13 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
     wk_lifted = (w_k * qk_lift).astype(np.float32)
     wv_f32 = w_v.astype(np.float32)
     qkv_w = np.concatenate([wq_lifted, wk_lifted, wv_f32], axis=0)
-    qkv_w_f16 = _checked_f16(qkv_w, f"{op_qkv}.weight").astype(np.float32)
+    qkv_w_f16 = checked_f16(qkv_w, f"{op_qkv}.weight").astype(np.float32)
     q_norm_w = weights[p + "self_attn.q_norm.weight"]
     k_norm_w = weights[p + "self_attn.k_norm.weight"]
     ao_w = weights[p + "self_attn.linear_out.weight"] * gctx.att_res_scale
     ao_b = weights[p + "self_attn.linear_out.bias"] * gctx.att_res_scale
-    ao_w_f16 = _checked_f16(ao_w, f"{op_ao}.weight").astype(np.float32)
-    ao_b_f16 = _checked_f16(ao_b, f"{op_ao}.bias").astype(np.float32)
+    ao_w_f16 = checked_f16(ao_w, f"{op_ao}.weight").astype(np.float32)
+    ao_b_f16 = checked_f16(ao_b, f"{op_ao}.bias").astype(np.float32)
 
     h_att_all = np.concatenate(ctx.h_clips, axis=0)
     na_all = cohere_ane_rmsnorm(h_att_all, norm_att_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded)
@@ -547,7 +547,7 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
         for na, hc, cw in zip(na_clips, ctx.h_clips, ctx.c_priors, strict=True):
             t_len = na.shape[0]
             na64 = na.astype(np.float64)
-            psi = _inv_residual_frame_weights(hc, 1.0)
+            psi = inv_residual_frame_weights(hc, 1.0)
             q_pre = (na64 @ wq64.T).reshape(t_len, cfg.enc_heads, cfg.enc_head_dim)
             k_pre = (na64 @ wk64.T).reshape(t_len, cfg.enc_heads, cfg.enc_head_dim)
             ms_q = np.mean(q_pre * q_pre, axis=-1) + gctx.eps_f16  # [T, H]
@@ -599,17 +599,17 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
 
         qn_abs = np.abs(q_norm_w.astype(np.float64))
         kn_abs = np.abs(k_norm_w.astype(np.float64))
-        rw_q = _normalize_bounded_row_weights(
+        rw_q = normalize_bounded_row_weights(
             (np.sqrt(q_head_curv / max(w_q_tot, 1e-12))[:, None] * qn_abs[None, :]).reshape(cfg.enc_hidden)
         )
         rw_k = (
-            _normalize_bounded_row_weights(
+            normalize_bounded_row_weights(
                 (np.sqrt(k_head_curv / max(w_k_tot, 1e-12))[:, None] * kn_abs[None, :]).reshape(cfg.enc_hidden)
             )
             if hess_k is not None
             else None
         )
-        rw_v = _normalize_bounded_row_weights(
+        rw_v = normalize_bounded_row_weights(
             np.sqrt(np.sum((ctx.res_chan_w[:, None] ** 2) * (ao_w.astype(np.float64) ** 2), axis=0))
         )
 
@@ -623,7 +623,7 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
                 ctx, f"{op_qkv}.k", wk_lifted, hess_k, has_bias=False, row_weights=rw_k
             )
         else:
-            from ane_weights.gptq import _quantize_groups_to_sorted_lut, batched_greedy_d2_kmeans_1d_fp16
+            from ane_weights.gptq import batched_greedy_d2_kmeans_1d_fp16, quantize_groups_to_sorted_lut
 
             sm_k: np.ndarray | None = None
             if hess_k is not None:
@@ -647,7 +647,7 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
                 row_weights=rw_k_2d,
                 n_centroids=ctx.n_centroids,
             )
-            wk_q64 = _quantize_groups_to_sorted_lut(wk64_mat, c_wk, ctx.group_rows)
+            wk_q64 = quantize_groups_to_sorted_lut(wk64_mat, c_wk, ctx.group_rows)
             wk_q = wk_q64.astype(np.float16).astype(np.float32)
             if sm_k is not None:
                 diff_gk = wk64_mat - wk_q.astype(np.float64)
@@ -662,7 +662,7 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
                     np.ones(cfg.enc_hidden, dtype=np.float64),
                     n_centroids=ctx.n_centroids,
                 )
-                diff_rk = wk64_mat - _quantize_groups_to_sorted_lut(wk64_mat, c_rk, ctx.group_rows)
+                diff_rk = wk64_mat - quantize_groups_to_sorted_lut(wk64_mat, c_rk, ctx.group_rows)
                 mse_rk = float(max(0.0, np.sum((diff_rk @ sm_k) * diff_rk) / float(cfg.enc_hidden)))
             else:
                 mse_rk = float("nan")
@@ -670,7 +670,7 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
             ctx, f"{op_qkv}.v", wv_f32, hess_v, has_bias=False, row_weights=rw_v
         )
         w_qkv_raw = np.concatenate([wq_q, wk_q, wv_q], axis=0)
-        w_qkv_f16 = np.ascontiguousarray(_checked_f16(w_qkv_raw, f"{op_qkv}.weight"))
+        w_qkv_f16 = np.ascontiguousarray(checked_f16(w_qkv_raw, f"{op_qkv}.weight"))
         ctx.override_linear_ops.set_packed(op_qkv, w_qkv_f16, group_size=ctx.group_rows, n_centroids=ctx.n_centroids)
         w_qkv_q = w_qkv_f16.astype(np.float32)
         if hess_k is not None:
@@ -709,13 +709,13 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
                     del na64_all, qp, kp
                     qn_abs = np.abs(q_norm_w.astype(np.float64))
                     kn_abs = np.abs(k_norm_w.astype(np.float64))
-                    rw_q = _normalize_bounded_row_weights(
+                    rw_q = normalize_bounded_row_weights(
                         (np.sqrt(inv_ms_q_acc / w_tot_qkv)[:, None] * qn_abs[None, :]).reshape(cfg.enc_hidden)
                     )
-                    rw_k = _normalize_bounded_row_weights(
+                    rw_k = normalize_bounded_row_weights(
                         (np.sqrt(inv_ms_k_acc / w_tot_qkv)[:, None] * kn_abs[None, :]).reshape(cfg.enc_hidden)
                     )
-                    rw_v = _normalize_bounded_row_weights(
+                    rw_v = normalize_bounded_row_weights(
                         np.sqrt(np.sum((ctx.res_chan_w[:, None] ** 2) * (ao_w.astype(np.float64) ** 2), axis=0))
                     )
                     rw_qkv = np.concatenate([rw_q, rw_k, rw_v], axis=0)
@@ -746,7 +746,7 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
                 ht_att_all, h_att_all, ctx_all, ao_w, ao_b_f16, dy_t_att, fw_att_all
             )
             del fw_att_all
-        ht_att_next = _checked_f16(ht_att_all.astype(np.float64) + dy_t_att, f"l{l_idx}_att_tres").astype(np.float32)
+        ht_att_next = checked_f16(ht_att_all.astype(np.float64) + dy_t_att, f"l{l_idx}_att_tres").astype(np.float32)
         del ht_att_all, dy_t_att
         for idx, (s, e) in enumerate(ctx.clip_bounds):
             ctx.h_teacher[idx] = ht_att_next[s:e]
@@ -767,7 +767,7 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
         precomputed_moments=ao_moments,
     )
     del hess_ao, na_clips, na_all, ao_moments
-    h_after_att_all = _checked_f16(
+    h_after_att_all = checked_f16(
         h_att_all.astype(np.float64) + _linear(ctx_all, w_ao_q, b_ao_q).astype(np.float64),
         f"l{l_idx}_att_res",
     ).astype(np.float32)
@@ -786,8 +786,8 @@ def _run_conv_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
     norm_conv_w = weights[p + "norm_conv.weight"]
     pw1_w = weights[p + "conv.pointwise_conv1.weight"].reshape(2 * cfg.enc_hidden, cfg.enc_hidden)
     pw1_b = weights[p + "conv.pointwise_conv1.bias"]
-    pw1_w_f16 = _checked_f16(pw1_w, f"{op_pw1}.weight").astype(np.float32)
-    pw1_b_f16 = _checked_f16(pw1_b, f"{op_pw1}.bias").astype(np.float32)
+    pw1_w_f16 = checked_f16(pw1_w, f"{op_pw1}.weight").astype(np.float32)
+    pw1_b_f16 = checked_f16(pw1_b, f"{op_pw1}.bias").astype(np.float32)
     dw_w, dw_b = fold_depthwise_bn(
         weights[p + "conv.depthwise_conv.weight"],
         weights.get(p + "conv.depthwise_conv.bias"),
@@ -804,8 +804,8 @@ def _run_conv_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
     dw_b64 = dw_b_f16.astype(np.float64)
     pw2_w = weights[p + "conv.pointwise_conv2.weight"].reshape(cfg.enc_hidden, cfg.enc_hidden) * gctx.pw2_weight_scale
     pw2_b = weights[p + "conv.pointwise_conv2.bias"] * gctx.conv_res_scale
-    pw2_w_f16 = _checked_f16(pw2_w, f"{op_pw2}.weight").astype(np.float32)
-    pw2_b_f16 = _checked_f16(pw2_b, f"{op_pw2}.bias").astype(np.float32)
+    pw2_w_f16 = checked_f16(pw2_w, f"{op_pw2}.weight").astype(np.float32)
+    pw2_b_f16 = checked_f16(pw2_b, f"{op_pw2}.bias").astype(np.float32)
 
     h_conv_all = np.concatenate(ctx.h_clips, axis=0)
     nc_all = cohere_ane_rmsnorm(h_conv_all, norm_conv_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded)
@@ -829,20 +829,20 @@ def _run_conv_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
                 glu_a_acc = fw_conv_all @ (sig_b * sig_b)
                 glu_b_acc = fw_conv_all @ ((a_pre * sig_b * (1.0 - sig_b)) ** 2)
                 del pw1_pre, a_pre, sig_b
-                rw_a = _normalize_bounded_row_weights(np.sqrt((glu_a_acc / w_tot_pw1) * chan_e))
-                rw_b = _normalize_bounded_row_weights(np.sqrt((glu_b_acc / w_tot_pw1) * chan_e))
+                rw_a = normalize_bounded_row_weights(np.sqrt((glu_a_acc / w_tot_pw1) * chan_e))
+                rw_b = normalize_bounded_row_weights(np.sqrt((glu_b_acc / w_tot_pw1) * chan_e))
                 rw_pw1 = np.concatenate([rw_a, rw_b], axis=0)
     w_pw1_q, b_pw1_q = _solve_op(ctx, op_pw1, pw1_w, pw1_b, hess_pw1, row_weights=rw_pw1)
     del hess_pw1
 
     k_sz = cfg.conv_kernel
-    pw1_out_all = _checked_f16(_linear(nc_all, w_pw1_q, b_pw1_q), f"l{l_idx}_pw1").astype(np.float32)
-    glu_all = _checked_f16(
-        pw1_out_all[:, : cfg.enc_hidden].astype(np.float64) * _sigmoid_np(pw1_out_all[:, cfg.enc_hidden :]),
+    pw1_out_all = checked_f16(_linear(nc_all, w_pw1_q, b_pw1_q), f"l{l_idx}_pw1").astype(np.float32)
+    glu_all = checked_f16(
+        pw1_out_all[:, : cfg.enc_hidden].astype(np.float64) * sigmoid_np(pw1_out_all[:, cfg.enc_hidden :]),
         f"l{l_idx}_glu",
     ).astype(np.float64)
     del pw1_out_all, nc_all
-    z_all = _cohere_conv_dw_silu_gauged(
+    z_all = cohere_conv_dw_silu_gauged(
         glu_all, ctx.clip_bounds, dw_w64, dw_b64, k_sz, gctx.inv_pw2_gauge, f"l{l_idx}"
     )
     del glu_all
@@ -854,14 +854,14 @@ def _run_conv_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
     if ctx.use_gptaq:
         ht_conv_all = np.concatenate(ctx.h_teacher, axis=0)
         nc_t_all = cohere_ane_rmsnorm(ht_conv_all, norm_conv_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded)
-        pw1_t_all = _checked_f16(_linear(nc_t_all, pw1_w_f16, pw1_b_f16), f"l{l_idx}_t_pw1").astype(np.float32)
+        pw1_t_all = checked_f16(_linear(nc_t_all, pw1_w_f16, pw1_b_f16), f"l{l_idx}_t_pw1").astype(np.float32)
         del nc_t_all
-        glu_t_all = _checked_f16(
-            pw1_t_all[:, : cfg.enc_hidden].astype(np.float64) * _sigmoid_np(pw1_t_all[:, cfg.enc_hidden :]),
+        glu_t_all = checked_f16(
+            pw1_t_all[:, : cfg.enc_hidden].astype(np.float64) * sigmoid_np(pw1_t_all[:, cfg.enc_hidden :]),
             f"l{l_idx}_t_glu",
         ).astype(np.float64)
         del pw1_t_all
-        z_t_all = _cohere_conv_dw_silu_gauged(
+        z_t_all = cohere_conv_dw_silu_gauged(
             glu_t_all, ctx.clip_bounds, dw_w64, dw_b64, k_sz, gctx.inv_pw2_gauge, f"l{l_idx}_t"
         )
         del glu_t_all
@@ -871,7 +871,7 @@ def _run_conv_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
             cross_pw2, cross_pw2_wtot = _compute_cross_rx(
                 ht_conv_all, h_conv_all, z_all, pw2_w, pw2_b_f16, dy_t_conv, fw_conv_all
             )
-        ht_conv_next = _checked_f16(ht_conv_all.astype(np.float64) + dy_t_conv, f"l{l_idx}_conv_tres").astype(
+        ht_conv_next = checked_f16(ht_conv_all.astype(np.float64) + dy_t_conv, f"l{l_idx}_conv_tres").astype(
             np.float32
         )
         del ht_conv_all, dy_t_conv
@@ -890,7 +890,7 @@ def _run_conv_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
             f"ANE Q8 MAC law VIOLATED on calibrated {op_pw2}: gauged_fp8_scale={gauged_pw2_fp8:.2f} "
             f">= {COHERE_Q8_MAX_SAFE_FP8_SCALE:g}"
         )
-    pw2_q_codes = _cohere_q8_sym_codes(pw2_w)
+    pw2_q_codes = cohere_q8_sym_codes(pw2_w)
     max_pw2_q8_mac = float(np.max(np.abs(z_all @ pw2_q_codes.T)))
     del pw2_q_codes
     ctx.pw2_fp8_scales[f"{l_idx}.conv.pointwise_conv2"] = gauged_pw2_fp8
@@ -914,7 +914,7 @@ def _run_conv_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
         float(np.sum(diff_dy_all * diff_dy_all)) / max(float(np.sum(h_ref_all * h_ref_all)), 1e-30)
     )
     del dy_fp16_all, diff_dy_all, h_ref_all
-    h_conv_next = _checked_f16(h_conv_all.astype(np.float64) + dy_q_all, f"l{l_idx}_conv_res").astype(np.float32)
+    h_conv_next = checked_f16(h_conv_all.astype(np.float64) + dy_q_all, f"l{l_idx}_conv_res").astype(np.float32)
     del h_conv_all, dy_q_all, z_all, z_clips
     for idx, (s, e) in enumerate(ctx.clip_bounds):
         ctx.h_clips[idx] = h_conv_next[s:e]
@@ -988,7 +988,7 @@ def run_sequential_cohere_gptq_w4(
             raise ValueError(
                 f"residual_channel_weights must be finite > 0 shape {(cfg.enc_hidden,)}, got {res_chan_w.shape}"
             )
-        res_chan_w = _normalize_bounded_row_weights(res_chan_w, lo=0.5, hi=2.5)
+        res_chan_w = normalize_bounded_row_weights(res_chan_w, lo=0.5, hi=2.5)
     else:
         res_chan_w = np.ones(cfg.enc_hidden, dtype=np.float64)
 
@@ -1008,7 +1008,7 @@ def run_sequential_cohere_gptq_w4(
             if len(initial_teacher_states) != len(h_clips):
                 raise ValueError("initial_teacher_states length mismatch")
             h_teacher = [
-                _checked_f16(np.asarray(ht, dtype=np.float32), "teacher input").astype(np.float32)
+                checked_f16(np.asarray(ht, dtype=np.float32), "teacher input").astype(np.float32)
                 for ht in initial_teacher_states
             ]
         else:
@@ -1067,7 +1067,7 @@ def run_sequential_cohere_gptq_w4(
         h_clips=h_clips,
         h_teacher=h_teacher,
         clip_bounds=clip_bounds,
-        override_linear_ops=_PackedQ4Weights(),
+        override_linear_ops=PackedQ4Weights(),
         override_biases={},
         op_reports={},
         pw2_fp8_scales={},

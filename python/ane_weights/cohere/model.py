@@ -113,12 +113,12 @@ def dilated_word_boundary_logits(
     return logits.astype(np.float32)
 
 
-def _silu_f64(x: np.ndarray) -> np.ndarray:
+def silu_f64(x: np.ndarray) -> np.ndarray:
     x64 = np.asarray(x, dtype=np.float64)
     return x64 / (1.0 + np.exp(-np.clip(x64, -60.0, 60.0)))
 
 
-def _conv2d_3x3_s2_pad1(
+def conv2d_3x3_s2_pad1(
     x: np.ndarray,
     weight: np.ndarray,
     bias: np.ndarray,

@@ -19,9 +19,9 @@ from ane_weights.cohere.weight_edit import (
     WeightEditPlan,
     WeightEditSolution,
     WeightEditState,
-    _encode_bf16_rne,
     build_head_calming_deltas,
     compute_nullspace_projector,
+    encode_bf16_rne,
     export_edited_checkpoint,
     solve_nullspace_weight_edit,
     solve_rank1_concept_erasure,
@@ -477,14 +477,14 @@ def test_export_edited_checkpoint_provenance_bf16_and_immutability(tmp_path: Pat
     # 0x3F808000 (even top half, exact tie -> 0x3F80), 0x3F818000 (odd top half, exact tie -> 0x3F82)
     tie_u32 = np.array([0x3F808000, 0x3F818000, 0xBF808000, 0xBF818000, 0x3F808001], dtype="<u4")
     tie_f32 = tie_u32.view("<f4")
-    tie_bf16 = _encode_bf16_rne(tie_f32)
+    tie_bf16 = encode_bf16_rne(tie_f32)
     assert tie_bf16.tolist() == [0x3F80, 0x3F82, 0xBF80, 0xBF82, 0x3F81]
 
     w_bf16_src = rng.normal(scale=0.5, size=(8, 12)).astype(np.float32)
-    w_bf16_u16 = _encode_bf16_rne(w_bf16_src)
+    w_bf16_u16 = encode_bf16_rne(w_bf16_src)
     w_bf16_exact = (w_bf16_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
 
-    w_untouched_bf16_u16 = _encode_bf16_rne(rng.normal(scale=0.2, size=(4, 6)).astype(np.float32))
+    w_untouched_bf16_u16 = encode_bf16_rne(rng.normal(scale=0.2, size=(4, 6)).astype(np.float32))
     w_f16_src = rng.normal(scale=0.3, size=(6, 10)).astype("<f2")
     w_f32_src = rng.normal(scale=0.25, size=(5, 7)).astype("<f4")
     idx_i64_src = np.arange(6, dtype="<i8")
@@ -560,7 +560,7 @@ def test_export_edited_checkpoint_provenance_bf16_and_immutability(tmp_path: Pat
 
     # Edited tensors match expected quantized sums
     view = LazySafetensorsF32(out_path)
-    expected_bf16_u16 = _encode_bf16_rne(w_bf16_exact.astype(np.float64) + dw_bf16)
+    expected_bf16_u16 = encode_bf16_rne(w_bf16_exact.astype(np.float64) + dw_bf16)
     expected_bf16 = (expected_bf16_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
     assert np.array_equal(view["a_bf16_edit.weight"], expected_bf16)
     assert np.allclose(view["a_bf16_edit.weight"], w_bf16_exact + dw_bf16, rtol=4e-3, atol=4e-3)

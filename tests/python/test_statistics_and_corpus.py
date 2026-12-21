@@ -247,7 +247,7 @@ def test_eval_compare_cli_and_gate(tmp_path: Path) -> None:
 
 
 def test_eval_compare_preserves_non_eu_languages_and_rejects_dupes_and_ref_mismatch() -> None:
-    from ane_weights.eval.compare import _refresh_item_metrics, compare_scored_items
+    from ane_weights.eval.compare import compare_scored_items, refresh_item_metrics
 
     # Non-EU languages (pt, pl, tr, ar, ja, zh) must NOT be rewritten to "detect" / English ITN.
     tr_a = [{"id": "tr1", "category": "lang_tr", "language": "tr", "ref": "IŞIK İstanbul", "hyp": "ışık istanbul"}]
@@ -267,7 +267,7 @@ def test_eval_compare_preserves_non_eu_languages_and_rejects_dupes_and_ref_misma
     cmp_non_eu = compare_scored_items(non_eu_a, non_eu_a, n_resamples=200)
     assert cmp_non_eu["metrics"]["norm_wer_pct"]["estimate_a"] == 0.0
     # English ITN would have turned "100" into 2 words ("one hundred"); orthographic normalization keeps 1 token.
-    assert sum(_refresh_item_metrics(it)["norm_ref_words"] for it in non_eu_a) == 11
+    assert sum(refresh_item_metrics(it)["norm_ref_words"] for it in non_eu_a) == 11
 
     # Duplicate clip keys fail loudly.
     with pytest.raises(ValueError, match="Duplicate clip key"):
@@ -280,7 +280,7 @@ def test_eval_compare_preserves_non_eu_languages_and_rejects_dupes_and_ref_misma
 
 
 def test_eval_compare_unifies_onto_diacritic_preserving_score_row_and_reports_three_wers_with_n() -> None:
-    from ane_weights.eval.compare import _refresh_item_metrics, compare_scored_items, format_comparison_markdown
+    from ane_weights.eval.compare import compare_scored_items, format_comparison_markdown, refresh_item_metrics
 
     # Diacritic-preserving score_row(..., language=) catches German ß -> ss, keeps French l'école as 1 word,
     # catches Dutch één/coördinator, and never sends language="auto" through English ITN.
@@ -308,7 +308,7 @@ def test_eval_compare_unifies_onto_diacritic_preserving_score_row_and_reports_th
         {"id": "nl1", "category": "nl", "lang": "nl", "ref": "Eén coördinator", "hyp": "Eén coördinator"},
         {"id": "au1", "category": "auto", "language": "auto", "ref": "Mr. 5 Straße", "hyp": "Mr. 5 Straße"},
     ]
-    refreshed = [_refresh_item_metrics(it) for it in items_a]
+    refreshed = [refresh_item_metrics(it) for it in items_a]
     assert (refreshed[0]["norm_sub"], refreshed[0]["open_asr_sub"], refreshed[0]["norm_ref_words"]) == (1, 0, 4)
     assert refreshed[1]["norm_ref_words"] == 2
     assert (refreshed[2]["norm_sub"], refreshed[2]["open_asr_sub"], refreshed[2]["norm_ref_words"]) == (2, 0, 2)

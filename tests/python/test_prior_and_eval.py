@@ -848,7 +848,7 @@ def test_wer_counts_pre_normalized_and_hyp_word_hits_prefix_suffix_parity() -> N
         (["x", "a", "b", "a"], ["a", "x", "a"]),
         (["p", "q", "r"], ["p", "z", "q", "r"]),
     ):
-        table_t = list(am._alignment_rows(ref_toks, hyp_toks))
+        table_t = list(am.alignment_rows(ref_toks, hyp_toks))
         expected = [False] * len(hyp_toks)
         i, j = len(ref_toks), len(hyp_toks)
         while i > 0 and j > 0:
@@ -1379,7 +1379,7 @@ def test_spanish_400_codeswitch_hesitation_clustered_sign_test_and_hirschberg() 
     assert peak_big < 10 * 1024 * 1024
     ref_wp = am.words_with_terminal_punct(" ".join(r_toks), lang="en")
     hyp_wp = am.words_with_terminal_punct(" ".join(h_toks), lang="en")
-    table = am._alignment_rows_packed([w for w, _ in ref_wp], [w for w, _ in hyp_wp])
+    table = am.alignment_rows_packed([w for w, _ in ref_wp], [w for w, _ in hyp_wp])
     # Exact optimal (cost, subs, dels, ins) matches edit_ops, and aligned punct counts stay within bounds.
     tp_b, r_b, h_b = ap_big[","]
     assert 0 <= tp_b <= min(r_b, h_b) and table[-1][-1] >= 0

@@ -149,7 +149,7 @@ TECHNICAL_TERMS: frozenset[str] = frozenset(
 )
 # Sentence-boundary and clause marks. A mark counts where it ends a token: the points of ``3.5`` and ``1,987`` do not.
 # eval-stream reports one confidence per word between these separators (split_words in core/stream.cpp).
-_TYPED_SPLIT_RE = re.compile(r"[ \t\r\n]+")
+TYPED_SPLIT_RE = re.compile(r"[ \t\r\n]+")
 _PUNCT_RE = re.compile(r"[.,?](?=[\"')\]]*(?:\s|$))")
 _ALL_PUNCT_SPLIT_RE = re.compile(r"([.,?!])(?=[\"')\]»”]*(?:\s|$))")
 _MULTI_TITLE_DOT_RE = re.compile(
@@ -165,7 +165,7 @@ _NUMBER_START = _ONES_VALUE.keys() | _TEEN_VALUE.keys() | _TENS_VALUE.keys()
 _SPOKEN_ZERO = ("oh", "zero")
 
 # Language codes scored with the English normalizer; every other code keeps its own orthography.
-_ENGLISH_LANGUAGES: frozenset[str | None] = frozenset({None, "en"})
+ENGLISH_LANGUAGES: frozenset[str | None] = frozenset({None, "en"})
 # str.lower() maps "I" to "i" and dotted "İ" to "i" + U+0307; Turkish and Azerbaijani pair I/ı and İ/i instead.
 _TURKIC_LANGUAGES: frozenset[str] = frozenset({"tr", "az"})
 _TURKIC_CASE = str.maketrans({"I": "\u0131", "\u0130": "i"})
@@ -524,7 +524,7 @@ def _fold_spoken_numbers(tokens: Sequence[str]) -> list[str]:
 
 
 @functools.lru_cache(maxsize=64)
-def _language_code(language: str | None) -> str | None:
+def language_code(language: str | None) -> str | None:
     """Lower-case primary subtag of a language code (``de_DE`` and ``de-AT`` are ``de``); None stays None."""
     if language is None:
         return None
@@ -540,7 +540,7 @@ def _language_code(language: str | None) -> str | None:
 
 def is_english_language(language: str | None) -> bool:
     """Whether `language` selects the English normalizer: ``None`` or ``en`` (any region)."""
-    return _language_code(language) in _ENGLISH_LANGUAGES
+    return language_code(language) in ENGLISH_LANGUAGES
 
 
 def _lower(text: str, code: str | None) -> str:
@@ -862,8 +862,8 @@ def normalize_asr_words(
             return _normalize_eu_words(text, lang_key)
     else:
         eff_language = "en" if language is _UNSET_LANG else (None if language is None else str(language))
-        code = _language_code(eff_language)
-        if code not in _ENGLISH_LANGUAGES:
+        code = language_code(eff_language)
+        if code not in ENGLISH_LANGUAGES:
             return _orthographic_words(text, code)
     t = unicodedata.normalize("NFKC", text.translate(_CHAR_FOLD)).lower()
     t = _GLUED_UNIT_RE.sub(" ", _MERIDIEM_RE.sub(r"\1m", t))
@@ -897,8 +897,8 @@ def normalize_open_asr_words(text: str, *, language: str | None = "en") -> list[
     included) turned into a space. It forgives accents, so it is the number to hold against Tables 11-13 of the
     paper; `normalize_words` and `normalize_asr_words(language=...)` keep them and catch a diacritic regression.
     """
-    code = _language_code(language)
-    if code in _ENGLISH_LANGUAGES:
+    code = language_code(language)
+    if code in ENGLISH_LANGUAGES:
         return normalize_asr_words(text, language="en")
     folded = _lower(text.translate(_CHAR_FOLD), code).translate(_OPEN_ASR_FOLD)
     chars: list[str] = []
@@ -936,11 +936,11 @@ def is_hesitation_token(
         code: str | None = None
         subcodes: frozenset[str] = frozenset()
     elif "+" in language:
-        parts = [_language_code(p) for p in language.split("+")]
+        parts = [language_code(p) for p in language.split("+")]
         subcodes = frozenset(p for p in parts if p is not None)
         code = next(iter(subcodes), None)
     else:
-        code = _language_code(language)
+        code = language_code(language)
         subcodes = frozenset({code}) if code is not None else frozenset()
     if stem in _UM_ER:
         return not bool(subcodes & _UM_ER_WORD_LANGUAGES)

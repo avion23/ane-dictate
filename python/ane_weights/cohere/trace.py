@@ -24,7 +24,7 @@ from ane_weights.interp.attribution import (
     ComponentAttribution,
     LayerTrajectory,
     StepTrace,
-    _call_decoder_vjp,
+    call_decoder_vjp,
     format_trace_summary,
 )
 from ane_weights.interp.attribution import (
@@ -174,13 +174,13 @@ def _is_hallucination_step0(
 
 def _extract_ffn_inputs(trace: DecoderForwardTraceProtocol, layer: int) -> tuple[np.ndarray, str]:
     """Extracts per-token SwiGLU `down_proj` inputs via `CohereAsrAdapter` rules; fails loudly if cache is missing."""
-    from ane_weights.cohere.adapter import _DIRECT_FFN_MID_KEYS, _silu_f64
+    from ane_weights.cohere.adapter import DIRECT_FFN_MID_KEYS, silu_f64
 
     caches = getattr(trace, "layer_caches", None)
     if caches is not None and 0 <= layer < len(caches) and caches[layer] is not None:
         cache = caches[layer]
         if isinstance(cache, dict):
-            for key in _DIRECT_FFN_MID_KEYS:
+            for key in DIRECT_FFN_MID_KEYS:
                 if key in cache and cache[key] is not None:
                     return np.asarray(cache[key], dtype=np.float64), "down_proj"
             if cache.get("ffn_silu_gate") is not None and cache.get("ffn_up") is not None:
@@ -190,13 +190,13 @@ def _extract_ffn_inputs(trace: DecoderForwardTraceProtocol, layer: int) -> tuple
                 return mid, "down_proj"
             for g_key, u_key in (("ffn_gate", "ffn_up"), ("gate", "up")):
                 if cache.get(g_key) is not None and cache.get(u_key) is not None:
-                    return _silu_f64(cache[g_key]) * np.asarray(cache[u_key], dtype=np.float64), "down_proj"
+                    return silu_f64(cache[g_key]) * np.asarray(cache[u_key], dtype=np.float64), "down_proj"
         else:
             silu_val = getattr(cache, "ffn_silu_gate", None)
             up_val = getattr(cache, "ffn_up", None)
             if silu_val is not None and up_val is not None:
                 return np.asarray(silu_val, dtype=np.float64) * np.asarray(up_val, dtype=np.float64), "down_proj"
-            for key in _DIRECT_FFN_MID_KEYS:
+            for key in DIRECT_FFN_MID_KEYS:
                 val = getattr(cache, key, None)
                 if val is not None:
                     return np.asarray(val, dtype=np.float64), "down_proj"
@@ -204,7 +204,7 @@ def _extract_ffn_inputs(trace: DecoderForwardTraceProtocol, layer: int) -> tuple
                 g_val = getattr(cache, g_key, None)
                 u_val = getattr(cache, u_key, None)
                 if g_val is not None and u_val is not None:
-                    return _silu_f64(g_val) * np.asarray(u_val, dtype=np.float64), "down_proj"
+                    return silu_f64(g_val) * np.asarray(u_val, dtype=np.float64), "down_proj"
     raise KeyError(f"trace.layer_caches[{layer}] lacks SwiGLU down_proj inputs")
 
 
@@ -617,7 +617,7 @@ def audit_hallucinations(
         t_dec = int(trace.hidden_states.shape[1])
         cot = np.zeros((1, t_dec, d_dec), dtype=np.float64)
         cot[0, pos] = g_h_final
-        grad_h, _, sub = _call_decoder_vjp(
+        grad_h, _, sub = call_decoder_vjp(
             adapter,
             trace,
             enc_bridged,

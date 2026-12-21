@@ -18,7 +18,7 @@ import numpy as np
 
 from ane_weights.cohere.hf_bundle import is_valid_sha256_hex
 from ane_weights.cohere.quant_pack import (
-    _dequantize_matrix4_b64,
+    dequantize_matrix4_b64,
     quantize_matrix4_b64,
     quantize_matrix8_i8,
 )
@@ -227,7 +227,7 @@ def export_cpu_head_and_vocab(
     vocab_path.write_text(json.dumps(vocab_payload, ensure_ascii=False), encoding="utf-8")
     return vocab_payload, vitality
 
-class _OverlayWeights(Mapping[str, np.ndarray]):
+class OverlayWeights(Mapping[str, np.ndarray]):
     """Lightweight read-only weight mapping applying in-memory FP32 deltas onto stock weights."""
 
     def __init__(self, base: Mapping[str, np.ndarray], overrides: Mapping[str, np.ndarray]) -> None:
@@ -249,7 +249,7 @@ class _OverlayWeights(Mapping[str, np.ndarray]):
         return key in self._overrides or key in self._base
 
 
-def _map_hf_decoder_key_to_cpu_head_keys(
+def map_hf_decoder_key_to_cpu_head_keys(
     hf_key: str,
     cfg: CohereConfig,
     *,
@@ -306,7 +306,7 @@ def _map_hf_decoder_key_to_cpu_head_keys(
     raise ValueError(f"Unsupported decoder tensor {hf_key!r} in weight_edit_manifest.json")
 
 
-def _verify_and_extract_derived_head_deltas(
+def verify_and_extract_derived_head_deltas(
     stock_head_path: Path,
     cand_head: bytes | Path,
     *,
@@ -321,7 +321,7 @@ def _verify_and_extract_derived_head_deltas(
     """Verifies candidate derived cpu_head.safetensors byte-for-byte against stock on all unedited keys."""
     from safetensors import safe_open
 
-    from ane_weights.cohere.audit import _audit_cohere_cpu_head_v2
+    from ane_weights.cohere.audit import audit_cohere_cpu_head_v2
 
     owns_tmp_cand = not isinstance(cand_head, Path)
     if owns_tmp_cand:
@@ -348,7 +348,7 @@ def _verify_and_extract_derived_head_deltas(
         pieces = vocab_payload["pieces"]
         if not isinstance(control_ids, Mapping) or not isinstance(pieces, Sequence):
             raise TypeError("vocab_payload must contain mapping control_ids and sequence pieces")
-        _audit_cohere_cpu_head_v2(tmp_cand, cfg, control_ids, pieces)
+        audit_cohere_cpu_head_v2(tmp_cand, cfg, control_ids, pieces)
 
         ref_head_path = stock_head_path
         stock_hdr, stock_off = read_safetensors_header(ref_head_path)
@@ -364,7 +364,7 @@ def _verify_and_extract_derived_head_deltas(
         allowed_diff_keys = frozenset(
             k
             for hf_key in edited_tensors
-            for k in _map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg, policy=cand_policy)
+            for k in map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg, policy=cand_policy)
         )
         expected_keys = expected_cpu_head_keys_for_policy(cfg, cand_policy)
         with ref_head_path.open("rb") as sf, mmap.mmap(sf.fileno(), 0, access=mmap.ACCESS_READ) as stock_mm:
@@ -408,7 +408,7 @@ def _verify_and_extract_derived_head_deltas(
             safe_open(str(ref_head_path), framework="numpy") as s_sf,
         ):
             for hf_key, t_stat in edited_tensors.items():
-                mapped = _map_hf_decoder_key_to_cpu_head_keys(hf_key, cfg, policy=cand_policy)
+                mapped = map_hf_decoder_key_to_cpu_head_keys(hf_key, cfg, policy=cand_policy)
                 req_norm = (
                     float(t_stat.get("applied_delta_frob_norm", 0.0))
                     if isinstance(t_stat, Mapping)
@@ -431,7 +431,7 @@ def _verify_and_extract_derived_head_deltas(
                 elif len(mapped) == 2 and mapped[0].endswith(".q4") and mapped[1].endswith(".s4"):
                     base_name = mapped[0][:-3]
                     if base_name.endswith((".ffn.down", ".self.o", ".cross.o", ".cross.q")):
-                        w_deq = _dequantize_matrix4_b64(c_sf.get_tensor(mapped[0]), c_sf.get_tensor(mapped[1]))
+                        w_deq = dequantize_matrix4_b64(c_sf.get_tensor(mapped[0]), c_sf.get_tensor(mapped[1]))
                         w_stk = np.asarray(stock_weights[hf_key], dtype=np.float32)
                         if w_deq.shape == w_stk.shape:
                             deltas[hf_key] = w_deq - w_stk
@@ -487,7 +487,7 @@ def reconcile_derived_cpu_head(
         return {"reconciled": False, "source": "manifest_empty", "stage": stage}, {}
 
     for hf_key in tensors:
-        _map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg, policy=policy)
+        map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg, policy=policy)
 
     ckpt_candidates: list[Path] = [model_dir / "model.safetensors"]
     out_ckpt_raw = raw_man.get("output_checkpoint")
@@ -536,7 +536,7 @@ def reconcile_derived_cpu_head(
     errors: list[str] = []
     for label, head_src in pre_existing_heads:
         try:
-            deltas, cand_schema, cand_meta = _verify_and_extract_derived_head_deltas(
+            deltas, cand_schema, cand_meta = verify_and_extract_derived_head_deltas(
                 stock_head_path,
                 head_src,
                 model_dir=model_dir,
@@ -583,7 +583,7 @@ def reconcile_derived_cpu_head(
             }
             export_cpu_head_and_vocab(
                 model_dir,
-                _OverlayWeights(stock_weights, overrides),
+                OverlayWeights(stock_weights, overrides),
                 cfg,
                 out_dir,
                 source_meta=prov_meta,

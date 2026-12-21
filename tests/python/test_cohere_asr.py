@@ -580,7 +580,7 @@ def test_cohere_mechanical_gates_spltoken_cos_rank1_allowlist_and_pipeline_fsm()
 
 
 def test_cohere_pipeline_manifest_records_pipeline_report(tmp_path: Path) -> None:
-    from ane_weights.cohere.pipeline import _record_file_in_bundle_manifest
+    from ane_weights.cohere.pipeline import record_file_in_bundle_manifest
 
     manifest_path = tmp_path / "bundle_manifest.json"
     manifest_path.write_text(
@@ -589,7 +589,7 @@ def test_cohere_pipeline_manifest_records_pipeline_report(tmp_path: Path) -> Non
     )
     rep = tmp_path / "cohere_pipeline_report.json"
     rep.write_text('{"passed": true}\n', encoding="utf-8")
-    _record_file_in_bundle_manifest(tmp_path, rep)
+    record_file_in_bundle_manifest(tmp_path, rep)
     updated = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert "cohere_pipeline_report.json" in updated["files"]
     assert updated["files"]["cohere_pipeline_report.json"]["bytes"] == rep.stat().st_size
@@ -628,12 +628,12 @@ def test_healing_step_matches_fsm_exhaustively_and_validates_inputs() -> None:
 
 def test_rank1_spike_detection_catches_zero_mean_right_singular_vector() -> None:
     """Power iteration in build_encoder_q4_protection_plan must detect rank-1 spikes orthogonal to 1."""
-    from ane_weights.cohere.spec import _top1_singular_energy_ratio
+    from ane_weights.cohere.spec import top1_singular_energy_ratio
 
     u = np.arange(1, 33, dtype=np.float32)[:, None]
     v = np.array([1.0 if i % 2 == 0 else -1.0 for i in range(32)], dtype=np.float32)[None, :]
     w_r1 = u @ v  # zero-mean rows -> W @ 1 == 0, yet true s_0^2 / ||W||_F^2 == 1.0
-    assert _top1_singular_energy_ratio(w_r1) == pytest.approx(1.0, abs=1e-5)
+    assert top1_singular_energy_ratio(w_r1) == pytest.approx(1.0, abs=1e-5)
 
     cfg_2b = CohereConfig.cohere_2b()
     plan = build_encoder_q4_protection_plan(

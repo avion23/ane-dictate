@@ -7,8 +7,8 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 
 from ane_weights.asr_text_norm import (
-    _TYPED_SPLIT_RE,
     ALL_PUNCT_MARKS,
+    TYPED_SPLIT_RE,
     normalize_words,
     words_with_terminal_punct,
 )
@@ -38,7 +38,7 @@ def _strip_common_edges(ref: Sequence[Any], hyp: Sequence[Any]) -> tuple[int, in
     return lo, hi_r, hi_h
 
 
-def _alignment_rows_packed(ref: Sequence[str], hyp: Sequence[str]) -> list[list[int]]:
+def alignment_rows_packed(ref: Sequence[str], hyp: Sequence[str]) -> list[list[int]]:
     """Bit-packed Wagner-Fischer table for canonical `(cost, subs, dels, ins)` lexicographic alignment."""
     n_hyp = len(hyp)
     step_sub = _STEP_SUB
@@ -66,7 +66,7 @@ def _alignment_rows_packed(ref: Sequence[str], hyp: Sequence[str]) -> list[list[
     return rows
 
 
-def _alignment_rows(ref: Sequence[str], hyp: Sequence[str]) -> Iterable[list[tuple[int, int, int, int]]]:
+def alignment_rows(ref: Sequence[str], hyp: Sequence[str]) -> Iterable[list[tuple[int, int, int, int]]]:
     """Rows of the Wagner-Fischer table of the canonical optimal alignment: row i aligns ref[:i] with hyp[:j].
 
     Each cell is (cost, subs, dels, ins); tuple order is the lexicographic objective, and it is additive along a
@@ -135,7 +135,7 @@ def edit_ops(ref: Sequence[str], hyp: Sequence[str]) -> tuple[int, int, int]:
         cell = prev[-1]
         mask = _ALIGN_MASK
         return (cell >> (2 * _ALIGN_BITS)) & mask, (cell >> _ALIGN_BITS) & mask, cell & mask
-    (last,) = deque(_alignment_rows(ref, hyp), maxlen=1)
+    (last,) = deque(alignment_rows(ref, hyp), maxlen=1)
     _, subs, dels, ins = last[-1]
     return subs, dels, ins
 
@@ -163,7 +163,7 @@ def hyp_word_hits(ref: Sequence[str], hyp: Sequence[str]) -> list[bool]:
     m_ref = len(mid_ref)
     m_hyp = len(mid_hyp)
     if m_ref + m_hyp < _ALIGN_LIMIT:
-        table = _alignment_rows_packed(mid_ref, mid_hyp)
+        table = alignment_rows_packed(mid_ref, mid_hyp)
         step_sub = _STEP_SUB
         step_del = _STEP_DEL
         i, j = m_ref, m_hyp
@@ -179,7 +179,7 @@ def hyp_word_hits(ref: Sequence[str], hyp: Sequence[str]) -> list[bool]:
             else:
                 j -= 1
         return hits
-    table_t = list(_alignment_rows(mid_ref, mid_hyp))
+    table_t = list(alignment_rows(mid_ref, mid_hyp))
     i, j = m_ref, m_hyp
     while i > 0 and j > 0:
         cost, subs, dels, ins = table_t[i][j]
@@ -306,7 +306,7 @@ def _hirschberg_aligned_pairs(
         return
     if nr * nh <= _HIRSCHBERG_BASE_CELLS:
         if packed:
-            table_p = _alignment_rows_packed(ref, hyp)
+            table_p = alignment_rows_packed(ref, hyp)
             step_sub = _STEP_SUB
             step_del = _STEP_DEL
             i, j = nr, nh
@@ -323,7 +323,7 @@ def _hirschberg_aligned_pairs(
                 else:
                     j -= 1
         else:
-            table = list(_alignment_rows(ref, hyp))
+            table = list(alignment_rows(ref, hyp))
             i, j = nr, nh
             local = []
             while i > 0 and j > 0:
@@ -421,7 +421,7 @@ def word_correctness(ref_text: str, hyp_text: str) -> list[bool | None]:
     A word can normalize to several tokens (``$28.75`` is ``28 75``), all of which must match; one without any
     token (a lone dash) is ``None``. Correctness is judged on raw words, so a written-out number counts as wrong.
     """
-    words = [normalize_words(word) for word in _TYPED_SPLIT_RE.split(hyp_text) if word]
+    words = [normalize_words(word) for word in TYPED_SPLIT_RE.split(hyp_text) if word]
     hits = iter(hyp_word_hits(normalize_words(ref_text), [tok for word in words for tok in word]))
     out: list[bool | None] = []
     for word in words:

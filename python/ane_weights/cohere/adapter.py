@@ -8,13 +8,13 @@ from typing import Any
 
 import numpy as np
 
-from ane_weights.cohere.model import _silu_f64
+from ane_weights.cohere.model import silu_f64
 from ane_weights.cohere.reference import CohereReferenceModel, WeightOverlay, rmsnorm_vjp
 from ane_weights.cohere.spec import PromptSpec, TranscriptMode
 from ane_weights.interp.protocol import ActivationPatch, DecoderSpec
 
 _DEC_LAYER_PREFIX = "transf_decoder._decoder.layers."
-_DIRECT_FFN_MID_KEYS: tuple[str, ...] = (
+DIRECT_FFN_MID_KEYS: tuple[str, ...] = (
     "ffn_swiglu",
     "ffn_mid",
     "ffn_act",
@@ -305,7 +305,7 @@ class CohereAsrAdapter:
 
         if target == "ffn_down":
             if isinstance(cache, Mapping):
-                for key in _DIRECT_FFN_MID_KEYS:
+                for key in DIRECT_FFN_MID_KEYS:
                     if key in cache and cache[key] is not None:
                         return np.asarray(cache[key], dtype=np.float64)
                 if cache.get("ffn_silu_gate") is not None and cache.get("ffn_up") is not None:
@@ -314,13 +314,13 @@ class CohereAsrAdapter:
                     )
                 for g_key, u_key in (("ffn_gate", "ffn_up"), ("gate", "up")):
                     if cache.get(g_key) is not None and cache.get(u_key) is not None:
-                        return _silu_f64(cache[g_key]) * np.asarray(cache[u_key], dtype=np.float64)
+                        return silu_f64(cache[g_key]) * np.asarray(cache[u_key], dtype=np.float64)
             else:
                 silu_val = getattr(cache, "ffn_silu_gate", None)
                 up_val = getattr(cache, "ffn_up", None)
                 if silu_val is not None and up_val is not None:
                     return np.asarray(silu_val, dtype=np.float64) * np.asarray(up_val, dtype=np.float64)
-                for key in _DIRECT_FFN_MID_KEYS:
+                for key in DIRECT_FFN_MID_KEYS:
                     val = getattr(cache, key, None)
                     if val is not None:
                         return np.asarray(val, dtype=np.float64)
@@ -328,7 +328,7 @@ class CohereAsrAdapter:
                     g_val = getattr(cache, g_key, None)
                     u_val = getattr(cache, u_key, None)
                     if g_val is not None and u_val is not None:
-                        return _silu_f64(g_val) * np.asarray(u_val, dtype=np.float64)
+                        return silu_f64(g_val) * np.asarray(u_val, dtype=np.float64)
             raise KeyError(f"layer_caches[{idx}] lacks SwiGLU down_proj inputs for target='ffn_down'")
 
         if target in ("self_o_proj", "cross_o_proj"):

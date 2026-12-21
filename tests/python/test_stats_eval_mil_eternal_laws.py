@@ -16,8 +16,8 @@ from safetensors.numpy import load_file, save_file
 from ane_weights import asr_metrics as am
 from ane_weights import statistics as st
 from ane_weights.cohere.healing import solve_moment_gptq_w4, teacher_student_kl_loss
-from ane_weights.cohere.pipeline import _run_quality_and_bench_gates, verify_cohere_bundle
-from ane_weights.cohere.spec import CohereConfig, _top1_singular_energy_ratio
+from ane_weights.cohere.pipeline import run_quality_and_bench_gates, verify_cohere_bundle
+from ane_weights.cohere.spec import CohereConfig, top1_singular_energy_ratio
 from ane_weights.eval import compare as eval_compare
 from ane_weights.eval import health_gates as hg_mod
 from ane_weights.eval import quality as eval_quality
@@ -164,8 +164,8 @@ def test_lang_vs_language_rescore_parity_and_quality_propagation(
     assert s_lang["norm_wer_pct"] == s_language["norm_wer_pct"]
     assert s_lang["language"] == s_language["language"] == "de"
 
-    re_lang = eval_compare._refresh_item_metrics(s_lang)
-    re_language = eval_compare._refresh_item_metrics(s_language)
+    re_lang = eval_compare.refresh_item_metrics(s_lang)
+    re_language = eval_compare.refresh_item_metrics(s_language)
     assert re_lang["norm_wer_pct"] == re_language["norm_wer_pct"]
     assert (
         eval_quality._rescored([s_lang])[0]["norm_wer_pct"]
@@ -644,7 +644,7 @@ def test_gptq_moment_psd_streaming_hessian_q8_parity_and_kl_tail_loss() -> None:
     # 5. _simulate_q8_per_channel matches CoreML FP16 rounding arithmetic on tie witness.
     w_witness = np.array([[0.55078125, -0.1669921875]], dtype=np.float32)
     s_witness = np.float16(w_witness.max() / 127.0)
-    q_sim = np.rint(exporter._simulate_q8_per_channel(w_witness) / s_witness)
+    q_sim = np.rint(exporter.simulate_q8_per_channel(w_witness) / s_witness)
     q_mil = np.rint(w_witness.astype(np.float16) / s_witness)
     assert np.array_equal(q_sim, q_mil)
 
@@ -659,7 +659,7 @@ def test_gptq_moment_psd_streaming_hessian_q8_parity_and_kl_tail_loss() -> None:
     w_trap[1::2] *= -1.0
     w_trap[0, ::2] = -1.0
     w_trap[0] *= 1.125
-    assert _top1_singular_energy_ratio(w_trap) > 0.90
+    assert top1_singular_energy_ratio(w_trap) > 0.90
 
 
 def test_cohere_pipeline_baseline_config_cross_precision_and_homebrew_livecheck(
@@ -685,7 +685,7 @@ def test_cohere_pipeline_baseline_config_cross_precision_and_homebrew_livecheck(
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
-    passed, rep = _run_quality_and_bench_gates(
+    passed, rep = run_quality_and_bench_gates(
         staging_model_root=tmp_path,
         precision="q4",
         eval_stream_bin=tmp_path / "eval-stream",
@@ -701,7 +701,7 @@ def test_cohere_pipeline_baseline_config_cross_precision_and_homebrew_livecheck(
     assert passed is True and rep["compare"]["passed"] is True
 
     with pytest.raises(ValueError, match="--baseline-config"):
-        _run_quality_and_bench_gates(
+        run_quality_and_bench_gates(
             staging_model_root=tmp_path,
             precision="q4",
             eval_stream_bin=tmp_path / "eval-stream",

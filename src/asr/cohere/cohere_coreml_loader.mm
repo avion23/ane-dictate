@@ -80,6 +80,27 @@ struct AsyncCpuHeadLoadCtx {
     static void schedule_callback(void *raw) { static_cast<AsyncCpuHeadLoadCtx *>(raw)->schedule(); }
 };
 
+enum class HeadOverlapMode {
+    none,
+#if TARGET_OS_IPHONE
+    on_last_large_stage,
+#endif
+    immediate,
+};
+
+struct OverlappedLoadResult {
+    CohereCpuHead head;
+    std::optional<CohereBucketChain> small;
+    CohereBucketChain large;
+    std::vector<double> t112_ms;
+    std::vector<double> t32_ms;
+    double rdadvise_ms = 0.0;
+    double t112_total_ms = 0.0;
+    double t32_total_ms = 0.0;
+    double head_ms = 0.0;
+    double overlap_ms = 0.0;
+};
+
 bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBucketChain &chain,
                             const char *function_name = nullptr, bool known_warm_cache = false,
                             bool allow_self_heal = true, bool *out_purged_e5 = nullptr,
@@ -883,6 +904,161 @@ CohereStageUnit make_stage_unit(MLModel *model, CohereBucketChain &chain, size_t
     return u;
 }
 
+namespace {
+
+OverlappedLoadResult load_chains_overlapped(const CohereResolvedPaths &paths, int enc_hidden,
+                                            std::optional<CohereVocab> &preloaded_voc, bool prewarm_team,
+                                            bool allow_parallel_large, bool load_small_now,
+                                            HeadOverlapMode head_mode, const char *fn_large, const char *fn_small,
+                                            size_t min_e5_entries
+#if TARGET_OS_IPHONE
+                                            ,
+                                            const IosE5Env &ios_env, const PrecheckedIosE5State &prechecked_large,
+                                            const PrecheckedIosE5State *prechecked_small, bool record_t32_stages
+#endif
+) {
+    std::optional<CohereCpuHead> head_opt;
+    std::optional<CohereBucketChain> small;
+    CohereBucketChain large;
+    std::vector<double> t112_ms;
+    std::vector<double> t32_ms;
+    double rdadvise_ms = 0.0;
+    double t112_total_ms = 0.0;
+    double t32_total_ms = 0.0;
+    double head_ms = 0.0;
+    double overlap_ms = 0.0;
+
+    auto load_small_chain = [&](
+#if TARGET_OS_IPHONE
+                                bool *out_need_small_snap
+#endif
+                            ) {
+        if (!load_small_now)
+            return;
+        double small_ra_ms = 0.0;
+        const auto t_s0 = Clock::now();
+        small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, /*allow_parallel_warm=*/false, fn_small,
+                                  paths.t32_stages.size(),
+#if TARGET_OS_IPHONE
+                                  record_t32_stages ? &t32_ms : nullptr, &small_ra_ms, &ios_env, prechecked_small,
+                                  nullptr, nullptr, /*defer_async_vault_snapshot=*/true, out_need_small_snap
+#else
+                                  nullptr, &small_ra_ms
+#endif
+        );
+        rdadvise_ms += small_ra_ms;
+        t32_total_ms = ms_since(t_s0);
+    };
+
+#if TARGET_OS_IPHONE
+    bool need_large_snap = false;
+    bool need_small_snap = false;
+#endif
+
+    if (head_mode == HeadOverlapMode::none) {
+        const auto t_l0 = Clock::now();
+        large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, allow_parallel_large, fn_large,
+                                  min_e5_entries, &t112_ms, &rdadvise_ms
+#if TARGET_OS_IPHONE
+                                  ,
+                                  &ios_env, &prechecked_large, nullptr, nullptr, /*defer_async_vault_snapshot=*/true,
+                                  &need_large_snap
+#endif
+        );
+        t112_total_ms = ms_since(t_l0);
+        load_small_chain(
+#if TARGET_OS_IPHONE
+            &need_small_snap
+#endif
+        );
+#if TARGET_OS_IPHONE
+        if (need_large_snap || need_small_snap)
+            persist_stamped_e5_vault_snapshot(ios_env.os_ver, ios_env.vault_root, prechecked_large.stamp_file,
+                                              prechecked_large.stamp_fp);
+#endif
+        malloc_zone_pressure_relief(nullptr, 0);
+        const auto t_h0 = Clock::now();
+        CohereVocab voc = preloaded_voc ? std::move(*preloaded_voc) : load_cohere_vocab(paths.vocab_path.string());
+        head_opt = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc), prewarm_team);
+        head_ms = ms_since(t_h0);
+    } else {
+        std::array<std::exception_ptr, 2> errors{};
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        AsyncCpuHeadLoadCtx head_ctx{group,
+                                     queue,
+                                     paths.weights_path.string(),
+                                     paths.vocab_path.string(),
+                                     &preloaded_voc,
+                                     prewarm_team,
+                                     &head_opt,
+                                     &head_ms,
+                                     &errors[1]};
+#if TARGET_OS_IPHONE
+        const bool defer_head_to_last_stage = (head_mode == HeadOverlapMode::on_last_large_stage);
+#else
+        constexpr bool defer_head_to_last_stage = false;
+#endif
+        const auto t_par0 = Clock::now();
+        if (!defer_head_to_last_stage)
+            head_ctx.schedule();
+        try {
+            const auto t_l0 = Clock::now();
+            large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, allow_parallel_large, fn_large,
+                                      min_e5_entries, &t112_ms, &rdadvise_ms
+#if TARGET_OS_IPHONE
+                                      ,
+                                      &ios_env, &prechecked_large,
+                                      defer_head_to_last_stage ? &AsyncCpuHeadLoadCtx::schedule_callback : nullptr,
+                                      defer_head_to_last_stage ? &head_ctx : nullptr,
+                                      /*defer_async_vault_snapshot=*/true, &need_large_snap
+#endif
+            );
+            t112_total_ms = ms_since(t_l0);
+            if (!defer_head_to_last_stage) {
+                load_small_chain(
+#if TARGET_OS_IPHONE
+                    &need_small_snap
+#endif
+                );
+            }
+        } catch (...) {
+            errors[0] = std::current_exception();
+        }
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        for (const auto &err : errors) {
+            if (err)
+                std::rethrow_exception(err);
+        }
+        if (defer_head_to_last_stage) {
+            load_small_chain(
+#if TARGET_OS_IPHONE
+                &need_small_snap
+#endif
+            );
+        }
+#if TARGET_OS_IPHONE
+        if (need_large_snap || need_small_snap)
+            persist_stamped_e5_vault_snapshot(ios_env.os_ver, ios_env.vault_root, prechecked_large.stamp_file,
+                                              prechecked_large.stamp_fp);
+#endif
+        overlap_ms = defer_head_to_last_stage ? t112_total_ms : ms_since(t_par0);
+    }
+
+    return OverlappedLoadResult{std::move(*head_opt),
+                                std::move(small),
+                                std::move(large),
+                                std::move(t112_ms),
+                                std::move(t32_ms),
+                                rdadvise_ms,
+                                t112_total_ms,
+                                t32_total_ms,
+                                head_ms,
+                                overlap_ms};
+}
+
+} // namespace
+
 LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision precision, CoreMLBuckets buckets,
                                       const BundleInfo *bundle_info) {
     @autoreleasepool {
@@ -972,94 +1148,15 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             }
             const bool overlap_head = e5rt::should_overlap_head_on_cold_final_stage(
                 large_e5_warm, paths.t112_stages.size(), static_cast<uint64_t>(avail_bytes));
-            std::vector<double> t112_ms;
-            std::vector<double> t32_ms;
-            double rdadvise_ms = 0.0;
-            double head_ms = 0.0;
-            double t112_total_ms = 0.0;
-            double t32_total_ms = 0.0;
-            std::optional<CohereBucketChain> small;
-            CohereBucketChain large;
-            std::optional<CohereCpuHead> head_opt;
-            if (overlap_head) {
-                std::array<std::exception_ptr, 2> errors{};
-                dispatch_group_t group = dispatch_group_create();
-                dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-                AsyncCpuHeadLoadCtx head_ctx{group,
-                                             queue,
-                                             paths.weights_path.string(),
-                                             paths.vocab_path.string(),
-                                             &preloaded_voc,
-                                             prewarm_team,
-                                             &head_opt,
-                                             &head_ms,
-                                             &errors[1]};
-                bool need_large_snap = false;
-                bool need_small_snap = false;
-                try {
-                    const auto t_l0 = Clock::now();
-                    large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden,
-                                              /*allow_parallel_warm=*/false, fn_large, min_e5_entries, &t112_ms,
-                                              &rdadvise_ms, &ios_env, &prechecked_large,
-                                              &AsyncCpuHeadLoadCtx::schedule_callback, &head_ctx,
-                                              /*defer_async_vault_snapshot=*/true, &need_large_snap);
-                    t112_total_ms = ms_since(t_l0);
-                } catch (...) {
-                    errors[0] = std::current_exception();
-                }
-                dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-                for (const auto &e : errors) {
-                    if (e)
-                        std::rethrow_exception(e);
-                }
-                if (load_small_now) {
-                    double small_ra_ms = 0.0;
-                    const auto t_s0 = Clock::now();
-                    small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden,
-                                              /*allow_parallel_warm=*/false, fn_small, paths.t32_stages.size(),
-                                              &t32_ms, &small_ra_ms, &ios_env,
-                                              prechecked_small ? &*prechecked_small : nullptr, nullptr, nullptr,
-                                              /*defer_async_vault_snapshot=*/true, &need_small_snap);
-                    rdadvise_ms += small_ra_ms;
-                    t32_total_ms = ms_since(t_s0);
-                }
-                if (need_large_snap || need_small_snap)
-                    persist_stamped_e5_vault_snapshot(ios_env.os_ver, ios_env.vault_root, large_stamp_file,
-                                                      large_stamp_fp);
-            } else {
-                bool need_large_snap = false;
-                bool need_small_snap = false;
-                const auto t_l0 = Clock::now();
-                large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, /*allow_parallel_warm=*/false,
-                                          fn_large, min_e5_entries, &t112_ms, &rdadvise_ms, &ios_env,
-                                          &prechecked_large, nullptr, nullptr, /*defer_async_vault_snapshot=*/true,
-                                          &need_large_snap);
-                t112_total_ms = ms_since(t_l0);
-                if (load_small_now) {
-                    double small_ra_ms = 0.0;
-                    const auto t_s0 = Clock::now();
-                    small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden,
-                                              /*allow_parallel_warm=*/false, fn_small, paths.t32_stages.size(),
-                                              &t32_ms, &small_ra_ms, &ios_env,
-                                              prechecked_small ? &*prechecked_small : nullptr, nullptr, nullptr,
-                                              /*defer_async_vault_snapshot=*/true, &need_small_snap);
-                    rdadvise_ms += small_ra_ms;
-                    t32_total_ms = ms_since(t_s0);
-                }
-                if (need_large_snap || need_small_snap)
-                    persist_stamped_e5_vault_snapshot(ios_env.os_ver, ios_env.vault_root, large_stamp_file,
-                                                      large_stamp_fp);
-                malloc_zone_pressure_relief(nullptr, 0);
-                const auto t_h0 = Clock::now();
-                CohereVocab voc =
-                    preloaded_voc ? std::move(*preloaded_voc) : load_cohere_vocab(paths.vocab_path.string());
-                head_opt = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc), prewarm_team);
-                head_ms = ms_since(t_h0);
-            }
+            OverlappedLoadResult loaded = load_chains_overlapped(
+                paths, enc_hidden, preloaded_voc, prewarm_team, /*allow_parallel_large=*/false, load_small_now,
+                overlap_head ? HeadOverlapMode::on_last_large_stage : HeadOverlapMode::none, fn_large, fn_small,
+                min_e5_entries, ios_env, prechecked_large, prechecked_small ? &*prechecked_small : nullptr,
+                /*record_t32_stages=*/true);
             const double total_ms = ms_since(t_load_all0);
-            const double s0 = t112_ms.size() > 0 ? t112_ms[0] : -1.0;
-            const double s1 = t112_ms.size() > 1 ? t112_ms[1] : -1.0;
-            const double s2 = t112_ms.size() > 2 ? t112_ms[2] : -1.0;
+            const double s0 = loaded.t112_ms.size() > 0 ? loaded.t112_ms[0] : -1.0;
+            const double s1 = loaded.t112_ms.size() > 1 ? loaded.t112_ms[1] : -1.0;
+            const double s2 = loaded.t112_ms.size() > 2 ? loaded.t112_ms[2] : -1.0;
             const double avail_mb = double(avail_bytes) / double(1ULL << 20);
 #if !TARGET_OS_SIMULATOR
             const double fp_mb = double(darwin_phys_footprint_bytes()) / double(1ULL << 20);
@@ -1067,16 +1164,16 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             const double fp_mb = -1.0;
 #endif
             Transcriber::LoadTiming lt{};
-            populate_load_timing_stages(lt, "serial", t112_ms);
+            populate_load_timing_stages(lt, "serial", loaded.t112_ms);
             lt.e5_warm = large_e5_warm;
             lt.head_overlapped = overlap_head;
             lt.t32_skipped_cold = t32_skipped_cold;
             lt.e5_hk_ms = e5_hk_ms;
-            lt.rdadvise_ms = rdadvise_ms;
-            lt.t112_ms = t112_total_ms;
-            lt.t32_ms = t32_total_ms;
-            lt.head_ms = head_ms;
-            lt.overlap_ms = overlap_head ? t112_total_ms : 0.0;
+            lt.rdadvise_ms = loaded.rdadvise_ms;
+            lt.t112_ms = loaded.t112_total_ms;
+            lt.t32_ms = loaded.t32_total_ms;
+            lt.head_ms = loaded.head_ms;
+            lt.overlap_ms = loaded.overlap_ms;
             lt.avail_mb = avail_mb;
             lt.footprint_mb = fp_mb >= 0.0 ? fp_mb : 0.0;
 
@@ -1086,68 +1183,17 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
                           "avail_mb=%.1f fp_mb=%.1f e5_hk_ms=%.1f rdadvise_ms=%.1f "
                           "t112_ms=%.1f [s0=%.1f s1=%.1f s2=%.1f] t32_ms=%.1f head_ms=%.1f total_ms=%.1f",
                           large_e5_warm ? 1 : 0, load_small_now ? 1 : 0, t32_skipped_cold ? 1 : 0, overlap_head ? 1 : 0,
-                          avail_mb, fp_mb, e5_hk_ms, rdadvise_ms, t112_total_ms, s0, s1,
-                          s2, t32_total_ms, head_ms, total_ms);
+                          avail_mb, fp_mb, e5_hk_ms, loaded.rdadvise_ms, loaded.t112_total_ms, s0, s1, s2,
+                          loaded.t32_total_ms, loaded.head_ms, total_ms);
             emit_ios_load_timing_log(line);
-            return LoadedCohereCoreML{std::move(*head_opt), std::move(small), std::move(large), lt};
+            return LoadedCohereCoreML{std::move(loaded.head), std::move(loaded.small), std::move(loaded.large), lt};
         }
 
-        std::optional<CohereCpuHead> head_opt;
-        std::optional<CohereBucketChain> small;
-        CohereBucketChain large;
-        std::array<std::exception_ptr, 2> errors{};
-
-        dispatch_group_t group = dispatch_group_create();
-        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-
-        double head_ms = 0.0;
-        AsyncCpuHeadLoadCtx head_ctx{group,
-                                     queue,
-                                     paths.weights_path.string(),
-                                     paths.vocab_path.string(),
-                                     &preloaded_voc,
-                                     prewarm_team,
-                                     &head_opt,
-                                     &head_ms,
-                                     &errors[1]};
-
-        const auto t_par0 = Clock::now();
-        head_ctx.schedule();
-
-        std::vector<double> t112_ms;
-        double rdadvise_ms = 0.0;
-        double t112_total_ms = 0.0;
-        double t32_total_ms = 0.0;
-        bool need_large_snap = false;
-        bool need_small_snap = false;
         const bool allow_parallel_stages = high_headroom && parallel_warm;
-        try {
-            const auto tl0 = Clock::now();
-            large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, allow_parallel_stages, fn_large,
-                                      min_e5_entries, &t112_ms, &rdadvise_ms, &ios_env, &prechecked_large, nullptr,
-                                      nullptr, /*defer_async_vault_snapshot=*/true, &need_large_snap);
-            t112_total_ms = ms_since(tl0);
-            if (load_small) {
-                double small_ra_ms = 0.0;
-                const auto ts0 = Clock::now();
-                small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, false, fn_small,
-                                          paths.t32_stages.size(), nullptr, &small_ra_ms, &ios_env, nullptr, nullptr,
-                                          nullptr, /*defer_async_vault_snapshot=*/true, &need_small_snap);
-                rdadvise_ms += small_ra_ms;
-                t32_total_ms = ms_since(ts0);
-            }
-        } catch (...) {
-            errors[0] = std::current_exception();
-        }
-
-        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-        for (const auto &e : errors) {
-            if (e)
-                std::rethrow_exception(e);
-        }
-        if (need_large_snap || need_small_snap)
-            persist_stamped_e5_vault_snapshot(ios_env.os_ver, ios_env.vault_root, large_stamp_file, large_stamp_fp);
-        const double overlap_ms = ms_since(t_par0);
+        OverlappedLoadResult loaded = load_chains_overlapped(
+            paths, enc_hidden, preloaded_voc, prewarm_team, allow_parallel_stages, load_small,
+            HeadOverlapMode::immediate, fn_large, fn_small, min_e5_entries, ios_env, prechecked_large, nullptr,
+            /*record_t32_stages=*/false);
         const double total_ms = ms_since(t_load_all0);
         const double avail_mb = double(avail_bytes) / double(1ULL << 20);
 #if !TARGET_OS_SIMULATOR
@@ -1157,16 +1203,16 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
 #endif
         const char *const warm_mode = allow_parallel_stages ? "parallel_warm" : "serial_warm";
         Transcriber::LoadTiming lt{};
-        populate_load_timing_stages(lt, warm_mode, t112_ms);
+        populate_load_timing_stages(lt, warm_mode, loaded.t112_ms);
         lt.e5_warm = true;
         lt.head_overlapped = true;
         lt.t32_skipped_cold = false;
         lt.e5_hk_ms = e5_hk_ms;
-        lt.rdadvise_ms = rdadvise_ms;
-        lt.t112_ms = t112_total_ms;
-        lt.t32_ms = t32_total_ms;
-        lt.head_ms = head_ms;
-        lt.overlap_ms = overlap_ms;
+        lt.rdadvise_ms = loaded.rdadvise_ms;
+        lt.t112_ms = loaded.t112_total_ms;
+        lt.t32_ms = loaded.t32_total_ms;
+        lt.head_ms = loaded.head_ms;
+        lt.overlap_ms = loaded.overlap_ms;
         lt.avail_mb = avail_mb;
         lt.footprint_mb = fp_mb >= 0.0 ? fp_mb : 0.0;
 
@@ -1174,80 +1220,34 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         std::snprintf(line, sizeof(line),
                       "SILBA_LOAD_TIMING mode=%s warm=1 load_small=%d avail_mb=%.1f fp_mb=%.1f e5_hk_ms=%.1f "
                       "t112_ms=%.1f t32_ms=%.1f head_ms=%.1f overlap_ms=%.1f total_ms=%.1f",
-                      warm_mode, load_small ? 1 : 0, avail_mb, fp_mb, e5_hk_ms, t112_total_ms, t32_total_ms, head_ms,
-                      overlap_ms, total_ms);
+                      warm_mode, load_small ? 1 : 0, avail_mb, fp_mb, e5_hk_ms, loaded.t112_total_ms,
+                      loaded.t32_total_ms, loaded.head_ms, loaded.overlap_ms, total_ms);
         emit_ios_load_timing_log(line);
 
-        return LoadedCohereCoreML{std::move(*head_opt), std::move(small), std::move(large), lt};
+        return LoadedCohereCoreML{std::move(loaded.head), std::move(loaded.small), std::move(loaded.large), lt};
 #else
         // Sequential CoreML stage load avoids 3-way E5 temporary heap spikes on macOS while still overlapping
         // vocabulary + cpu_head.safetensors prefaulting + LaneTeam creation on a concurrent P-core.
-        std::optional<CohereCpuHead> head_opt;
-        CohereBucketChain large;
-        std::optional<CohereBucketChain> small;
-        std::array<std::exception_ptr, 2> errors{};
-
-        dispatch_group_t group = dispatch_group_create();
-        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-
-        double head_ms = 0.0;
-        AsyncCpuHeadLoadCtx head_ctx{group,
-                                     queue,
-                                     paths.weights_path.string(),
-                                     paths.vocab_path.string(),
-                                     &preloaded_voc,
-                                     /*prewarm_team=*/true,
-                                     &head_opt,
-                                     &head_ms,
-                                     &errors[1]};
-
-        const auto t_par0 = Clock::now();
-        head_ctx.schedule();
-
-        std::vector<double> t112_ms;
-        double rdadvise_ms = 0.0;
-        double t112_total_ms = 0.0;
-        double t32_total_ms = 0.0;
-        try {
-            const auto tl0 = Clock::now();
-            large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, /*allow_parallel_warm=*/false,
-                                      fn_large, min_e5_entries, &t112_ms, &rdadvise_ms);
-            t112_total_ms = ms_since(tl0);
-            if (load_small) {
-                double small_ra_ms = 0.0;
-                const auto ts0 = Clock::now();
-                small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, /*allow_parallel_warm=*/false,
-                                          fn_small, paths.t32_stages.size(), nullptr, &small_ra_ms);
-                rdadvise_ms += small_ra_ms;
-                t32_total_ms = ms_since(ts0);
-            }
-        } catch (...) {
-            errors[0] = std::current_exception();
-        }
-
-        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-        for (const auto &e : errors) {
-            if (e)
-                std::rethrow_exception(e);
-        }
-        const double overlap_ms = ms_since(t_par0);
+        OverlappedLoadResult loaded = load_chains_overlapped(
+            paths, enc_hidden, preloaded_voc, /*prewarm_team=*/true, /*allow_parallel_large=*/false, load_small,
+            HeadOverlapMode::immediate, fn_large, fn_small, min_e5_entries);
         bool any_cold_stage = false;
-        for (const double sm : t112_ms) {
+        for (const double sm : loaded.t112_ms) {
             if (sm >= kColdCompileThresholdMs)
                 any_cold_stage = true;
         }
         Transcriber::LoadTiming lt{};
-        populate_load_timing_stages(lt, "macos_overlap", t112_ms);
-        lt.e5_warm = !any_cold_stage && !t112_ms.empty();
+        populate_load_timing_stages(lt, "macos_overlap", loaded.t112_ms);
+        lt.e5_warm = !any_cold_stage && !loaded.t112_ms.empty();
         lt.head_overlapped = true;
         lt.t32_skipped_cold = false;
-        lt.rdadvise_ms = rdadvise_ms;
-        lt.t112_ms = t112_total_ms;
-        lt.t32_ms = t32_total_ms;
-        lt.head_ms = head_ms;
-        lt.overlap_ms = overlap_ms;
+        lt.rdadvise_ms = loaded.rdadvise_ms;
+        lt.t112_ms = loaded.t112_total_ms;
+        lt.t32_ms = loaded.t32_total_ms;
+        lt.head_ms = loaded.head_ms;
+        lt.overlap_ms = loaded.overlap_ms;
         lt.footprint_mb = double(darwin_phys_footprint_bytes()) / double(1ULL << 20);
-        return LoadedCohereCoreML{std::move(*head_opt), std::move(small), std::move(large), lt};
+        return LoadedCohereCoreML{std::move(loaded.head), std::move(loaded.small), std::move(loaded.large), lt};
 #endif
     }
 }

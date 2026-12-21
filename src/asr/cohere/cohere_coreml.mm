@@ -377,6 +377,28 @@ class CohereCoreML final : public CohereBackend {
         ~ScopedNextRowRelease() noexcept { ScratchVec<float16_t>().swap(vec); }
     };
 
+    struct ScopedEncRowBackup {
+        ScratchVec<float16_t> &row;
+        uint64_t &epoch;
+        ScratchVec<float16_t> saved_row;
+        uint64_t saved_epoch;
+        bool active;
+
+        ScopedEncRowBackup(ScratchVec<float16_t> &row_ref, uint64_t &epoch_ref, bool preserve) noexcept
+            : row(row_ref), epoch(epoch_ref), saved_epoch(epoch_ref), active(preserve) {
+            if (active)
+                std::swap(saved_row, row);
+        }
+        ScopedEncRowBackup(const ScopedEncRowBackup &) = delete;
+        ScopedEncRowBackup &operator=(const ScopedEncRowBackup &) = delete;
+        ~ScopedEncRowBackup() noexcept {
+            if (active) {
+                std::swap(saved_row, row);
+                epoch = saved_epoch;
+            }
+        }
+    };
+
     std::vector<std::vector<Word>> transcribe_planned_pieces(const float *samples,
                                                              const std::vector<PlannedPiece> &plan,
                                                              Language language) override {
@@ -422,17 +444,9 @@ class CohereCoreML final : public CohereBackend {
                                               curr.active_samples, enc_epoch_);
             });
             if (run_curr_dec && has_uncovered_voiced_hole(samples + curr_at, curr_sz, curr_vt)) {
-                ScratchVec<float16_t> saved_enc;
-                const uint64_t saved_epoch = enc_epoch_;
-                const bool preserve_next = (next.chain != nullptr && next.valid_t > 0);
-                if (preserve_next)
-                    std::swap(saved_enc, enc_row_);
+                ScopedEncRowBackup backup(enc_row_, enc_epoch_, next.chain != nullptr && next.valid_t > 0);
                 if (recover_uncovered_speech(samples + curr_at, curr_sz, curr_sz, curr_vt, language, out[k]))
                     invalidate_cached_encode();
-                if (preserve_next) {
-                    std::swap(saved_enc, enc_row_);
-                    enc_epoch_ = saved_epoch;
-                }
             }
             curr = next;
         }
@@ -469,17 +483,8 @@ class CohereCoreML final : public CohereBackend {
             const auto &pcm = stream_pcm[size_t(act.pcm_slot)];
             if (pcm.empty() || !has_uncovered_voiced_hole(pcm.data(), act.size, act.prep.valid_t))
                 return;
-            ScratchVec<float16_t> saved_enc;
-            const uint64_t saved_epoch = enc_epoch_;
-            if (preserve_next_enc)
-                std::swap(saved_enc, enc_row_);
-            const bool changed =
-                recover_uncovered_speech(pcm.data(), pcm.size(), act.size, act.prep.valid_t, language, words);
-            if (preserve_next_enc) {
-                std::swap(saved_enc, enc_row_);
-                enc_epoch_ = saved_epoch;
-            }
-            if (changed)
+            ScopedEncRowBackup backup(enc_row_, enc_epoch_, preserve_next_enc);
+            if (recover_uncovered_speech(pcm.data(), pcm.size(), act.size, act.prep.valid_t, language, words))
                 invalidate_cached_encode();
         };
 

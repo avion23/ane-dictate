@@ -34,7 +34,7 @@ def _strip_internal(d: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in d.items() if not k.startswith("_") and k != "jackknife_influence"}
 
 
-def _extract_scored_items(payload: Any, config_key: str | None = None) -> tuple[str, list[dict[str, Any]]]:
+def extract_scored_items(payload: Any, config_key: str | None = None) -> tuple[str, list[dict[str, Any]]]:
     """Extracts (label, items_list) from quality, closed-loop, or multilingual eval JSON structures."""
     if isinstance(payload, list):
         return (config_key or "items"), list(payload)
@@ -163,7 +163,7 @@ _REFRESHED_SCORE_KEYS: tuple[str, ...] = (
 )
 
 
-def _refresh_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
+def refresh_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
     """Re-scores a row through canonical diacritic-preserving `asr_metrics.score_row(..., language=)`."""
     ref_text = item.get("ref")
     hyp_text = item.get("hyp", item.get("text"))
@@ -390,8 +390,8 @@ def compare_scored_items(
     """Runs the full paired statistical comparison suite across two lists of scored utterances."""
     if not math.isfinite(max_ece_regression) or max_ece_regression < 0:
         raise ValueError("max_ece_regression must be finite and non-negative")
-    refreshed_a = [_refresh_item_metrics(it) for it in items_a]
-    refreshed_b = [_refresh_item_metrics(it) for it in items_b]
+    refreshed_a = [refresh_item_metrics(it) for it in items_a]
+    refreshed_b = [refresh_item_metrics(it) for it in items_b]
     map_a = _keyed_items(refreshed_a, label_a)
     map_b = _keyed_items(refreshed_b, label_b)
     keys_a, keys_b = set(map_a), set(map_b)
@@ -1124,8 +1124,8 @@ def run_compare_args(args: argparse.Namespace) -> int:
     path_b = Path(args.b).expanduser().resolve()
     raw_a = json.loads(path_a.read_text(encoding="utf-8"))
     raw_b = json.loads(path_b.read_text(encoding="utf-8"))
-    key_a, items_a = _extract_scored_items(raw_a, args.config_a)
-    key_b, items_b = _extract_scored_items(raw_b, args.config_b)
+    key_a, items_a = extract_scored_items(raw_a, args.config_a)
+    key_b, items_b = extract_scored_items(raw_b, args.config_b)
     label_a = f"{path_a.stem}:{key_a}"
     label_b = f"{path_b.stem}:{key_b}"
 

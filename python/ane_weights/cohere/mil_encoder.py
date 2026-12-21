@@ -10,9 +10,9 @@ import numpy as np
 
 from ane_weights.cohere.model import fold_depthwise_bn
 from ane_weights.cohere.quant_pack import (
-    _checked_f16,
-    _exact_q4_lut_fn,
-    _expected_encoder_linear_ops,
+    checked_f16,
+    exact_q4_lut_fn,
+    expected_encoder_linear_ops,
     rope_cos_sin_tables,
 )
 from ane_weights.cohere.spec import (
@@ -26,7 +26,7 @@ from ane_weights.cohere.spec import (
 )
 
 
-def _reset_stale_palettize_pool() -> None:
+def reset_stale_palettize_pool() -> None:
     """Clears coremltools 9.x dead class-level `_compress_pool` before `palettize_weights` runs.
 
     CoreMLTools' `palettize_weights.__del__` closes its class-level `_compress_pool` without
@@ -125,7 +125,7 @@ def build_stage_mil_program(
     half_d = cfg.enc_head_dim // 2
 
     use_peak_guard = cfg.enc_layers >= 48
-    valid_ops = _expected_encoder_linear_ops(cfg)
+    valid_ops = expected_encoder_linear_ops(cfg)
     if override_linear_ops is not None:
         unknown_ops = sorted(set(override_linear_ops) - valid_ops)
         if unknown_ops:
@@ -193,7 +193,7 @@ def build_stage_mil_program(
         ms = mb.reduce_mean(x=x2, axes=[1], keep_dims=True, name=f"{prefix}_ms")
         ms_eps = mb.add(x=ms, y=eps_f16, name=f"{prefix}_eps")
         inv = mb.rsqrt(x=ms_eps, name=f"{prefix}_rsqrt")
-        g = _checked_f16(gamma_1d, prefix).reshape(1, -1, 1, 1)
+        g = checked_f16(gamma_1d, prefix).reshape(1, -1, 1, 1)
         normed = mb.mul(x=xs, y=inv, name=f"{prefix}_norm")
         return mb.mul(x=normed, y=g, name=f"{prefix}_out")
 
@@ -201,7 +201,7 @@ def build_stage_mil_program(
         q2 = mb.mul(x=qh, y=qh, name=f"{prefix}_q2")
         ms = mb.reduce_mean(x=q2, axes=[2], keep_dims=True, name=f"{prefix}_ms")
         inv = mb.rsqrt(x=mb.add(x=ms, y=eps_f16), name=f"{prefix}_rsqrt")
-        g = _checked_f16(gamma_hd, prefix).reshape(1, 1, cfg.enc_head_dim, 1)
+        g = checked_f16(gamma_hd, prefix).reshape(1, 1, cfg.enc_head_dim, 1)
         return mb.mul(x=mb.mul(x=qh, y=inv), y=g, name=f"{prefix}_out")
 
     def mil_rope(qh, prefix: str):
@@ -371,8 +371,8 @@ def build_stage_mil_program(
             pad = cfg.conv_kernel // 2
             dw = mb.conv(
                 x=glu,
-                weight=_checked_f16(dw_w, "depthwise weight")[:, :, None, :],
-                bias=_checked_f16(dw_b, "depthwise bias"),
+                weight=checked_f16(dw_w, "depthwise weight")[:, :, None, :],
+                bias=checked_f16(dw_b, "depthwise bias"),
                 pad_type="custom",
                 pad=[0, 0, pad, pad],
                 groups=cfg.enc_hidden,
@@ -530,7 +530,7 @@ def extract_compressed_q4_luts(mlmodel) -> dict[str, tuple[np.ndarray, np.ndarra
     return luts
 
 
-def _make_replay_q4_lut_fn(op_name: str, lut_mat: np.ndarray, idx_mat: np.ndarray):
+def make_replay_q4_lut_fn(op_name: str, lut_mat: np.ndarray, idx_mat: np.ndarray):
     cursor = [0]
     n_groups = int(lut_mat.shape[0])
 
@@ -584,7 +584,7 @@ def compress_cohere_encoder(
         for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
     )
     dw_op_names = frozenset(f"l{i}_dw" for i in range(layer_start, hi))
-    valid_all_linear_ops = _expected_encoder_linear_ops(cfg)
+    valid_all_linear_ops = expected_encoder_linear_ops(cfg)
     fp16_ops = set(fp16_protected_ops) if fp16_protected_ops is not None else set()
     q8_ops_raw = set(q8_protected_ops) if q8_protected_ops is not None else set()
     pre_pal_ops = set(pre_palettized_ops) if pre_palettized_ops is not None else set()
@@ -637,7 +637,7 @@ def compress_cohere_encoder(
         )
         custom_cfg = ct.optimize.coreml.OpPalettizerConfig(
             mode="custom",
-            lut_function=_exact_q4_lut_fn,
+            lut_function=exact_q4_lut_fn,
             granularity="per_grouped_channel",
             group_size=32,
             enable_per_channel_scale=False,
@@ -651,7 +651,7 @@ def compress_cohere_encoder(
                 lm, im = cached_q4_luts[op_name]
                 pal_configs[op_name] = ct.optimize.coreml.OpPalettizerConfig(
                     mode="custom",
-                    lut_function=_make_replay_q4_lut_fn(op_name, lm, im),
+                    lut_function=make_replay_q4_lut_fn(op_name, lm, im),
                     granularity="per_grouped_channel",
                     group_size=32,
                     enable_per_channel_scale=False,
@@ -664,7 +664,7 @@ def compress_cohere_encoder(
                 global_config=None,
                 op_name_configs=pal_configs,
             )
-            _reset_stale_palettize_pool()
+            reset_stale_palettize_pool()
             palettized = ct.optimize.coreml.palettize_weights(mlmodel, config=pal_cfg)
         else:
             palettized = mlmodel

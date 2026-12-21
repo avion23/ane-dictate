@@ -475,7 +475,7 @@ def test_http_get_retries_429_honoring_retry_after(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     monkeypatch.setattr(corpus.time, "sleep", sleeps.append)
-    body, _ = corpus._http_get("https://hub.invalid/api")
+    body, _ = corpus.http_get("https://hub.invalid/api")
     assert body == b'["https://hub.invalid/0.parquet"]'
     assert len(attempts) == 3 and sleeps == [1.5, 1.5]
 

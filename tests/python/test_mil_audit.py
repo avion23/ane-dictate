@@ -291,7 +291,7 @@ def test_export_cohere_bundle_requires_fp8_scales_unless_opted_in(
 
     monkeypatch.setattr(
         cohere_pipeline,
-        "_load_exporter_module",
+        "load_exporter_module",
         lambda: SimpleNamespace(export_cohere_bundle=_fake_export, GptqMomentMode=lambda m: m),
     )
     with pytest.raises(RuntimeError, match="reached_cpu_head_export"):

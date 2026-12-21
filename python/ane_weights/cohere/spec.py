@@ -511,7 +511,7 @@ def _excess_kurtosis(arr: np.ndarray) -> float:
     return m4 / (var * var) - 3.0
 
 
-def _top1_singular_energy_ratio(arr: np.ndarray, *, n_iters: int = 16) -> float:
+def top1_singular_energy_ratio(arr: np.ndarray, *, n_iters: int = 16) -> float:
     """Fast deterministic subspace power-iteration estimate of top-1 singular energy `s_0^2 / ||W||_F^2`."""
     mat = np.asarray(arr, dtype=np.float32)
     if mat.ndim < 2:
@@ -906,7 +906,7 @@ def build_encoder_q4_protection_plan(
                     max_kurt = max(_excess_kurtosis(w) for w in present_w)
                     if max_kurt >= eff_kurt_threshold:
                         reasons.append(f"kurt={max_kurt:.1f}")
-                    max_r1 = max(_top1_singular_energy_ratio(w) for w in present_w)
+                    max_r1 = max(top1_singular_energy_ratio(w) for w in present_w)
                     min_dim = min(min(w.shape[0], int(np.prod(w.shape[1:]))) for w in present_w if w.ndim >= 2)
                     max_dim = max(max(w.shape[0], int(np.prod(w.shape[1:]))) for w in present_w if w.ndim >= 2)
                     mp_edge = ((1.0 + math.sqrt(min_dim / max(max_dim, 1))) ** 2) / max(min_dim, 1)

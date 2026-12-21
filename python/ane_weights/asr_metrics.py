@@ -11,9 +11,9 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 
 from ane_weights.asr_align import (  # noqa: F401
-    _alignment_rows,
-    _alignment_rows_packed,
     aligned_punct_counts,
+    alignment_rows,
+    alignment_rows_packed,
     char_distance,
     edit_ops,
     hyp_word_hits,
@@ -31,11 +31,10 @@ from ane_weights.asr_stats import (  # noqa: F401
     wilson_interval_pct,
 )
 from ane_weights.asr_text_norm import (  # noqa: F401
-    _ENGLISH_LANGUAGES,
     ALL_PUNCT_MARKS,
+    ENGLISH_LANGUAGES,
     SUPPORTED_NORM_LANGUAGES,
     TECHNICAL_TERMS,
-    _language_code,
     cardinal_words,
     cardinal_words_lang,
     count_adjacent_duplicates,
@@ -44,6 +43,7 @@ from ane_weights.asr_text_norm import (  # noqa: F401
     detect_norm_language,
     is_english_language,
     is_hesitation_token,
+    language_code,
     normalize_asr_words,
     normalize_open_asr_words,
     normalize_words,
@@ -84,7 +84,7 @@ def wer_counts(
     norm_hyp = normalize_asr_words(hyp_text, language=language) if norm_hyp_words is None else norm_hyp_words
     norm_sub, norm_del, norm_ins = edit_ops(norm_ref, norm_hyp)
 
-    if _language_code(language) in _ENGLISH_LANGUAGES:
+    if language_code(language) in ENGLISH_LANGUAGES:
         open_ref, open_hyp = norm_ref, norm_hyp
         open_sub, open_del, open_ins = norm_sub, norm_del, norm_ins
     else:

@@ -305,12 +305,12 @@ def test_audit_coreml_bundle_mil_dispatches_cleanly_and_fails_loudly_when_missin
 
 
 def test_loop_crossfade_suppresses_wrap_click_and_condition_pair_scales_jointly() -> None:
-    from ane_weights.acoustics import AcousticCondition, _loop_with_crossfade
+    from ane_weights.acoustics import AcousticCondition, loop_with_crossfade
 
     # Sawtooth-like clip has a huge discontinuity (-0.8 -> +0.8) if wrapped hard.
     clip = np.linspace(-0.8, 0.8, 1600, dtype=np.float32)
     hard = np.resize(np.roll(clip, -800), 3200)
-    smooth = _loop_with_crossfade(clip, 800, 3200, xfade=240)
+    smooth = loop_with_crossfade(clip, 800, 3200, xfade=240)
     assert smooth.shape == (3200,)
     assert float(np.max(np.abs(np.diff(hard)))) > 1.5
     assert float(np.max(np.abs(np.diff(smooth)))) < 0.05

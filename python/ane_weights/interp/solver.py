@@ -323,7 +323,7 @@ def compute_nullspace_projector(
     return p0, nullspace_rank, preserved_energy_ratio
 
 
-def _solve_spd_or_lstsq(mat: np.ndarray, rhs: np.ndarray, *, strict_spd: bool) -> tuple[np.ndarray, bool, float]:
+def solve_spd_or_lstsq(mat: np.ndarray, rhs: np.ndarray, *, strict_spd: bool) -> tuple[np.ndarray, bool, float]:
     """Solves `mat @ X = rhs` via Cholesky when SPD, else minimum-norm `lstsq`.
 
     Returns `(solution, cholesky_fallback_used, condition_number)` using LAPACK `dpocon`
@@ -458,7 +458,7 @@ def solve_nullspace_weight_edit(
                 dual_gram = zw @ zw.T
                 dual_gram = 0.5 * (dual_gram + dual_gram.T)
                 dual_gram[np.diag_indices(n_edit)] += lambda_reg
-                alpha, cholesky_fallback_used, condition_number = _solve_spd_or_lstsq(
+                alpha, cholesky_fallback_used, condition_number = solve_spd_or_lstsq(
                     dual_gram, yw, strict_spd=True
                 )  # [N_edit, out_c]
                 delta_w = (alpha.T @ zw) @ u_null.T
@@ -467,7 +467,7 @@ def solve_nullspace_weight_edit(
                 primal_gram = 0.5 * (primal_gram + primal_gram.T)
                 primal_gram[np.diag_indices(nullspace_rank)] += lambda_reg
                 rhs = zw.T @ yw
-                delta_z_t, cholesky_fallback_used, condition_number = _solve_spd_or_lstsq(
+                delta_z_t, cholesky_fallback_used, condition_number = solve_spd_or_lstsq(
                     primal_gram, rhs, strict_spd=True
                 )
                 delta_w = delta_z_t.T @ u_null.T
@@ -488,7 +488,7 @@ def solve_nullspace_weight_edit(
         if lambda_reg > 0.0:
             gram[np.diag_indices(in_c)] += lambda_reg
         rhs = xw.T @ yw
-        delta_w_t, cholesky_fallback_used, condition_number = _solve_spd_or_lstsq(
+        delta_w_t, cholesky_fallback_used, condition_number = solve_spd_or_lstsq(
             gram, rhs, strict_spd=lambda_reg > 0.0
         )
         delta_w = delta_w_t.T
@@ -592,7 +592,7 @@ def solve_rank1_concept_erasure(
         if max_eig > 0.0 and strength > 0.0:
             damp = np.eye(in_c, dtype=np.float64) + (strength / max_eig) * cov_spec.matrix
             damp = 0.5 * (damp + damp.T)
-            v_damped, cholesky_fallback_used, condition_number = _solve_spd_or_lstsq(damp, v_row, strict_spd=True)
+            v_damped, cholesky_fallback_used, condition_number = solve_spd_or_lstsq(damp, v_row, strict_spd=True)
         else:
             v_damped = v_row
         delta_w = -strength * np.outer(u, v_damped)

@@ -65,9 +65,6 @@ _COHERE_COMPANION_FILES: tuple[str, ...] = (
 )
 _COHERE_COMPANION_DIRS: tuple[str, ...] = ("alignment_tokenizer",)
 
-# Backward-compatible alias for tests importing `_encode_bf16_rne` from `ane_weights.cohere.weight_edit`.
-_encode_bf16_rne = encode_bf16_rne
-
 
 def _cohere_o_proj_key(kind: str, layer_idx: int) -> str:
     attn_name = "self_attention" if kind == "self" else "cross_attention"

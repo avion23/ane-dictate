@@ -260,7 +260,7 @@ def _position_at(
     raise ValueError(f"no position {lo_m}..{hi_m} m from {tuple(center)} fits in a room of {tuple(room)} m")
 
 
-def _loop_with_crossfade(clip: np.ndarray, start: int, length: int, *, xfade: int) -> np.ndarray:
+def loop_with_crossfade(clip: np.ndarray, start: int, length: int, *, xfade: int) -> np.ndarray:
     """Loops `clip` starting at `start` to `length` samples with raised-cosine crossfades across wrap seams."""
     c_len = int(clip.size)
     if length <= 0 or c_len == 0:
@@ -340,7 +340,7 @@ def cafe_babble_mix(
     for _ in range(n_talkers):
         clip = pool[int(rng.integers(len(pool)))]
         start = int(rng.integers(clip.size))
-        talk = _loop_with_crossfade(clip, start, n, xfade=xfade_samples)
+        talk = loop_with_crossfade(clip, start, n, xfade=xfade_samples)
         far = _position_at(rng, room, mic, 2.0, max(farthest, 2.2))
         wet = convolve_reverb(talk, shoebox_rir(rng, room, far, mic, rt60_s, fs, position_jitter_m=0.0))
         wet_rms = _rms(wet)

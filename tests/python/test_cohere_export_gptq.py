@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from ane_weights.audio import write_wav_f32
-from ane_weights.cohere.healing import _lloyd_1d_centroids, solve_block_gptq_w4, solve_moment_gptq_w4
+from ane_weights.cohere.healing import lloyd_1d_centroids, solve_block_gptq_w4, solve_moment_gptq_w4
 from ane_weights.cohere.spec import (
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
     CohereConfig,
@@ -132,7 +132,7 @@ def _naive_kmeans_w4_group32(w: np.ndarray, *, group_rows: int = 32, n_centroids
     out = np.empty_like(w64)
     for r0 in range(0, w64.shape[0], group_rows):
         grp = w64[r0 : r0 + group_rows]
-        cents = _lloyd_1d_centroids(grp, n_centroids=n_centroids)
+        cents = lloyd_1d_centroids(grp, n_centroids=n_centroids)
         nearest = np.argmin(np.abs(grp[..., None] - cents[None, None, :]), axis=-1)
         out[r0 : r0 + group_rows] = cents[nearest]
     return out.astype(np.float16).astype(np.float32)
@@ -244,7 +244,7 @@ def test_sequential_cohere_gptq_w4_beats_blind_kmeans_and_preserves_protection_t
     for w_q in override_ops.values():
         assert w_q.dtype == np.float16
         assert np.all(np.isfinite(w_q))
-        assert exporter._is_pre_palettized_q4(w_q, group_size=32, n_centroids=16)
+        assert exporter.is_pre_palettized_q4(w_q, group_size=32, n_centroids=16)
 
     # 3. Biased W4 ops receive LS bias correction; unbiased qkv does NOT.
     assert "l1_qkv" not in override_biases
@@ -658,7 +658,7 @@ def test_solve_moment_gptq_w4_actorder_beats_inorder_and_matches_block_solver() 
     # 2. actorder=True strictly beats in-order GPTQ on heavy-tailed trailing channels while keeping <=16 FP16 centroids.
     w_m_ao, mse_m_ao, _ = solve_moment_gptq_w4(w, moment, group_rows=32, n_centroids=16, actorder=True)
     assert np.all(np.isfinite(w_m_ao))
-    assert exporter._is_pre_palettized_q4(w_m_ao, group_size=32, n_centroids=16)
+    assert exporter.is_pre_palettized_q4(w_m_ao, group_size=32, n_centroids=16)
     assert mse_m_ao < 0.75 * mse_m_no
     assert mse_m_ao < 0.35 * rtn_m
 
@@ -1040,7 +1040,7 @@ def test_reconcile_derived_cpu_head_preserves_edited_decoder_and_fails_closed(tm
 
 def test_split_softmax_fisher_qkv_full_hessian_lut_and_gptaq() -> None:
     """16x16 full-Hessian LUT refit beats diagonal k-means, and Split (H_Q,H_K,H_V) + GPTAQ cut unseen drift."""
-    from ane_weights.gptq import _quantize_groups_to_sorted_lut, batched_greedy_d2_kmeans_1d_fp16, gptq_quantize_matrix
+    from ane_weights.gptq import batched_greedy_d2_kmeans_1d_fp16, gptq_quantize_matrix, quantize_groups_to_sorted_lut
 
     exp = _load_cohere_exporter()
     rng = np.random.default_rng(20261216)
@@ -1060,9 +1060,9 @@ def test_split_softmax_fisher_qkv_full_hessian_lut_and_gptaq() -> None:
         h_diag / np.max(h_diag),
         n_centroids=16,
     )
-    q_diag_rtn = _quantize_groups_to_sorted_lut(w_mat.astype(np.float64), c_diag, 32)
+    q_diag_rtn = quantize_groups_to_sorted_lut(w_mat.astype(np.float64), c_diag, 32)
     q_full = gptq_quantize_matrix(w_mat, h_mat, "q4", damp_frac=0.01, blocksize=32, group_size=32, n_centroids=16)
-    assert exp._is_pre_palettized_q4(q_full, group_size=32, n_centroids=16)
+    assert exp.is_pre_palettized_q4(q_full, group_size=32, n_centroids=16)
 
     d_rtn = w_mat.astype(np.float64) - q_diag_rtn
     d_full = w_mat.astype(np.float64) - q_full.astype(np.float64)
@@ -1108,7 +1108,7 @@ def test_split_softmax_fisher_qkv_full_hessian_lut_and_gptaq() -> None:
     assert rep_ag["gptaq_alpha"] == pytest.approx(0.35)
     for op_k, w_q in ops_ag.items():
         assert w_q.dtype == np.float16 and np.all(np.isfinite(w_q))
-        assert exp._is_pre_palettized_q4(w_q, group_size=32, n_centroids=16), op_k
+        assert exp.is_pre_palettized_q4(w_q, group_size=32, n_centroids=16), op_k
     assert len(val_clips) == 2
 
     # 3. Verify skipped hess_k when wk_obc=False, wk_use_col_weights=False, compute_rtn_baseline=False.
@@ -1139,7 +1139,7 @@ def test_packed_q4_weights_and_streaming_hessian_update_batch_parity() -> None:
     w_f16 = np.take_along_axis(lut[:, None, :], idx.reshape(n_groups, grp_sz * in_c, 1), axis=2).reshape(
         n_groups * grp_sz, in_c
     )
-    packed = exp._PackedQ4Weights()
+    packed = exp.PackedQ4Weights()
     packed.set_packed("l1_ff1_down", w_f16, group_size=grp_sz, n_centroids=16)
     assert isinstance(packed, Mapping)
     assert "l1_ff1_down" in packed and list(packed.keys()) == ["l1_ff1_down"]
@@ -1178,19 +1178,19 @@ def test_vectorized_palettize_helpers_batched_plan_and_e3_mil_flags(
     lut[0, 1] = np.float16(0.0)
     idx = rng.integers(0, 16, size=(4, 32, 64))
     w_pal = np.take_along_axis(lut[:, None, :], idx.reshape(4, 32 * 64, 1), axis=2).reshape(128, 64)
-    assert exp._is_pre_palettized_q4(w_pal, group_size=32, n_centroids=16) is True
+    assert exp.is_pre_palettized_q4(w_pal, group_size=32, n_centroids=16) is True
     w_dense = rng.normal(0.0, 0.1, size=(128, 64)).astype(np.float32)
-    assert exp._is_pre_palettized_q4(w_dense, group_size=32, n_centroids=16) is False
+    assert exp.is_pre_palettized_q4(w_dense, group_size=32, n_centroids=16) is False
     for g in range(4):
         grp = w_pal[g * 32 : (g + 1) * 32]
-        got_lut, got_inv = exp._exact_q4_lut_fn(grp)
+        got_lut, got_inv = exp.exact_q4_lut_fn(grp)
         ref_u, ref_i = np.unique(grp.reshape(-1), return_inverse=True)
         assert got_lut.shape == (16,) and got_inv.dtype == np.uint8
         assert np.array_equal(got_lut[got_inv], grp.reshape(-1))
         assert np.array_equal(got_lut[: ref_u.size], ref_u)
         assert np.array_equal(got_inv, ref_i.astype(np.uint8))
     with pytest.raises(ValueError, match="<= 16 unique FP16"):
-        exp._exact_q4_lut_fn(w_dense[:32].astype(np.float16))
+        exp.exact_q4_lut_fn(w_dense[:32].astype(np.float16))
 
     # 2. Batched inspect_compute_plans_batch invokes swift once across multiple multifunction targets.
     calls: list[list[str]] = []

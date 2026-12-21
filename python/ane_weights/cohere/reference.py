@@ -20,12 +20,12 @@ from pathlib import Path
 import numpy as np
 
 from ane_weights.cohere.model import (
-    _conv2d_3x3_s2_pad1,
-    _silu_f64,
     apply_rope_1d,
+    conv2d_3x3_s2_pad1,
     fold_depthwise_bn,
     rmsnorm,
     rope_cos_sin_1d,
+    silu_f64,
     swiglu,
 )
 from ane_weights.cohere.spec import CohereConfig, PromptSpec, TranscriptMode
@@ -666,7 +666,7 @@ class CohereReferenceModel:
         up = x64 @ np.asarray(up_w, dtype=np.float64).T
         if up_b is not None:
             up = up + np.asarray(up_b, dtype=np.float64)
-        out = (_silu_f64(gate) * up) @ np.asarray(down_w, dtype=np.float64).T
+        out = (silu_f64(gate) * up) @ np.asarray(down_w, dtype=np.float64).T
         if down_b is not None:
             out = out + np.asarray(down_b, dtype=np.float64)
         return out.astype(self.compute_dtype)
@@ -676,8 +676,8 @@ class CohereReferenceModel:
         p = "encoder.pre_encode."
         dt = self.compute_dtype
         x = np.asarray(mel, dtype=dt)[None, :, :]  # [1, T_mel, mel_bins]
-        x = _silu_f64(
-            _conv2d_3x3_s2_pad1(
+        x = silu_f64(
+            conv2d_3x3_s2_pad1(
                 x,
                 self.get_weight(p + "conv.0.weight", overlay=overlay),
                 self.get_weight(p + "conv.0.bias", overlay=overlay),
@@ -685,7 +685,7 @@ class CohereReferenceModel:
                 out_dtype=np.float64,
             )
         ).astype(dt)
-        x = _conv2d_3x3_s2_pad1(
+        x = conv2d_3x3_s2_pad1(
             x,
             self.get_weight(p + "conv.2.weight", overlay=overlay),
             self.get_weight(p + "conv.2.bias", overlay=overlay),
@@ -697,10 +697,10 @@ class CohereReferenceModel:
             c_sub, c_sub
         )
         pw1_b = np.asarray(self.get_weight(p + "conv.3.bias", overlay=overlay), dtype=np.float64)
-        x = _silu_f64(
+        x = silu_f64(
             (pw1_w @ np.asarray(x, dtype=np.float64).reshape(c_sub, h2 * w2) + pw1_b[:, None]).reshape(c_sub, h2, w2)
         ).astype(dt)
-        x = _conv2d_3x3_s2_pad1(
+        x = conv2d_3x3_s2_pad1(
             x,
             self.get_weight(p + "conv.5.weight", overlay=overlay),
             self.get_weight(p + "conv.5.bias", overlay=overlay),
@@ -714,7 +714,7 @@ class CohereReferenceModel:
             c_sub, c_sub
         )
         pw2_b = np.asarray(self.get_weight(p + "conv.6.bias", overlay=overlay), dtype=np.float64)
-        x = _silu_f64(
+        x = silu_f64(
             (pw2_w @ np.asarray(x, dtype=np.float64).reshape(c_sub, h3 * w3) + pw2_b[:, None]).reshape(c_sub, h3, w3)
         ).astype(dt)
         feat = x.transpose(1, 0, 2).reshape(h3, c_sub * w3).astype(np.float64)
@@ -879,7 +879,7 @@ class CohereReferenceModel:
             dw_out = np.broadcast_to(dw_b64[None, :], (t_enc, cfg.enc_hidden)).copy()
             for tap in range(cfg.conv_kernel):
                 dw_out += glu_pad[tap : tap + t_enc] * dw_w64[:, 0, tap][None, :]
-            z_act = _silu_f64(dw_out)
+            z_act = silu_f64(dw_out)
             pw2_raw = self.get_weight(lp + "conv.pointwise_conv2.weight", overlay=overlay)
             pw2_w = np.asarray(pw2_raw, dtype=np.float64).reshape(cfg.enc_hidden, cfg.enc_hidden)
             pw2_b = np.asarray(self.get_weight(lp + "conv.pointwise_conv2.bias", overlay=overlay), dtype=np.float64)
@@ -1154,7 +1154,7 @@ class CohereReferenceModel:
             w_down = np.asarray(self.get_weight(lp + "ffn.down_proj.weight", overlay=overlay), dtype=np.float64)
             ffn_gate64 = xf64 @ w_gate.T
             ffn_up64 = xf64 @ w_up.T
-            ffn_silu64 = _silu_f64(ffn_gate64)
+            ffn_silu64 = silu_f64(ffn_gate64)
             ffn_delta64 = (ffn_silu64 * ffn_up64) @ w_down.T
             if active_patch is not None:
                 for (p_layer, pos), vec in active_patch.ffn_deltas.items():
@@ -1407,7 +1407,7 @@ class CohereReferenceModel:
                 # SwiGLU FFN
                 xf, _ = _rmsnorm_with_inv(h, lw["ffn_norm"], cfg.rms_norm_eps, out_dtype=dt)
                 xf64 = np.asarray(xf, dtype=np.float64)
-                ffn_out = (_silu_f64(xf64 @ lw["gate"].T) * (xf64 @ lw["up"].T)) @ lw["down"].T
+                ffn_out = (silu_f64(xf64 @ lw["gate"].T) * (xf64 @ lw["up"].T)) @ lw["down"].T
                 h = (np.asarray(h, dtype=np.float64) + ffn_out).astype(dt)
 
             fn_last, _ = _rmsnorm_with_inv(h[-1:], final_norm_w, cfg.rms_norm_eps, out_dtype=dt)

@@ -77,7 +77,7 @@ _MIL_MULTI_OUT_STMT_RE = re.compile(
 _MIL_LHS_VAR_RE = re.compile(r"(?:tensor<[^>]+>|\w+)\s+(?P<var>\w+)")
 
 
-def _augment_multi_output_mil_statements(
+def augment_multi_output_mil_statements(
     mil_path: Path,
     functions: dict[
         str, tuple[str, dict[str, tuple[str, str, str, str]], dict[str, tuple[str, str, str, str]], str | None]
@@ -127,7 +127,7 @@ def current_rss_high_water_bytes(*, who: int = resource.RUSAGE_SELF) -> int:
     return raw if sys.platform == "darwin" else raw * 1024
 
 
-class _RssStageTracker:
+class RssStageTracker:
     """Tracks and logs `ru_maxrss` high-water marks across pipeline stages so RAM spikes surface immediately."""
 
     def __init__(self, *, tag: str, t_start: float | None = None, log: bool = True) -> None:
@@ -171,7 +171,7 @@ class _RssStageTracker:
         }
 
 
-class _StreamingSafetensorsF32(Mapping[str, np.ndarray]):
+class StreamingSafetensorsF32(Mapping[str, np.ndarray]):
     """Zero-mmap, reusable-buffer single-tensor `Mapping[str, np.ndarray]` over a safetensors checkpoint.
 
     Reads only header metadata on open; each ``weights[key]`` fills one reusable scratch ``bytearray`` via
@@ -199,7 +199,7 @@ class _StreamingSafetensorsF32(Mapping[str, np.ndarray]):
         self._raw_file: BinaryIO | None = None
         self._buf = bytearray()
 
-    def __enter__(self) -> _StreamingSafetensorsF32:
+    def __enter__(self) -> StreamingSafetensorsF32:
         self._raw_file = self._path.open("rb")
         return self
 
@@ -220,7 +220,7 @@ class _StreamingSafetensorsF32(Mapping[str, np.ndarray]):
 
     def __getitem__(self, key: str) -> np.ndarray:
         if self._raw_file is None:
-            raise RuntimeError("_StreamingSafetensorsF32 must be entered as a context manager before reading tensors")
+            raise RuntimeError("StreamingSafetensorsF32 must be entered as a context manager before reading tensors")
         dtype, shape, s, e = self._entries[key]
         n_bytes = e - s
         if len(self._buf) < n_bytes:
@@ -233,7 +233,7 @@ class _StreamingSafetensorsF32(Mapping[str, np.ndarray]):
             return decode_safetensors_f32_bytes(slice_mv, dtype, shape, key=key)
 
 
-def _config_from_cohere_vocab(vocab: Mapping[str, Any]) -> CohereConfig:
+def config_from_cohere_vocab(vocab: Mapping[str, Any]) -> CohereConfig:
     if vocab.get("model_type") != "cohere_asr_v2":
         raise ValueError(f"Expected cohere_vocab.json model_type 'cohere_asr_v2', got {vocab.get('model_type')!r}")
     enc_layers = int(vocab["enc_layers"])
@@ -269,7 +269,7 @@ def _config_from_cohere_vocab(vocab: Mapping[str, Any]) -> CohereConfig:
     )
 
 
-def _audit_cohere_cpu_head_v2(
+def audit_cohere_cpu_head_v2(
     head_path: Path,
     cfg: CohereConfig,
     control_ids: Mapping[str, int],
@@ -548,7 +548,7 @@ def _audit_cohere_cpu_head_v2(
     return cpu_head_audit
 
 
-def _audit_cohere_mlmodelc_stage(
+def audit_cohere_mlmodelc_stage(
     mlmodelc_dir: Path,
     cfg: CohereConfig,
     *,
@@ -574,7 +574,7 @@ def _audit_cohere_mlmodelc_stage(
         functions, cached_records, cached_size_bytes = cached_stage
     else:
         functions = parse_mil_functions(mil_path)
-        _augment_multi_output_mil_statements(mil_path, functions)
+        augment_multi_output_mil_statements(mil_path, functions)
         cached_records = None
         cached_size_bytes = None
     if function_name not in functions:
@@ -938,7 +938,7 @@ def _audit_cohere_mlmodelc_stage(
     }
 
 
-def _discover_cohere_bundle_stages(
+def discover_cohere_bundle_stages(
     bundle_dir: Path,
     stage_ranges: Sequence[tuple[int, int]],
 ) -> dict[int, list[tuple[int, tuple[int, int], Path, str]]]:
@@ -1009,7 +1009,7 @@ def _discover_cohere_bundle_stages(
     return by_bucket
 
 
-def _audit_bundle_manifest(
+def audit_bundle_manifest(
     bundle_dir: Path,
     *,
     precision: str,
@@ -1107,7 +1107,7 @@ def _audit_bundle_manifest(
     }
 
 
-def _validate_cohere_vocab(
+def validate_cohere_vocab(
     vocab: Mapping[str, Any],
     cfg: CohereConfig,
     vocab_path: Path,
@@ -1207,7 +1207,7 @@ def verify_cohere_bundle(
       5. `bundle_manifest.json` schema and file completeness (required by default; optional full SHA-256 verification).
     """
     t_start = time.time()
-    rss = _RssStageTracker(tag="cohere-pipeline:verify", t_start=t_start)
+    rss = RssStageTracker(tag="cohere-pipeline:verify", t_start=t_start)
     bundle_path = Path(bundle_dir)
     if report_json is not None and report_json.resolve().is_relative_to(bundle_path.resolve()):
         raise ValueError("Verification report must not overlap the audited bundle")
@@ -1219,16 +1219,16 @@ def verify_cohere_bundle(
     if not vocab_path.is_file():
         raise FileNotFoundError(f"Missing {vocab_path}")
     vocab = load_strict_json_object(vocab_path)
-    cfg = _config_from_cohere_vocab(vocab)
-    pieces, control_ids = _validate_cohere_vocab(vocab, cfg, vocab_path)
+    cfg = config_from_cohere_vocab(vocab)
+    pieces, control_ids = validate_cohere_vocab(vocab, cfg, vocab_path)
 
     # 1. cpu_head_v2 allowlist, dtypes, shapes, finiteness, and control-token vitality.
-    cpu_head_report = _audit_cohere_cpu_head_v2(bundle_path / "cpu_head.safetensors", cfg, control_ids, pieces)
+    cpu_head_report = audit_cohere_cpu_head_v2(bundle_path / "cpu_head.safetensors", cfg, control_ids, pieces)
     rss.mark("cpu_head_v2_verified")
 
     # 2. Discover encoder stages per bucket and audit every model.mil + weights/weight.bin.
     stage_ranges = plan_runtime_ane_stages(cfg)
-    stages_by_bucket = _discover_cohere_bundle_stages(bundle_path, stage_ranges)
+    stages_by_bucket = discover_cohere_bundle_stages(bundle_path, stage_ranges)
     stage_reports: dict[str, dict[str, Any]] = {}
     stage_bytes_by_bucket: dict[int, list[int]] = {}
     bucket_op_tiers: dict[int, dict[str, PrecisionTier]] = {}
@@ -1244,7 +1244,7 @@ def verify_cohere_bundle(
             if s_dir not in all_stage_dirs_seen:
                 all_stage_dirs_seen.add(s_dir)
                 all_stage_dirs.append(s_dir)
-            s_rep = _audit_cohere_mlmodelc_stage(
+            s_rep = audit_cohere_mlmodelc_stage(
                 s_dir,
                 cfg,
                 layer_start=l_lo,
@@ -1341,7 +1341,7 @@ def verify_cohere_bundle(
     )
 
     # 5. Bundle manifest integrity gate (required by default unless require_manifest=False).
-    manifest_report = _audit_bundle_manifest(
+    manifest_report = audit_bundle_manifest(
         bundle_path,
         precision=resolved_precision,
         expected_stages=len(stage_ranges),

@@ -36,7 +36,7 @@ class GptqMomentMode(StrEnum):
     CENTERED = "centered"
 
 
-def _expected_encoder_linear_ops(cfg: CohereConfig) -> frozenset[str]:
+def expected_encoder_linear_ops(cfg: CohereConfig) -> frozenset[str]:
     return frozenset(
         f"l{l_idx}_{suffix}"
         for l_idx in range(cfg.enc_layers)
@@ -44,7 +44,7 @@ def _expected_encoder_linear_ops(cfg: CohereConfig) -> frozenset[str]:
     )
 
 
-def _is_pre_palettized_q4(w: np.ndarray, *, group_size: int = 32, n_centroids: int = 16) -> bool:
+def is_pre_palettized_q4(w: np.ndarray, *, group_size: int = 32, n_centroids: int = 16) -> bool:
     """Returns True when every `group_size`-row block already has <= `n_centroids` unique FP16 values."""
     raw = np.asarray(w)
     if raw.ndim == 0:
@@ -71,7 +71,7 @@ def _is_pre_palettized_q4(w: np.ndarray, *, group_size: int = 32, n_centroids: i
     return True
 
 
-def _exact_q4_lut_fn(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def exact_q4_lut_fn(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Extracts a zero-loss sorted 16-entry FP16 LUT and uint8 indices from a pre-palettized weight group."""
     flat = group_weight.reshape(-1)
     if flat.size == 0:
@@ -108,7 +108,7 @@ def _exact_q4_lut_fn(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return lut, inv
 
 
-def _pack_q4_lut_tensor(
+def pack_q4_lut_tensor(
     w_f16: np.ndarray, *, group_size: int = 32, n_centroids: int = 16
 ) -> tuple[np.ndarray, np.ndarray, tuple[int, int], int]:
     """Packs a pre-palettized 2D FP16 matrix into `(lut_f16 [G, 16], packed_u4 [(numel+1)//2], shape, group_size)`."""
@@ -159,14 +159,14 @@ def _pack_q4_lut_tensor(
     return np.ascontiguousarray(lut_f16), packed_u4, (out_c, in_c), group_size
 
 
-class _PackedQ4Weights(Mapping[str, np.ndarray]):
+class PackedQ4Weights(Mapping[str, np.ndarray]):
     """Compact uint4+FP16-LUT Mapping[str, np.ndarray] (~4x smaller than retaining dense FP16 across 48L)."""
 
     def __init__(self) -> None:
         self._entries: dict[str, tuple[np.ndarray, np.ndarray, tuple[int, int], int]] = {}
 
     def set_packed(self, op_name: str, w_f16: np.ndarray, *, group_size: int = 32, n_centroids: int = 16) -> None:
-        self._entries[op_name] = _pack_q4_lut_tensor(w_f16, group_size=group_size, n_centroids=n_centroids)
+        self._entries[op_name] = pack_q4_lut_tensor(w_f16, group_size=group_size, n_centroids=n_centroids)
 
     def unpack_lut_and_indices(self, op_name: str) -> tuple[np.ndarray, np.ndarray]:
         """Returns `(lut_f16 [G, 16], idx_u8 [G, group_size * in_c])` directly for zero-scan CoreML replay."""
@@ -504,13 +504,13 @@ class AneEncoderGaugeContext:
     half_d: int
 
     def apply_rope_f16(self, xh: np.ndarray, t_len: int) -> np.ndarray:
-        xh_f16 = _checked_f16(xh, "qk_rmsnorm").astype(np.float32)
+        xh_f16 = checked_f16(xh, "qk_rmsnorm").astype(np.float32)
         c = self.cos_tab_f32[:, :t_len, :]
         s = self.sin_tab_f32[:, :t_len, :]
         x1 = xh_f16[:, :, : self.half_d]
         x2 = xh_f16[:, :, self.half_d :]
-        r1 = _checked_f16(x1 * c - x2 * s, "rope_r1").astype(np.float32)
-        r2 = _checked_f16(x2 * c + x1 * s, "rope_r2").astype(np.float32)
+        r1 = checked_f16(x1 * c - x2 * s, "rope_r1").astype(np.float32)
+        r2 = checked_f16(x2 * c + x1 * s, "rope_r2").astype(np.float32)
         return np.concatenate([r1, r2], axis=-1)
 
 
@@ -563,7 +563,7 @@ def validate_encoder_hidden_clips(
             )
         if require_finite and not np.all(np.isfinite(arr)):
             raise ValueError(f"initial_hidden_states[{idx}] contains non-finite activations")
-        h_clips.append(_checked_f16(arr, "encoder input").astype(np.float32))
+        h_clips.append(checked_f16(arr, "encoder input").astype(np.float32))
     return h_clips
 
 
@@ -613,23 +613,23 @@ def profile_cohere_pw2_fp8_scales(
     del h_clips
 
     def _run_ffn_all(h_in: np.ndarray, p: str, ff_tag: str, norm_k: str, ff_k: str) -> np.ndarray:
-        gu_w = _checked_f16(
+        gu_w = checked_f16(
             np.concatenate([weights[p + f"{ff_k}.gate_proj.weight"], weights[p + f"{ff_k}.up_proj.weight"]], axis=0),
             f"{ff_tag}_gu.w",
         ).astype(np.float32)
-        gu_b = _checked_f16(
+        gu_b = checked_f16(
             np.concatenate([weights[p + f"{ff_k}.gate_proj.bias"], weights[p + f"{ff_k}.up_proj.bias"]], axis=0),
             f"{ff_tag}_gu.b",
         ).astype(np.float32)
-        dn_w = _checked_f16(weights[p + f"{ff_k}.down_proj.weight"] * ff_down_weight_scale, f"{ff_tag}_dn.w").astype(
+        dn_w = checked_f16(weights[p + f"{ff_k}.down_proj.weight"] * ff_down_weight_scale, f"{ff_tag}_dn.w").astype(
             np.float32
         )
-        dn_b = _checked_f16(weights[p + f"{ff_k}.down_proj.bias"] * ff_res_scale, f"{ff_tag}_dn.b").astype(np.float32)
+        dn_b = checked_f16(weights[p + f"{ff_k}.down_proj.bias"] * ff_res_scale, f"{ff_tag}_dn.b").astype(np.float32)
         n_in = cohere_ane_rmsnorm(h_in, weights[p + norm_k], eps_f16=eps_f16, guarded=guarded)
-        gu = _checked_f16(_lin(n_in, gu_w, gu_b), f"{ff_tag}_gu").astype(np.float32)
-        ug = _checked_f16(gu[:, cfg.enc_ffn :] * inv_swiglu_gauge, f"{ff_tag}_ug").astype(np.float32)
-        mid = _checked_f16(_silu_np(gu[:, : cfg.enc_ffn]) * ug, f"{ff_tag}_mid").astype(np.float32)
-        return _checked_f16(h_in.astype(np.float64) + _lin(mid, dn_w, dn_b), f"{ff_tag}_res").astype(np.float32)
+        gu = checked_f16(_lin(n_in, gu_w, gu_b), f"{ff_tag}_gu").astype(np.float32)
+        ug = checked_f16(gu[:, cfg.enc_ffn :] * inv_swiglu_gauge, f"{ff_tag}_ug").astype(np.float32)
+        mid = checked_f16(silu_np(gu[:, : cfg.enc_ffn]) * ug, f"{ff_tag}_mid").astype(np.float32)
+        return checked_f16(h_in.astype(np.float64) + _lin(mid, dn_w, dn_b), f"{ff_tag}_res").astype(np.float32)
 
     gauged_scales: dict[str, float] = {}
     raw_scales: dict[str, float] = {}
@@ -644,20 +644,20 @@ def profile_cohere_pw2_fp8_scales(
         w_q = weights[p + "self_attn.linear_q.weight"]
         w_k = weights[p + "self_attn.linear_k.weight"]
         lift = qk_subnormal_lift_scale(w_q, w_k)
-        qkv_w = _checked_f16(
+        qkv_w = checked_f16(
             np.concatenate([w_q * lift, w_k * lift, weights[p + "self_attn.linear_v.weight"]], axis=0),
             f"l{l_idx}_qkv.w",
         ).astype(np.float32)
         qn_w = weights[p + "self_attn.q_norm.weight"]
         kn_w = weights[p + "self_attn.k_norm.weight"]
-        ao_w = _checked_f16(weights[p + "self_attn.linear_out.weight"] * att_res_scale, f"l{l_idx}_ao.w").astype(
+        ao_w = checked_f16(weights[p + "self_attn.linear_out.weight"] * att_res_scale, f"l{l_idx}_ao.w").astype(
             np.float32
         )
-        ao_b = _checked_f16(weights[p + "self_attn.linear_out.bias"] * att_res_scale, f"l{l_idx}_ao.b").astype(
+        ao_b = checked_f16(weights[p + "self_attn.linear_out.bias"] * att_res_scale, f"l{l_idx}_ao.b").astype(
             np.float32
         )
         na_all = cohere_ane_rmsnorm(h_all, weights[p + "norm_self_att.weight"], eps_f16=eps_f16, guarded=guarded)
-        qkv_all = _checked_f16(_lin(na_all, qkv_w, None), "qkv").astype(np.float32)
+        qkv_all = checked_f16(_lin(na_all, qkv_w, None), "qkv").astype(np.float32)
         del na_all
         ctx_all = np.empty_like(h_all)
         for s, e in clip_bounds:
@@ -676,18 +676,18 @@ def profile_cohere_pw2_fp8_scales(
             scores -= np.max(scores, axis=-1, keepdims=True)
             exp_s = np.exp(scores)
             probs = exp_s / np.sum(exp_s, axis=-1, keepdims=True)
-            ctx_all[s:e] = _checked_f16(
+            ctx_all[s:e] = checked_f16(
                 (probs @ v.astype(np.float64)).transpose(1, 0, 2).reshape(t_len, cfg.enc_hidden), "ctx"
             ).astype(np.float32)
         del qkv_all
-        h_all = _checked_f16(h_all.astype(np.float64) + _lin(ctx_all, ao_w, ao_b), "att_res").astype(np.float32)
+        h_all = checked_f16(h_all.astype(np.float64) + _lin(ctx_all, ao_w, ao_b), "att_res").astype(np.float32)
         del ctx_all
 
         # 3. Conformer Conv + pw2 fp8_scale measurement
-        pw1_w = _checked_f16(
+        pw1_w = checked_f16(
             weights[p + "conv.pointwise_conv1.weight"].reshape(2 * cfg.enc_hidden, cfg.enc_hidden), f"l{l_idx}_pw1.w"
         ).astype(np.float32)
-        pw1_b = _checked_f16(weights[p + "conv.pointwise_conv1.bias"], f"l{l_idx}_pw1.b").astype(np.float32)
+        pw1_b = checked_f16(weights[p + "conv.pointwise_conv1.bias"], f"l{l_idx}_pw1.b").astype(np.float32)
         dw_w, dw_b = fold_depthwise_bn(
             weights[p + "conv.depthwise_conv.weight"],
             weights.get(p + "conv.depthwise_conv.bias"),
@@ -696,30 +696,30 @@ def profile_cohere_pw2_fp8_scales(
             weights[p + "conv.batch_norm.running_mean"],
             weights[p + "conv.batch_norm.running_var"],
         )
-        dw_w64 = _checked_f16(dw_w, f"l{l_idx}_dw.w").astype(np.float64)
-        dw_b64 = _checked_f16(dw_b, f"l{l_idx}_dw.b").astype(np.float64)
-        pw2_f16 = _checked_f16(
+        dw_w64 = checked_f16(dw_w, f"l{l_idx}_dw.w").astype(np.float64)
+        dw_b64 = checked_f16(dw_b, f"l{l_idx}_dw.b").astype(np.float64)
+        pw2_f16 = checked_f16(
             weights[p + "conv.pointwise_conv2.weight"].reshape(cfg.enc_hidden, cfg.enc_hidden) * pw2_weight_scale,
             f"l{l_idx}_pw2.w",
         )
         pw2_w = pw2_f16.astype(np.float32)
-        pw2_b = _checked_f16(weights[p + "conv.pointwise_conv2.bias"] * conv_res_scale, f"l{l_idx}_pw2.b").astype(
+        pw2_b = checked_f16(weights[p + "conv.pointwise_conv2.bias"] * conv_res_scale, f"l{l_idx}_pw2.b").astype(
             np.float32
         )
         nc_all = cohere_ane_rmsnorm(h_all, weights[p + "norm_conv.weight"], eps_f16=eps_f16, guarded=guarded)
-        pw1_all = _checked_f16(_lin(nc_all, pw1_w, pw1_b), "pw1").astype(np.float32)
+        pw1_all = checked_f16(_lin(nc_all, pw1_w, pw1_b), "pw1").astype(np.float32)
         del nc_all
-        glu_all = _checked_f16(
-            pw1_all[:, : cfg.enc_hidden].astype(np.float64) * _sigmoid_np(pw1_all[:, cfg.enc_hidden :]), "glu"
+        glu_all = checked_f16(
+            pw1_all[:, : cfg.enc_hidden].astype(np.float64) * sigmoid_np(pw1_all[:, cfg.enc_hidden :]), "glu"
         ).astype(np.float64)
         del pw1_all
-        z_all = _cohere_conv_dw_silu_gauged(glu_all, clip_bounds, dw_w64, dw_b64, k_sz, inv_pw2_gauge, f"l{l_idx}")
+        z_all = cohere_conv_dw_silu_gauged(glu_all, clip_bounds, dw_w64, dw_b64, k_sz, inv_pw2_gauge, f"l{l_idx}")
         del glu_all
-        q_codes = _cohere_q8_sym_codes(pw2_f16)
+        q_codes = cohere_q8_sym_codes(pw2_f16)
         peak_z = float(np.max(np.abs(z_all)))
         peak_mac = float(np.max(np.abs(z_all @ q_codes.T)))
         del q_codes
-        h_all = _checked_f16(h_all.astype(np.float64) + _lin(z_all, pw2_w, pw2_b), "conv_res").astype(np.float32)
+        h_all = checked_f16(h_all.astype(np.float64) + _lin(z_all, pw2_w, pw2_b), "conv_res").astype(np.float32)
         del z_all
 
         key = f"{l_idx}.conv.pointwise_conv2"
@@ -799,7 +799,7 @@ def quantize_matrix8_i8(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.ascontiguousarray(q), np.ascontiguousarray(scales)
 
 
-def _dequantize_matrix4_b64(q4_u8: np.ndarray, s4_f16: np.ndarray) -> np.ndarray:
+def dequantize_matrix4_b64(q4_u8: np.ndarray, s4_f16: np.ndarray) -> np.ndarray:
     """Inverse of `quantize_matrix4_b64`: unpacks `[R, C/2] U8` + `[R, C/64] F16` into `[R, C] F32`."""
     rows, half_cols = q4_u8.shape
     n_blocks = s4_f16.shape[1]
@@ -811,7 +811,7 @@ def _dequantize_matrix4_b64(q4_u8: np.ndarray, s4_f16: np.ndarray) -> np.ndarray
 
 
 
-def _checked_f16(values: np.ndarray, name: str) -> np.ndarray:
+def checked_f16(values: np.ndarray, name: str) -> np.ndarray:
     with np.errstate(over="ignore"):
         narrowed = values.astype(np.float16)
     if not np.isfinite(narrowed).all():
@@ -832,23 +832,23 @@ def cohere_ane_rmsnorm(x: np.ndarray, gamma: np.ndarray, *, eps_f16: float, guar
         xs = x64
     ms = np.mean(xs * xs, axis=-1, keepdims=True)
     inv = 1.0 / np.sqrt(ms + float(eps_f16))
-    out = (xs * inv * _checked_f16(gamma, "RMSNorm gamma")).astype(np.float32)
+    out = (xs * inv * checked_f16(gamma, "RMSNorm gamma")).astype(np.float32)
     if not np.all(np.isfinite(out)):
         raise ValueError("cohere_ane_rmsnorm produced non-finite output")
     return out
 
 
-def _silu_np(x: np.ndarray) -> np.ndarray:
+def silu_np(x: np.ndarray) -> np.ndarray:
     x64 = np.asarray(x, dtype=np.float64)
     return (x64 / (1.0 + np.exp(-np.clip(x64, -60.0, 60.0)))).astype(np.float32)
 
 
-def _sigmoid_np(x: np.ndarray) -> np.ndarray:
+def sigmoid_np(x: np.ndarray) -> np.ndarray:
     x64 = np.asarray(x, dtype=np.float64)
     return (1.0 / (1.0 + np.exp(-np.clip(x64, -60.0, 60.0)))).astype(np.float32)
 
 
-def _cohere_q8_sym_codes(w_mat: np.ndarray) -> np.ndarray:
+def cohere_q8_sym_codes(w_mat: np.ndarray) -> np.ndarray:
     """Computes symmetric per-row INT8 codes [-127, 127] matching CoreML `constexpr_blockwise_shift_scale`."""
     w_f16 = np.asarray(w_mat, dtype=np.float16)
     peaks = np.max(np.abs(w_f16), axis=1, keepdims=True)
@@ -861,7 +861,7 @@ def _cohere_q8_sym_codes(w_mat: np.ndarray) -> np.ndarray:
         ).astype(np.float32)
 
 
-def _cohere_conv_dw_silu_gauged(
+def cohere_conv_dw_silu_gauged(
     glu_all: np.ndarray,
     clip_bounds: Sequence[tuple[int, int]],
     dw_w64: np.ndarray,
@@ -880,8 +880,8 @@ def _cohere_conv_dw_silu_gauged(
         dw_out = np.broadcast_to(dw_b64[None, :], (t_len, enc_hidden)).copy()
         for tap in range(k_sz):
             dw_out += padded[tap : tap + t_len] * dw_w64[:, 0, tap][None, :]
-        dw_all[s:e] = _checked_f16(dw_out, f"{tag}_dw").astype(np.float32)
-    return _checked_f16(_silu_np(dw_all) * inv_pw2_gauge, f"{tag}_z").astype(np.float32)
+        dw_all[s:e] = checked_f16(dw_out, f"{tag}_dw").astype(np.float32)
+    return checked_f16(silu_np(dw_all) * inv_pw2_gauge, f"{tag}_z").astype(np.float32)
 
 
 def rope_cos_sin_tables(t_max: int, head_dim: int, theta: float = 10000.0) -> tuple[np.ndarray, np.ndarray]:
@@ -897,25 +897,25 @@ def rope_cos_sin_tables(t_max: int, head_dim: int, theta: float = 10000.0) -> tu
     return cos, sin
 
 
-def _simulate_q8_per_channel(w: np.ndarray) -> np.ndarray:
+def simulate_q8_per_channel(w: np.ndarray) -> np.ndarray:
     """Symmetric per-output-channel INT8 round-trip matching CoreML `linear_quantize_weights` FP16 arithmetic."""
     arr_f32 = np.asarray(w, dtype=np.float32).reshape(w.shape[0], -1)
     if not np.all(np.isfinite(arr_f32)):
-        raise ValueError("_simulate_q8_per_channel received non-finite weights")
+        raise ValueError("simulate_q8_per_channel received non-finite weights")
     w_f16 = arr_f32.astype(np.float16)
     if not np.all(np.isfinite(w_f16)):
-        raise ValueError("_simulate_q8_per_channel weights overflowed FP16")
+        raise ValueError("simulate_q8_per_channel weights overflowed FP16")
     peaks = np.max(np.abs(w_f16), axis=1, keepdims=True)
     span_f16 = (peaks - (-peaks)).astype(np.float16)
     if not np.all(np.isfinite(span_f16)):
-        raise ValueError("_simulate_q8_per_channel symmetric range (max - min) overflowed FP16")
+        raise ValueError("simulate_q8_per_channel symmetric range (max - min) overflowed FP16")
     scales_f16 = (span_f16 / np.float16(254.0)).astype(np.float16)
     nonzero_rows = peaks > np.float16(0.0)
     if np.any(nonzero_rows & (scales_f16 == np.float16(0.0))):
-        raise ValueError("_simulate_q8_per_channel collapsed non-zero row scale to FP16 zero")
+        raise ValueError("simulate_q8_per_channel collapsed non-zero row scale to FP16 zero")
     with np.errstate(divide="ignore", invalid="ignore"):
         scaled_f16 = np.where(scales_f16 > np.float16(0.0), w_f16 / scales_f16, np.float16(0.0)).astype(np.float16)
     if not np.all(np.isfinite(scaled_f16)):
-        raise ValueError("_simulate_q8_per_channel w_f16 / s_f16 overflowed FP16")
+        raise ValueError("simulate_q8_per_channel w_f16 / s_f16 overflowed FP16")
     q_codes = np.clip(np.rint(scaled_f16), np.float16(-127.0), np.float16(127.0))
     return (q_codes * scales_f16).astype(np.float32)

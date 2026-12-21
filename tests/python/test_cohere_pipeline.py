@@ -14,12 +14,12 @@ from safetensors.numpy import save_file
 from ane_weights.cli import main as cli_main
 from ane_weights.cohere.baseline import inspect_cohere_checkpoint
 from ane_weights.cohere.pipeline import (
-    _load_exporter_module,
-    _record_file_in_bundle_manifest,
-    _RssStageTracker,
-    _run_quality_and_bench_gates,
+    RssStageTracker,
     current_rss_high_water_bytes,
+    load_exporter_module,
+    record_file_in_bundle_manifest,
     run_cohere_pipeline,
+    run_quality_and_bench_gates,
     verify_cohere_bundle,
 )
 from ane_weights.cohere.spec import (
@@ -699,7 +699,7 @@ def test_cohere_pipeline_dry_run_logs_rss_hwm_and_cli_requires_model(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert current_rss_high_water_bytes() > 0
-    tracker = _RssStageTracker(tag="test", log=False)
+    tracker = RssStageTracker(tag="test", log=False)
     m1 = tracker.mark("s1")
     m2 = tracker.mark("s2")
     assert m2["ru_maxrss_bytes"] >= m1["ru_maxrss_bytes"] > 0
@@ -835,7 +835,7 @@ def test_cohere_quality_gate_reads_summary_and_requires_matching_config(
     # Matching config key populates real summary (not None, no bulky items list) and passes compare.
     base_ok = tmp_path / "base_batch.json"
     base_ok.write_text(json.dumps({"cohere-coreml:q4:batch": cand_summary}), encoding="utf-8")
-    passed, report = _run_quality_and_bench_gates(
+    passed, report = run_quality_and_bench_gates(
         staging_model_root=tmp_path,
         precision="q4",
         eval_stream_bin=tmp_path / "eval-stream",
@@ -857,7 +857,7 @@ def test_cohere_quality_gate_reads_summary_and_requires_matching_config(
     base_live = tmp_path / "base_live.json"
     base_live.write_text(json.dumps({"cohere-coreml:q4:live": cand_summary}), encoding="utf-8")
     with pytest.raises(KeyError, match="cohere-coreml:q4:batch"):
-        _run_quality_and_bench_gates(
+        run_quality_and_bench_gates(
             staging_model_root=tmp_path,
             precision="q4",
             eval_stream_bin=tmp_path / "eval-stream",
@@ -998,7 +998,7 @@ def test_cohere_pipeline_streams_checkpoint_without_full_load_and_handles_bf16(
     def _forbid_exporter() -> object:
         raise AssertionError("dry-run must stream checkpoint tensors without loading full exporter")
 
-    monkeypatch.setattr(cohere_pipeline, "_load_exporter_module", _forbid_exporter)
+    monkeypatch.setattr(cohere_pipeline, "load_exporter_module", _forbid_exporter)
 
     tracemalloc.start()
     try:
@@ -1027,7 +1027,7 @@ def test_cohere_pipeline_streams_checkpoint_without_full_load_and_handles_bf16(
             )
         ],
     )
-    with cohere_pipeline._StreamingSafetensorsF32(bad_path) as stream:
+    with cohere_pipeline.StreamingSafetensorsF32(bad_path) as stream:
         with pytest.raises(ValueError, match="Non-finite"):
             _ = stream["transf_decoder._decoder.embedding.token_embedding.weight"]
 
@@ -1316,7 +1316,7 @@ def test_cohere_pipeline_gptq_w4_fail_fast_and_forwarding(
 
     monkeypatch.setattr(
         cohere_pipeline,
-        "_load_exporter_module",
+        "load_exporter_module",
         lambda: SimpleNamespace(export_cohere_bundle=_fake_export, GptqMomentMode=lambda m: f"mode:{m}"),
     )
     clip_wav = tmp_path / "calib.wav"
@@ -1510,7 +1510,7 @@ def test_baseline_fail_closed_derived_detection_and_pipeline_provenance(tmp_path
         head_meta = dict(fh.metadata())
     head_meta.update(derived_safetensors_metadata(derived_stage, src_sha))
     save_file(load_file(head_path), str(head_path), metadata=head_meta)
-    _record_file_in_bundle_manifest(bundle, head_path)
+    record_file_in_bundle_manifest(bundle, head_path)
 
     derived_ver = verify_cohere_bundle(bundle, verify_sha256=True)
     assert derived_ver["passed"] is True
@@ -1522,7 +1522,7 @@ def test_baseline_fail_closed_derived_detection_and_pipeline_provenance(tmp_path
 def test_export_cpu_head_and_vocab_propagates_derived_provenance_only(tmp_path: Path) -> None:
     from collections.abc import Iterator, Mapping
 
-    exporter = _load_exporter_module()
+    exporter = load_exporter_module()
     model_dir = _make_minimal_cohere_checkpoint_dir(tmp_path / "src_model", filename="model.stock.safetensors")
     cfg = inspect_cohere_checkpoint(model_dir).config
     rng = np.random.default_rng(42)
@@ -1648,7 +1648,7 @@ def test_cohere_pipeline_fail_closed_promotion_standalone_quality_and_vocab_gate
 
     monkeypatch.setattr(
         cohere_pipeline,
-        "_load_exporter_module",
+        "load_exporter_module",
         lambda: SimpleNamespace(export_cohere_bundle=_fake_export, GptqMomentMode=lambda m: f"mode:{m}"),
     )
     rep_skip = run_cohere_pipeline(
@@ -1685,7 +1685,7 @@ def test_cohere_pipeline_fail_closed_promotion_standalone_quality_and_vocab_gate
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         monkeypatch.setattr(subprocess, "run", _fake_sub)
-        return _run_quality_and_bench_gates(
+        return run_quality_and_bench_gates(
             staging_model_root=tmp_path,
             precision="q4",
             eval_stream_bin=tmp_path / "eval-stream",
@@ -2150,7 +2150,7 @@ def test_cohere_v3_hybrid_keep_ffn_down_i8_and_double_quant_guard(tmp_path: Path
     """Verifies Luoke-inspired v3_hybrid (keep_ffn_down_i8) export + verify + fail-closed double-quant guard."""
     from safetensors import safe_open
 
-    from ane_weights.cohere.pipeline import _audit_cohere_cpu_head_v2
+    from ane_weights.cohere.pipeline import audit_cohere_cpu_head_v2
     from ane_weights.cohere.spec import (
         DecoderQ4Policy,
         expected_cpu_head_v3_hybrid_keys,
@@ -2165,7 +2165,7 @@ def test_cohere_v3_hybrid_keep_ffn_down_i8_and_double_quant_guard(tmp_path: Path
     with pytest.raises(ValueError, match="is not a valid DecoderQ4Policy"):
         resolve_decoder_q4_policy(decoder_q4_policy="bogus_policy")
 
-    exporter = _load_exporter_module()
+    exporter = load_exporter_module()
 
     with pytest.raises(ValueError, match="Refusing to quantize integer/pre-quantized tensor"):
         exporter.quantize_matrix8_i8(np.ones((4, 64), dtype=np.int8))
@@ -2315,7 +2315,7 @@ def test_cohere_v3_hybrid_keep_ffn_down_i8_and_double_quant_guard(tmp_path: Path
         assert "dec.0.ffn.down.q" in fh.keys() and "dec.0.ffn.down.scale" in fh.keys()
         assert "dec.0.ffn.gu.q4" in fh.keys() and "dec.0.self.qkv.q4" in fh.keys()
     vocab_payload = json.loads((out_hybrid / "cohere_vocab.json").read_text(encoding="utf-8"))
-    head_rep = _audit_cohere_cpu_head_v2(
+    head_rep = audit_cohere_cpu_head_v2(
         out_hybrid / "cpu_head.safetensors",
         cfg,
         vocab_payload["control_ids"],
@@ -2332,7 +2332,7 @@ def test_audit_cohere_mlmodelc_stage_accepts_multi_output_mb_split(tmp_path: Pat
     import importlib.util
     import subprocess
 
-    from ane_weights.cohere.pipeline import _audit_cohere_mlmodelc_stage
+    from ane_weights.cohere.pipeline import audit_cohere_mlmodelc_stage
 
     if importlib.util.find_spec("coremltools") is None:
         pytest.skip("coremltools optional extra not installed")
@@ -2360,7 +2360,7 @@ def test_audit_cohere_mlmodelc_stage_accepts_multi_output_mb_split(tmp_path: Pat
     pkg = tmp_path / "split_stage.mlpackage"
     comp.save(str(pkg))
     subprocess.run(["xcrun", "coremlcompiler", "compile", str(pkg), str(tmp_path)], check=True)
-    rep = _audit_cohere_mlmodelc_stage(
+    rep = audit_cohere_mlmodelc_stage(
         tmp_path / "split_stage.mlmodelc",
         cfg,
         layer_start=0,
@@ -2380,7 +2380,7 @@ def test_matrix8_zero_materialization_vitality_and_l1_bitset_q4_lut_packer() -> 
         validate_matrix8_control_token_vitality,
     )
 
-    exporter = _load_exporter_module()
+    exporter = load_exporter_module()
     rng = np.random.default_rng(20261224)
     n_vocab, d_hid = 96, 32
     emb = rng.normal(0.0, 0.12, size=(n_vocab, d_hid)).astype(np.float32)
@@ -2419,12 +2419,12 @@ def test_matrix8_zero_materialization_vitality_and_l1_bitset_q4_lut_packer() -> 
     w_f16[0, 0] = np.float16(-0.0)
     w_f16[0, 1] = np.float16(+0.0)
     w_f16[32:, :] = np.float16(-0.25)
-    assert exporter._is_pre_palettized_q4(w_f16, group_size=32, n_centroids=16) is True
-    store = exporter._PackedQ4Weights()
+    assert exporter.is_pre_palettized_q4(w_f16, group_size=32, n_centroids=16) is True
+    store = exporter.PackedQ4Weights()
     store.set_packed("op0", w_f16, group_size=32, n_centroids=16)
     lut_u, idx_u = store.unpack_lut_and_indices("op0")
     for gi in range(2):
-        ref_lut, ref_idx = exporter._exact_q4_lut_fn(w_f16[gi * 32 : (gi + 1) * 32])
+        ref_lut, ref_idx = exporter.exact_q4_lut_fn(w_f16[gi * 32 : (gi + 1) * 32])
         np.testing.assert_array_equal(lut_u[gi], ref_lut)
         np.testing.assert_array_equal(idx_u[gi], ref_idx)
     roundtrip = store["op0"]
@@ -2432,11 +2432,11 @@ def test_matrix8_zero_materialization_vitality_and_l1_bitset_q4_lut_packer() -> 
 
     too_many = np.tile(np.linspace(-1.0, 1.0, 17, dtype=np.float16), 64)[: 32 * 32].reshape(32, 32)
     with pytest.raises(RuntimeError, match="exceeded 16 FP16 centroids"):
-        exporter._pack_q4_lut_tensor(too_many, group_size=32, n_centroids=16)
+        exporter.pack_q4_lut_tensor(too_many, group_size=32, n_centroids=16)
     nan_w = w_f16.copy()
     nan_w[0, 0] = np.float16(np.nan)
     with pytest.raises(ValueError, match="NaN"):
-        exporter._pack_q4_lut_tensor(nan_w, group_size=32, n_centroids=16)
+        exporter.pack_q4_lut_tensor(nan_w, group_size=32, n_centroids=16)
 
 
 def test_audit_and_quant_pack_import_without_torch_or_coremltools() -> None:
@@ -2585,16 +2585,16 @@ def test_p05_durable_evidence_and_manifest_rejection(
     rep_file = bad_dir / "cohere_pipeline_report.json"
     rep_file.write_text('{"ok": true}\n', encoding="utf-8")
     with pytest.raises(FileNotFoundError, match="missing or invalid bundle_manifest.json"):
-        _record_file_in_bundle_manifest(bad_dir, rep_file)
+        record_file_in_bundle_manifest(bad_dir, rep_file)
 
     man_path = bad_dir / "bundle_manifest.json"
     man_path.write_text('{"schema_version": 1, "files": []}\n', encoding="utf-8")
     with pytest.raises(ValueError, match="missing or malformed 'files'"):
-        _record_file_in_bundle_manifest(bad_dir, rep_file)
+        record_file_in_bundle_manifest(bad_dir, rep_file)
 
     man_path.write_text('{"schema_version": 1, "schema_version": 1, "files": {}}\n', encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate JSON key"):
-        _record_file_in_bundle_manifest(bad_dir, rep_file)
+        record_file_in_bundle_manifest(bad_dir, rep_file)
 
     # 2. Full pipeline run with both quality + bench retains durable readable evidence after staging cleanup.
     model_dir = _make_minimal_cohere_checkpoint_dir(tmp_path / "ev_model", filename="model.stock.safetensors")
@@ -2634,7 +2634,7 @@ def test_p05_durable_evidence_and_manifest_rejection(
 
     monkeypatch.setattr(
         cohere_pipeline,
-        "_load_exporter_module",
+        "load_exporter_module",
         lambda: SimpleNamespace(export_cohere_bundle=_fake_export, GptqMomentMode=lambda m: f"mode:{m}"),
     )
     monkeypatch.setattr(subprocess, "run", _fake_sub)
@@ -2690,7 +2690,7 @@ def test_p05_subprocess_timeout_and_malformed_reports(
 
     monkeypatch.setattr(subprocess, "run", _bad_q_json)
     with pytest.raises(ValueError, match="malformed quality report"):
-        _run_quality_and_bench_gates(
+        run_quality_and_bench_gates(
             staging_model_root=tmp_path,
             precision="q4",
             eval_stream_bin=tmp_path / "eval-stream",
@@ -2711,7 +2711,7 @@ def test_p05_subprocess_timeout_and_malformed_reports(
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", _empty_b_json)
-    b_passed, b_rep = _run_quality_and_bench_gates(
+    b_passed, b_rep = run_quality_and_bench_gates(
         staging_model_root=tmp_path,
         precision="q4",
         eval_stream_bin=None,
@@ -2840,7 +2840,7 @@ def test_p06_honest_latency_bench_and_pipeline_gate(
         encoding="utf-8",
     )
     monkeypatch.setattr(subprocess, "run", _capture_good_bench)
-    ok, rep = _run_quality_and_bench_gates(
+    ok, rep = run_quality_and_bench_gates(
         staging_model_root=tmp_path,
         precision="q4",
         eval_stream_bin=None,
@@ -2865,7 +2865,7 @@ def test_p06_honest_latency_bench_and_pipeline_gate(
 
     monkeypatch.setattr(subprocess, "run", _bad_b_json)
     with pytest.raises(ValueError, match="malformed bench report"):
-        _run_quality_and_bench_gates(
+        run_quality_and_bench_gates(
             staging_model_root=tmp_path,
             precision="q4",
             eval_stream_bin=None,
@@ -2895,7 +2895,7 @@ def test_p06_honest_latency_bench_and_pipeline_gate(
 
     monkeypatch.setattr(subprocess, "run", _cached_b_json)
     with pytest.raises(ValueError, match="exact_window_hits=2"):
-        _run_quality_and_bench_gates(
+        run_quality_and_bench_gates(
             staging_model_root=tmp_path,
             precision="q4",
             eval_stream_bin=None,
@@ -2920,7 +2920,7 @@ def test_p06_honest_latency_bench_and_pipeline_gate(
 
     monkeypatch.setattr(subprocess, "run", _missing_total_b_json)
     with pytest.raises(ValueError, match="invalid total_ms"):
-        _run_quality_and_bench_gates(
+        run_quality_and_bench_gates(
             staging_model_root=tmp_path,
             precision="q4",
             eval_stream_bin=None,

@@ -1104,18 +1104,18 @@ def test_round3_solver_jacobian_attribution_conditioning_and_parity() -> None:
     from dataclasses import replace
 
     from ane_weights.interp.jacobian import estimate_step_jacobians
-    from ane_weights.interp.solver import _solve_spd_or_lstsq, solve_sequential_exact_vjp
+    from ane_weights.interp.solver import solve_sequential_exact_vjp, solve_spd_or_lstsq
 
     # 1. _solve_spd_or_lstsq reports cholesky_fallback_used and condition_number accurately.
     mat_spd = np.diag([4.0, 1.0, 2.0])
     rhs = np.array([8.0, 1.0, 4.0])
-    sol_spd, fb_spd, cond_spd = _solve_spd_or_lstsq(mat_spd, rhs, strict_spd=True)
+    sol_spd, fb_spd, cond_spd = solve_spd_or_lstsq(mat_spd, rhs, strict_spd=True)
     assert fb_spd is False
     assert np.allclose(sol_spd, [2.0, 1.0, 2.0])
     assert cond_spd == pytest.approx(4.0, rel=1e-6)
 
     mat_indef = np.diag([1.0, -1.0, 0.0])
-    _, fb_indef, cond_indef = _solve_spd_or_lstsq(mat_indef, np.array([1.0, 1.0, 0.0]), strict_spd=True)
+    _, fb_indef, cond_indef = solve_spd_or_lstsq(mat_indef, np.array([1.0, 1.0, 0.0]), strict_spd=True)
     assert fb_indef is True
     assert math.isinf(cond_indef)
 

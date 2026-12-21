@@ -317,8 +317,8 @@ def test_oas_uncentered_moment_buckingham_pi_scale_equivariance_and_sink_preserv
 
 def test_greedy_d2_beats_uniform_quantile_on_heavy_tails_and_monotonic_group_gate() -> None:
     """Greedy-D2 + 1D Lloyd-Max slashes heavy-tail max|err| vs quantile seeding and enforces group non-inferiority."""
-    from ane_weights.cohere.healing import _lloyd_1d_centroids
-    from ane_weights.gptq import _quantize_groups_to_sorted_lut, batched_greedy_d2_kmeans_1d_fp16
+    from ane_weights.cohere.healing import lloyd_1d_centroids
+    from ane_weights.gptq import batched_greedy_d2_kmeans_1d_fp16, quantize_groups_to_sorted_lut
 
     rng = np.random.default_rng(20261216)
     core = rng.normal(0.0, 0.05, size=(4, 32, 256))
@@ -327,13 +327,13 @@ def test_greedy_d2_beats_uniform_quantile_on_heavy_tails_and_monotonic_group_gat
 
     ones = np.ones(256, dtype=np.float64)
     c_d2 = batched_greedy_d2_kmeans_1d_fp16(w_heavy, ones, n_centroids=16)
-    q_d2 = _quantize_groups_to_sorted_lut(w_heavy.reshape(128, 256).astype(np.float64), c_d2, 32)
+    q_d2 = quantize_groups_to_sorted_lut(w_heavy.reshape(128, 256).astype(np.float64), c_d2, 32)
 
     q_quant = np.empty_like(q_d2)
     w2d = w_heavy.reshape(128, 256).astype(np.float64)
     for g in range(4):
         grp = w2d[g * 32 : (g + 1) * 32]
-        c_q = _lloyd_1d_centroids(grp, n_centroids=16, iters=20)
+        c_q = lloyd_1d_centroids(grp, n_centroids=16, iters=20)
         idx = np.argmin(np.abs(grp[..., None] - c_q[None, None, :]), axis=-1)
         q_quant[g * 32 : (g + 1) * 32] = c_q[idx]
 
@@ -355,7 +355,7 @@ def test_greedy_d2_beats_uniform_quantile_on_heavy_tails_and_monotonic_group_gat
     c_init = batched_greedy_d2_kmeans_1d_fp16(
         w2d.reshape(4, 32, 256), col_imp, row_weights=rw_norm.reshape(4, 32), n_centroids=16
     )
-    q_rtn0 = _quantize_groups_to_sorted_lut(w2d, c_init, 32).astype(np.float16).astype(np.float64)
+    q_rtn0 = quantize_groups_to_sorted_lut(w2d, c_init, 32).astype(np.float16).astype(np.float64)
     for g in range(4):
         sl = slice(g * 32, (g + 1) * 32)
         dg = w2d[sl] - w_gptq[sl].astype(np.float64)
@@ -420,7 +420,7 @@ def test_oas_direct_covariance_avoids_sink_cancellation_and_unified_block_defaul
 
 
 def test_q4_full_hessian_lut_refit_monotonic_and_improves_correlated_mse() -> None:
-    from ane_weights.gptq import _quantize_groups_to_sorted_lut, batched_greedy_d2_kmeans_1d_fp16
+    from ane_weights.gptq import batched_greedy_d2_kmeans_1d_fp16, quantize_groups_to_sorted_lut
 
     rng = np.random.default_rng(20261219)
     out_c, in_c = 64, 128
@@ -440,7 +440,7 @@ def test_q4_full_hessian_lut_refit_monotonic_and_improves_correlated_mse() -> No
     c_init = batched_greedy_d2_kmeans_1d_fp16(
         w.astype(np.float64).reshape(out_c // 32, 32, in_c), col_imp, n_centroids=16
     )
-    q_rtn = _quantize_groups_to_sorted_lut(w.astype(np.float64), c_init, 32).astype(np.float16).astype(np.float64)
+    q_rtn = quantize_groups_to_sorted_lut(w.astype(np.float64), c_init, 32).astype(np.float16).astype(np.float64)
     d_q = w.astype(np.float64) - q_out.astype(np.float64)
     d_r = w.astype(np.float64) - q_rtn
     for g in range(out_c // 32):
@@ -452,7 +452,7 @@ def test_q4_full_hessian_lut_refit_monotonic_and_improves_correlated_mse() -> No
 
 
 def test_searchsorted_2d_left_branchless_matches_numpy_exact() -> None:
-    from ane_weights.gptq import _searchsorted_2d_left, batched_greedy_d2_kmeans_1d_fp16
+    from ane_weights.gptq import batched_greedy_d2_kmeans_1d_fp16, searchsorted_2d_left
 
     rng = np.random.default_rng(20261220)
     for b_len in (0, 1, 2, 3, 4, 5, 6, 15, 16, 17, 319, 320, 321):
@@ -467,7 +467,7 @@ def test_searchsorted_2d_left_branchless_matches_numpy_exact() -> None:
             q[:, 1] = b_v[:, 0]
             q[:, 2] = b_v[:, -1]
             q[:, 3] = b_v[:, -1] + 1.0
-        got = _searchsorted_2d_left(b_v, q)
+        got = searchsorted_2d_left(b_v, q)
         ref = np.stack([np.searchsorted(b_v[g], q[g], side="left") for g in range(b_v.shape[0])], axis=0)
         assert np.array_equal(got, ref), f"mismatch at b_len={b_len}"
 
@@ -590,7 +590,7 @@ def test_greedy_d2_l2_tiled_uniform_and_u64_key_sort_edge_cases() -> None:
 def test_q4_zero_transpose_lut_refit_covers_duplicate_centroids_and_semidefinite_fallback() -> None:
     import warnings
 
-    from ane_weights.gptq import _quantize_groups_to_sorted_lut, batched_greedy_d2_kmeans_1d_fp16
+    from ane_weights.gptq import batched_greedy_d2_kmeans_1d_fp16, quantize_groups_to_sorted_lut
 
     rng = np.random.default_rng(20261222)
     # 20 groups (> default batch_g) with a bimodal sparse group that collapses k_eff < 16.
@@ -622,7 +622,7 @@ def test_q4_zero_transpose_lut_refit_covers_duplicate_centroids_and_semidefinite
             row_weights=rw_n.reshape(out_c // 16, 16),
             n_centroids=16,
         )
-        q_rtn = _quantize_groups_to_sorted_lut(w.astype(np.float64), c_init, 16).astype(np.float16).astype(np.float64)
+        q_rtn = quantize_groups_to_sorted_lut(w.astype(np.float64), c_init, 16).astype(np.float16).astype(np.float64)
         dq = w.astype(np.float64) - q.astype(np.float64)
         dr = w.astype(np.float64) - q_rtn
         for g in range(out_c // 16):
@@ -635,7 +635,7 @@ def test_q4_zero_transpose_lut_refit_covers_duplicate_centroids_and_semidefinite
 def test_dtrtri_cholesky_inv_and_l2_tiled_lut16_projection_exact_parity() -> None:
     from scipy.linalg import solve_triangular
 
-    from ane_weights.gptq import _quantize_groups_to_sorted_lut, cholesky_hessian_inv_upper
+    from ane_weights.gptq import cholesky_hessian_inv_upper, quantize_groups_to_sorted_lut
 
     rng = np.random.default_rng(20261223)
     dim = 96
@@ -661,5 +661,5 @@ def test_dtrtri_cholesky_inv_and_l2_tiled_lut16_projection_exact_parity() -> Non
     idx_ref += (grp > mids[g_idx, idx_ref + 1]).astype(np.intp) << 1
     idx_ref += (grp > mids[g_idx, idx_ref]).astype(np.intp)
     q_ref = c_mat[g_idx, idx_ref].reshape(n_groups * group_size, in_c)
-    q_got = _quantize_groups_to_sorted_lut(vals, c_mat, group_size)
+    q_got = quantize_groups_to_sorted_lut(vals, c_mat, group_size)
     np.testing.assert_array_equal(q_got, q_ref)

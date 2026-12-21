@@ -36,16 +36,16 @@ from types import ModuleType
 from typing import Any
 
 from ane_weights.cohere.audit import (  # noqa: F401
-    _audit_bundle_manifest,
-    _audit_cohere_cpu_head_v2,
-    _audit_cohere_mlmodelc_stage,
-    _augment_multi_output_mil_statements,
-    _config_from_cohere_vocab,
-    _discover_cohere_bundle_stages,
-    _RssStageTracker,
-    _StreamingSafetensorsF32,
-    _validate_cohere_vocab,
+    RssStageTracker,
+    StreamingSafetensorsF32,
+    audit_bundle_manifest,
+    audit_cohere_cpu_head_v2,
+    audit_cohere_mlmodelc_stage,
+    augment_multi_output_mil_statements,
+    config_from_cohere_vocab,
     current_rss_high_water_bytes,
+    discover_cohere_bundle_stages,
+    validate_cohere_vocab,
     verify_cohere_bundle,
 )
 from ane_weights.cohere.baseline import inspect_cohere_checkpoint
@@ -292,7 +292,7 @@ class CoherePipelineSubcommand(StrEnum):
 
 
 
-def _load_exporter_module() -> ModuleType:
+def load_exporter_module() -> ModuleType:
     from ane_weights.cohere import exporter
 
     return exporter
@@ -304,7 +304,7 @@ def _parse_tokenizer_control_ids(model_dir: Path, cfg: CohereConfig) -> tuple[li
     return pieces, control_ids
 
 
-def _record_file_in_bundle_manifest(bundle_dir: Path, file_path: Path) -> None:
+def record_file_in_bundle_manifest(bundle_dir: Path, file_path: Path) -> None:
     """Atomically updates `bundle_manifest.json` after writing post-export reports inside `bundle_dir`."""
     manifest_path = bundle_dir / "bundle_manifest.json"
     if manifest_path.is_symlink() or not manifest_path.is_file():
@@ -518,7 +518,7 @@ def _evaluate_standalone_quality_gate(
     }
 
 
-def _run_quality_and_bench_gates(
+def run_quality_and_bench_gates(
     *,
     staging_model_root: Path,
     precision: str,
@@ -624,8 +624,8 @@ def _run_quality_and_bench_gates(
                     raise ValueError(
                         f"{baseline_quality_json}: baseline mode {base_mode!r} != candidate eval_mode {eval_mode!r}"
                     )
-            _, items_a = eval_compare._extract_scored_items(base_payload, resolved_base_cfg)
-            _, items_b = eval_compare._extract_scored_items(q_payload, cfg_spec)
+            _, items_a = eval_compare.extract_scored_items(base_payload, resolved_base_cfg)
+            _, items_b = eval_compare.extract_scored_items(q_payload, cfg_spec)
             cmp_res = eval_compare.compare_scored_items(
                 items_a,
                 items_b,
@@ -783,7 +783,7 @@ def run_cohere_pipeline(
             raise ValueError(f"--gptq-gptaq-alpha must be finite in [0, 1], got {gptq_gptaq_alpha!r}")
 
     t_start_ns = time.monotonic_ns()
-    rss = _RssStageTracker(tag="cohere-pipeline", t_start=time.time())
+    rss = RssStageTracker(tag="cohere-pipeline", t_start=time.time())
     rss.mark("start")
     fsm = CoherePipelineFSM()
     fsm.dispatch(CoherePipelineEvent.START)
@@ -861,7 +861,7 @@ def run_cohere_pipeline(
             )
         fp8_scales = load_fp8_scales_safetensors(fp8_file) if fp8_file.is_file() else {}
         pieces, control_ids = _parse_tokenizer_control_ids(model_dir, audit.config)
-        with _StreamingSafetensorsF32(audit.checkpoint) as weights:
+        with StreamingSafetensorsF32(audit.checkpoint) as weights:
             emb_w = weights["transf_decoder._decoder.embedding.token_embedding.weight"]
             vitality = validate_control_token_vitality(emb_w, control_ids, pieces=pieces)
             del emb_w
@@ -904,7 +904,7 @@ def run_cohere_pipeline(
         rss.mark("weights_released")
 
         # Step 3: Export into isolated staging directory (never mutates target_out_dir before gates pass).
-        exporter = _load_exporter_module()
+        exporter = load_exporter_module()
         resolved_out.parent.mkdir(parents=True, exist_ok=True)
         staging_parent = Path(tempfile.mkdtemp(prefix=f"cohere_pipe_{os.getpid()}_", dir=str(resolved_out.parent)))
         staging_bundle = staging_parent / f"coreml_{precision}"
@@ -988,7 +988,7 @@ def run_cohere_pipeline(
                 "status": CoherePipelineState.LOCAL_UNVERIFIED.value,
             }
         else:
-            gates_passed, gate_report = _run_quality_and_bench_gates(
+            gates_passed, gate_report = run_quality_and_bench_gates(
                 staging_model_root=staging_parent,
                 precision=precision,
                 eval_stream_bin=eval_stream_bin,
@@ -1042,7 +1042,7 @@ def run_cohere_pipeline(
             report["rss_hwm"] = rss.summary()
             pipe_report_path = staging_bundle / "cohere_pipeline_report.json"
             pipe_report_path.write_text(json.dumps({**report, "promoted": True}, indent=2) + "\n", encoding="utf-8")
-            _record_file_in_bundle_manifest(staging_bundle, pipe_report_path)
+            record_file_in_bundle_manifest(staging_bundle, pipe_report_path)
             verify_cohere_bundle_manifest(staging_bundle, expected_precision=precision)
             bundle_sha256 = sha256_file(staging_bundle / "bundle_manifest.json")
             evidence = GateEvidence(

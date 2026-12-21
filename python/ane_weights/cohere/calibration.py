@@ -15,8 +15,8 @@ from ane_weights.acoustics import (
     multi_condition_copies,
     random_boundary_crop,
 )
-from ane_weights.cohere.model import _conv2d_3x3_s2_pad1
-from ane_weights.cohere.quant_pack import _checked_f16, _silu_np
+from ane_weights.cohere.model import conv2d_3x3_s2_pad1
+from ane_weights.cohere.quant_pack import checked_f16, silu_np
 from ane_weights.cohere.spec import CohereConfig, cohere_ane_residual_scale
 from ane_weights.types import HOP
 
@@ -69,22 +69,22 @@ def cohere_subsampling_forward(
     """Runs Cohere's 8x Conv2D subsampler into `[T_out, enc_hidden]` in deployed `res_scale` gauge."""
     p = "encoder.pre_encode."
     x = np.asarray(mel, dtype=np.float32)[None, :, :]  # [1, T_mel, mel_bins]
-    x = _silu_np(_conv2d_3x3_s2_pad1(x, weights[p + "conv.0.weight"], weights[p + "conv.0.bias"], depthwise=False))
-    x = _conv2d_3x3_s2_pad1(x, weights[p + "conv.2.weight"], weights[p + "conv.2.bias"], depthwise=True)
+    x = silu_np(conv2d_3x3_s2_pad1(x, weights[p + "conv.0.weight"], weights[p + "conv.0.bias"], depthwise=False))
+    x = conv2d_3x3_s2_pad1(x, weights[p + "conv.2.weight"], weights[p + "conv.2.bias"], depthwise=True)
     c_sub, h2, w2 = x.shape
-    pw1_w = _checked_f16(weights[p + "conv.3.weight"], "sub.pw1").reshape(c_sub, c_sub)
+    pw1_w = checked_f16(weights[p + "conv.3.weight"], "sub.pw1").reshape(c_sub, c_sub)
     pw1_b = np.asarray(weights[p + "conv.3.bias"], dtype=np.float64)
-    x = _silu_np((pw1_w @ x.astype(np.float64).reshape(c_sub, h2 * w2) + pw1_b[:, None]).reshape(c_sub, h2, w2))
-    x = _conv2d_3x3_s2_pad1(x, weights[p + "conv.5.weight"], weights[p + "conv.5.bias"], depthwise=True)
+    x = silu_np((pw1_w @ x.astype(np.float64).reshape(c_sub, h2 * w2) + pw1_b[:, None]).reshape(c_sub, h2, w2))
+    x = conv2d_3x3_s2_pad1(x, weights[p + "conv.5.weight"], weights[p + "conv.5.bias"], depthwise=True)
     _, h3, w3 = x.shape
     if h3 < 1:
         raise ValueError("Subsampling produced 0 encoder frames")
-    pw2_w = _checked_f16(weights[p + "conv.6.weight"], "sub.pw2").reshape(c_sub, c_sub)
+    pw2_w = checked_f16(weights[p + "conv.6.weight"], "sub.pw2").reshape(c_sub, c_sub)
     pw2_b = np.asarray(weights[p + "conv.6.bias"], dtype=np.float64)
-    x = _silu_np((pw2_w @ x.astype(np.float64).reshape(c_sub, h3 * w3) + pw2_b[:, None]).reshape(c_sub, h3, w3))
+    x = silu_np((pw2_w @ x.astype(np.float64).reshape(c_sub, h3 * w3) + pw2_b[:, None]).reshape(c_sub, h3, w3))
     feat = x.transpose(1, 0, 2).reshape(h3, c_sub * w3).astype(np.float64)
     res_scale = cohere_ane_residual_scale(cfg)
-    out_w = _checked_f16(weights[p + "out.weight"] * res_scale, "sub.out")
+    out_w = checked_f16(weights[p + "out.weight"] * res_scale, "sub.out")
     out_b = np.asarray(weights[p + "out.bias"], dtype=np.float64) * res_scale
     out = (feat @ out_w.T + out_b[None, :]).astype(np.float32)
     if not np.all(np.isfinite(out)):
@@ -209,7 +209,7 @@ def extract_cohere_calibration_chunks(
                 piece = clip[-2 * HOP :]
             mel = cohere_mel_spectrogram(piece, fb, win)
             h0 = cohere_subsampling_forward(mel, weights, cfg)
-            hidden_states.append(_checked_f16(h0, "encoder input").astype(np.float32))
+            hidden_states.append(checked_f16(h0, "encoder input").astype(np.float32))
             chunk_weights.append(cw)
     return hidden_states, chunk_weights
 

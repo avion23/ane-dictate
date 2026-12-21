@@ -306,7 +306,7 @@ def _extract_enc_bridged(adapter: AsrDecoderAdapter, audio_or_enc: np.ndarray, *
     raise ValueError(f"Expected 1D audio PCM or 2D enc_bridged [T_enc, D], got shape {arr.shape}")
 
 
-def _call_decoder_vjp(
+def call_decoder_vjp(
     adapter: AsrDecoderAdapter,
     trace: Any,
     enc_bridged: np.ndarray,
@@ -715,7 +715,7 @@ def trace_transcription(
         cot = np.zeros((n_vjp, t_dec, d_dec), dtype=np.float64)
         for step_idx in range(n_vjp):
             cot[step_idx, pos_start + step_idx, :] = g_h_finals[step_idx]
-        grad_h_batch, grad_enc_batch, sub_batch = _call_decoder_vjp(
+        grad_h_batch, grad_enc_batch, sub_batch = call_decoder_vjp(
             adapter,
             trace,
             enc_bridged,
@@ -942,7 +942,7 @@ def run_causal_patch_experiment(
     )
     cot = np.zeros((1, t_dec, d_dec), dtype=np.float64)
     cot[0, pos] = g_h_final
-    grad_h, _, sub_grads = _call_decoder_vjp(
+    grad_h, _, sub_grads = call_decoder_vjp(
         adapter,
         corrupt_trace,
         corrupt_e,

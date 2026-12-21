@@ -185,7 +185,7 @@ def _retry_delay_seconds(attempt: int, retry_after: str | None = None) -> float:
     return min(float(2 ** (attempt - 1)), 16.0)
 
 
-def _http_get(url: str, headers: dict[str, str] | None = None) -> tuple[bytes, Any]:
+def http_get(url: str, headers: dict[str, str] | None = None) -> tuple[bytes, Any]:
     """Body and response headers of a GET. Retries transient network errors, 5xx, 408 and 429 (Retry-After)."""
     request = urllib.request.Request(url, headers=headers or {})
     for attempt in range(1, HTTP_ATTEMPTS + 1):
@@ -216,7 +216,7 @@ def fetch_range(url: str, start: int, end: int) -> tuple[bytes, int]:
     The Hub answers a shard URL with a redirect to a signed, expiring CDN link; asking the stable URL every time
     means a run of any length never holds an expired one.
     """
-    body, headers = _http_get(url, {"Range": f"bytes={start}-{end - 1}"})
+    body, headers = http_get(url, {"Range": f"bytes={start}-{end - 1}"})
     match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", headers.get("Content-Range", ""))
     if not match or int(match.group(1)) != start or len(body) != int(match.group(2)) - start + 1:
         raise RuntimeError(f"GET {url}: no usable Content-Range for bytes {start}-{end - 1}")
@@ -279,7 +279,7 @@ def resolve_parquet_urls(repo: str, config: str, split: str) -> list[str]:
     """The Parquet shard URLs of a dataset split, in order, from the Hub's un-gated listing."""
     quoted = {key: urllib.parse.quote(value, safe="/") for key, value in (("repo", repo), ("config", config))}
     url = HF_PARQUET_API.format(**quoted, split=urllib.parse.quote(split, safe=""))
-    body, _ = _http_get(url)
+    body, _ = http_get(url)
     urls = json.loads(body)
     if not isinstance(urls, list) or not urls or not all(isinstance(u, str) for u in urls):
         raise RuntimeError(f"{url}: expected a list of Parquet shard URLs, got {body[:200]!r}")
