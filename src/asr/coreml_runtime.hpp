@@ -374,7 +374,6 @@ inline CoreMLPlanStats inspect_mlmodelc_plan_sync(const std::filesystem::path &m
                                                   int64_t timeout_sec, const std::string &timeout_label,
                                                   const char *function_name = nullptr) {
     struct Outcome {
-        std::atomic<bool> claimed{false};
         std::optional<CoreMLPlanStats> stats;
         std::string error;
     };
@@ -384,10 +383,8 @@ inline CoreMLPlanStats inspect_mlmodelc_plan_sync(const std::filesystem::path &m
     try {
         inspect_mlmodelc_plan_async(mlmodelc, tag,
                                     [box, group](std::optional<CoreMLPlanStats> stats, std::string err) {
-                                        if (!box->claimed.exchange(true, std::memory_order_acq_rel)) {
-                                            box->stats = stats;
-                                            box->error = std::move(err);
-                                        }
+                                        box->stats = stats;
+                                        box->error = std::move(err);
                                         dispatch_group_leave(group);
                                     },
                                     function_name);
@@ -395,8 +392,7 @@ inline CoreMLPlanStats inspect_mlmodelc_plan_sync(const std::filesystem::path &m
         dispatch_group_leave(group);
         throw;
     }
-    if (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, timeout_sec * NSEC_PER_SEC)) != 0 ||
-        !box->claimed.exchange(true, std::memory_order_acq_rel)) {
+    if (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, timeout_sec * NSEC_PER_SEC)) != 0) {
         throw std::runtime_error(std::string(tag) + ": MLComputePlan timed out after " + std::to_string(timeout_sec) +
                                  " s for " + timeout_label);
     }

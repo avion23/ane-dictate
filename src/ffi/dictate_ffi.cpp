@@ -139,18 +139,41 @@ static_assert(sizeof(EngineControlLine) == 128, "EngineControlLine must occupy o
 static_assert(std::atomic<uint64_t>::is_always_lock_free,
               "EngineControlLine::stream_state atomic must be lock-free on arm64");
 
+constexpr uint64_t pack_load_progress(uint32_t completed, uint32_t total, uint32_t warm,
+                                      uint32_t phase) noexcept {
+    const uint64_t p = std::min<uint32_t>(phase, uint32_t(DICTATE_LOAD_READY)) & 0xFFu;
+    const uint64_t t = std::min<uint32_t>(total, 0xFFFFu);
+    const uint64_t w = std::min<uint32_t>(warm, 0xFFFFu);
+    const uint64_t c = std::min<uint32_t>(completed, 0xFFFFu);
+    return (p << 48) | (t << 32) | (w << 16) | c;
+}
+
+struct UnpackedLoadProgress {
+    uint32_t completed;
+    uint32_t total;
+    uint32_t warm;
+    uint32_t phase;
+};
+
+constexpr UnpackedLoadProgress unpack_load_progress(uint64_t packed) noexcept {
+    return UnpackedLoadProgress{
+        static_cast<uint32_t>(packed & 0xFFFFu),
+        static_cast<uint32_t>((packed >> 32) & 0xFFFFu),
+        static_cast<uint32_t>((packed >> 16) & 0xFFFFu),
+        static_cast<uint32_t>((packed >> 48) & 0xFFu),
+    };
+}
+
 struct alignas(128) EngineTelemetryLine {
     std::atomic<float> latest_rms{0.f};
     std::atomic<uint64_t> stream_dropped_samples{0};
-    std::atomic<uint32_t> load_completed_stages{0};
-    std::atomic<uint32_t> load_total_stages{0};
-    std::atomic<uint32_t> load_warm_stages{0};
-    std::atomic<uint32_t> load_phase{static_cast<uint32_t>(DICTATE_LOAD_IDLE)};
+    std::atomic<uint64_t> load_progress_packed{
+        pack_load_progress(0u, 0u, 0u, static_cast<uint32_t>(DICTATE_LOAD_IDLE))};
     std::atomic<uint64_t> load_stage_started_ns{0};
 };
 static_assert(sizeof(EngineTelemetryLine) == 128, "EngineTelemetryLine must occupy one 128 B cache line");
 static_assert(std::atomic<uint64_t>::is_always_lock_free,
-              "stream_dropped_samples atomic must be lock-free on arm64");
+              "stream_dropped_samples and load_progress_packed atomics must be lock-free on arm64");
 
 namespace {
 uint64_t monotonic_ns_now() noexcept {
@@ -334,6 +357,30 @@ struct alignas(128) dictate_engine_c {
         credited_cursor = static_cast<uint64_t>(audio_ring.write_cursor());
         clear_closed_binding();
         return true;
+    }
+
+    void reset_load_progress(dictate_load_phase_c phase, uint64_t started_ns) noexcept {
+        telemetry.load_stage_started_ns.store(started_ns, std::memory_order_release);
+        telemetry.load_progress_packed.store(pack_load_progress(0u, 0u, 0u, static_cast<uint32_t>(phase)),
+                                             std::memory_order_release);
+    }
+
+    void complete_load_progress(dictate_load_phase_c phase) noexcept {
+        telemetry.load_stage_started_ns.store(0u, std::memory_order_release);
+        if (phase == DICTATE_LOAD_IDLE) {
+            telemetry.load_progress_packed.store(
+                pack_load_progress(0u, 0u, 0u, static_cast<uint32_t>(DICTATE_LOAD_IDLE)), std::memory_order_release);
+            return;
+        }
+        uint64_t cur = telemetry.load_progress_packed.load(std::memory_order_acquire);
+        for (;;) {
+            const auto prev = unpack_load_progress(cur);
+            const uint64_t next = pack_load_progress(prev.completed, prev.total, prev.warm, static_cast<uint32_t>(phase));
+            if (telemetry.load_progress_packed.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                                                     std::memory_order_acquire)) {
+                return;
+            }
+        }
     }
 
     void apply_pending_segment_reset(bool allow_while_stopping = false) {
@@ -745,13 +792,11 @@ dictate_status_c dictate_engine_load_progress(const dictate_engine_c *engine,
                                               dictate_load_progress_c *out_progress) {
     if (!engine || !out_progress)
         return DICTATE_INVALID;
-    const uint32_t completed = engine->telemetry.load_completed_stages.load(std::memory_order_acquire);
-    const uint32_t total = engine->telemetry.load_total_stages.load(std::memory_order_acquire);
-    const uint32_t warm = engine->telemetry.load_warm_stages.load(std::memory_order_acquire);
-    const uint32_t phase_raw = engine->telemetry.load_phase.load(std::memory_order_acquire);
+    const uint64_t packed = engine->telemetry.load_progress_packed.load(std::memory_order_acquire);
     const uint64_t started_ns = engine->telemetry.load_stage_started_ns.load(std::memory_order_acquire);
+    const auto p = unpack_load_progress(packed);
     uint32_t elapsed_ms = 0u;
-    if (started_ns > 0u && phase_raw != uint32_t(DICTATE_LOAD_IDLE) && phase_raw != uint32_t(DICTATE_LOAD_READY)) {
+    if (started_ns > 0u && p.phase != uint32_t(DICTATE_LOAD_IDLE) && p.phase != uint32_t(DICTATE_LOAD_READY)) {
         const uint64_t now_ns = monotonic_ns_now();
         if (now_ns > started_ns) {
             const uint64_t delta_ms = (now_ns - started_ns) / 1000000ULL;
@@ -759,10 +804,10 @@ dictate_status_c dictate_engine_load_progress(const dictate_engine_c *engine,
         }
     }
     *out_progress = dictate_load_progress_c{
-        completed,
-        total,
-        warm,
-        static_cast<dictate_load_phase_c>(std::min<uint32_t>(phase_raw, uint32_t(DICTATE_LOAD_READY))),
+        p.completed,
+        p.total,
+        p.warm,
+        static_cast<dictate_load_phase_c>(std::min<uint32_t>(p.phase, uint32_t(DICTATE_LOAD_READY))),
         elapsed_ms,
     };
     return DICTATE_OK;
@@ -870,15 +915,31 @@ void engine_load_progress_cb(uint32_t completed, uint32_t total, uint32_t warm, 
     auto *engine = static_cast<dictate_engine_c *>(ctx);
     if (!engine)
         return;
-    const uint32_t prev_completed = engine->telemetry.load_completed_stages.load(std::memory_order_relaxed);
-    const uint32_t prev_phase = engine->telemetry.load_phase.load(std::memory_order_relaxed);
-    const uint32_t next_phase = static_cast<uint32_t>(phase);
-    engine->telemetry.load_total_stages.store(total, std::memory_order_relaxed);
-    engine->telemetry.load_warm_stages.store(warm, std::memory_order_relaxed);
-    engine->telemetry.load_completed_stages.store(completed, std::memory_order_release);
-    if (completed != prev_completed || next_phase != prev_phase)
-        engine->telemetry.load_stage_started_ns.store(monotonic_ns_now(), std::memory_order_release);
-    engine->telemetry.load_phase.store(next_phase, std::memory_order_release);
+    const uint32_t next_phase = std::min<uint32_t>(static_cast<uint32_t>(phase), uint32_t(DICTATE_LOAD_READY));
+    const uint32_t next_total = std::min<uint32_t>(total, 0xFFFFu);
+    const uint32_t next_warm = std::min<uint32_t>(warm, 0xFFFFu);
+    const uint32_t next_completed = std::min<uint32_t>(completed, 0xFFFFu);
+    uint64_t cur = engine->telemetry.load_progress_packed.load(std::memory_order_acquire);
+    for (;;) {
+        const auto prev = unpack_load_progress(cur);
+        // Reject stale out-of-order updates from slower parallel stage workers.
+        if (next_phase < prev.phase && prev.phase != uint32_t(DICTATE_LOAD_IDLE))
+            return;
+        if (next_phase == prev.phase && next_completed < prev.completed)
+            return;
+        const uint32_t merged_total = std::max(prev.total, next_total);
+        const uint32_t merged_warm = std::max(prev.warm, next_warm);
+        const uint32_t merged_completed = std::max(prev.completed, next_completed);
+        const uint64_t next = pack_load_progress(merged_completed, merged_total, merged_warm, next_phase);
+        if (next == cur)
+            return;
+        if (engine->telemetry.load_progress_packed.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                                                         std::memory_order_acquire)) {
+            if (merged_completed != prev.completed || next_phase != prev.phase)
+                engine->telemetry.load_stage_started_ns.store(monotonic_ns_now(), std::memory_order_release);
+            return;
+        }
+    }
 }
 } // namespace
 
@@ -967,18 +1028,13 @@ int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate
     }
     return ffi_try_code(err_buf, err_cap, 5, "Unknown error loading model.", [&] {
         dictate_engine_unload(engine);
-        engine->telemetry.load_completed_stages.store(0u, std::memory_order_relaxed);
-        engine->telemetry.load_total_stages.store(0u, std::memory_order_relaxed);
-        engine->telemetry.load_warm_stages.store(0u, std::memory_order_relaxed);
-        engine->telemetry.load_stage_started_ns.store(monotonic_ns_now(), std::memory_order_relaxed);
-        engine->telemetry.load_phase.store(uint32_t(DICTATE_LOAD_CHECKING_CACHE), std::memory_order_release);
+        engine->reset_load_progress(DICTATE_LOAD_CHECKING_CACHE, monotonic_ns_now());
         int err_code = 0;
         dictate_loaded_model_c *loaded =
             model_load_impl(directory, precision, allow_dual_buckets, out_info, err_buf, err_cap, &err_code,
                             &engine_load_progress_cb, engine);
         if (!loaded) {
-            engine->telemetry.load_phase.store(uint32_t(DICTATE_LOAD_IDLE), std::memory_order_release);
-            engine->telemetry.load_stage_started_ns.store(0u, std::memory_order_release);
+            engine->complete_load_progress(DICTATE_LOAD_IDLE);
             return err_code != 0 ? err_code : 5;
         }
         char exch_err[512]{};
@@ -990,15 +1046,13 @@ int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate
             dictate_model_destroy(loaded);
             if (out_info)
                 *out_info = {};
-            engine->telemetry.load_phase.store(uint32_t(DICTATE_LOAD_IDLE), std::memory_order_release);
-            engine->telemetry.load_stage_started_ns.store(0u, std::memory_order_release);
+            engine->complete_load_progress(DICTATE_LOAD_IDLE);
             write_str(err_buf, err_cap,
                       exch_err[0] != char(0) ? std::string_view(exch_err)
                                              : std::string_view("Failed to apply vocabulary to loaded model."));
             return 6;
         }
-        engine->telemetry.load_phase.store(uint32_t(DICTATE_LOAD_READY), std::memory_order_release);
-        engine->telemetry.load_stage_started_ns.store(0u, std::memory_order_release);
+        engine->complete_load_progress(DICTATE_LOAD_READY);
         write_str(err_buf, err_cap, {});
         return 0;
     });
@@ -1013,11 +1067,7 @@ void dictate_engine_unload(dictate_engine_c *engine) {
         if (dictate_engine_exchange_model(engine, &incoming, &retired, nullptr, 0) == DICTATE_OK)
             dictate_model_destroy(retired);
     });
-    engine->telemetry.load_completed_stages.store(0u, std::memory_order_relaxed);
-    engine->telemetry.load_total_stages.store(0u, std::memory_order_relaxed);
-    engine->telemetry.load_warm_stages.store(0u, std::memory_order_relaxed);
-    engine->telemetry.load_stage_started_ns.store(0u, std::memory_order_relaxed);
-    engine->telemetry.load_phase.store(uint32_t(DICTATE_LOAD_IDLE), std::memory_order_release);
+    engine->complete_load_progress(DICTATE_LOAD_IDLE);
 }
 
 int dictate_engine_set_vocab(dictate_engine_c *engine, const char *vocab_path, char *err_buf, size_t err_cap) {
@@ -1436,38 +1486,27 @@ void dictate_batch_result_free(dictate_batch_result_c *result) {
     *result = {};
 }
 
-int dictate_engine_inspect_plan(const dictate_engine_c *engine, const char *bucket_name,
-                                dictate_plan_stats_c *out_stats, char *err_buf, size_t err_cap) {
+int dictate_inspect_plan(const char *model_dir, dictate_precision_c precision, const char *bucket_name,
+                         dictate_plan_stats_c *out_stats, char *err_buf, size_t err_cap) {
     if (out_stats)
         *out_stats = {};
-    if (!engine) {
-        write_str(err_buf, err_cap, "No CoreML model loaded to inspect.");
+    if (!model_dir || !*model_dir) {
+        write_str(err_buf, err_cap, "Model directory path is empty.");
         return 30;
     }
-    BusyOpGuard op_guard(engine->ctrl.busy_state);
-    if (!op_guard.acquired()) {
-        write_str(err_buf, err_cap, "Engine is busy trimming scratch memory.");
-        return 32;
-    }
-    if (!engine->model || !engine->model->transcriber || engine->model->loaded_dir.empty()) {
-        write_str(err_buf, err_cap, "No CoreML model loaded to inspect.");
-        return 30;
+    if (precision != DICTATE_PRECISION_Q4) {
+        write_str(err_buf, err_cap, "Invalid precision; expected Q4 (0).");
+        return 31;
     }
     try {
-        const dictate_loaded_model_c *m = engine->model.get();
-        std::string bucket;
-        if (bucket_name && *bucket_name) {
-            bucket = bucket_name;
-        } else {
-            bucket = m->loaded_has_shared ? "encoder" : "encoder_t112";
-        }
+        const std::string bucket = (bucket_name && *bucket_name) ? std::string(bucket_name) : std::string("encoder_t112");
         if (bucket != "encoder" && bucket != "encoder_t32" && bucket != "encoder_t112") {
             const std::string msg =
                 "Unknown bucket '" + bucket + "'; expected encoder, encoder_t32, or encoder_t112.";
             write_str(err_buf, err_cap, msg);
             return 31;
         }
-        const CoreMLPlanStats stats = inspect_coreml_plan(m->loaded_dir, m->loaded_precision, bucket);
+        const CoreMLPlanStats stats = inspect_coreml_plan(model_dir, Precision::q4, bucket);
         if (out_stats) {
             out_stats->available = true;
             out_stats->total_ops = stats.total_ops;
@@ -1498,6 +1537,30 @@ int dictate_engine_inspect_plan(const dictate_engine_c *engine, const char *buck
         write_str(err_buf, err_cap, kMsg);
         return 33;
     }
+}
+
+int dictate_engine_inspect_plan(const dictate_engine_c *engine, const char *bucket_name,
+                                dictate_plan_stats_c *out_stats, char *err_buf, size_t err_cap) {
+    if (out_stats)
+        *out_stats = {};
+    if (!engine) {
+        write_str(err_buf, err_cap, "No CoreML model loaded to inspect.");
+        return 30;
+    }
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired()) {
+        write_str(err_buf, err_cap, "Engine is busy trimming scratch memory.");
+        return 32;
+    }
+    if (!engine->model || !engine->model->transcriber || engine->model->loaded_dir.empty()) {
+        write_str(err_buf, err_cap, "No CoreML model loaded to inspect.");
+        return 30;
+    }
+    const dictate_loaded_model_c *m = engine->model.get();
+    const char *const resolved_bucket =
+        (bucket_name && *bucket_name) ? bucket_name : (m->loaded_has_shared ? "encoder" : "encoder_t112");
+    return dictate_inspect_plan(m->loaded_dir.c_str(), static_cast<dictate_precision_c>(m->loaded_precision),
+                                resolved_bucket, out_stats, err_buf, err_cap);
 }
 
 
@@ -1562,5 +1625,12 @@ void test_release_producer(::dictate_engine_c *e) {
     if (!e)
         return;
     e->ctrl.stream_state.fetch_and(~::dictate_engine_c::kActiveProducerBit, std::memory_order_release);
+}
+
+void test_emit_load_progress(::dictate_engine_c *e, uint32_t completed, uint32_t total, uint32_t warm,
+                             dictate_load_phase_c phase) {
+    if (!e)
+        return;
+    engine_load_progress_cb(completed, total, warm, static_cast<LoadPhase>(phase), e);
 }
 } // namespace dictate::detail

@@ -33,6 +33,8 @@ void test_set_engine_stream_gen(::dictate_engine_c *e, uint64_t gen);
 uint64_t test_max_stream_gen();
 bool test_try_acquire_producer(::dictate_engine_c *e, uint64_t stream_id);
 void test_release_producer(::dictate_engine_c *e);
+void test_emit_load_progress(::dictate_engine_c *e, uint32_t completed, uint32_t total, uint32_t warm,
+                             dictate_load_phase_c phase);
 void reset_segment_at_for_test(::dictate_engine_c *e, size_t target_write_cursor);
 } // namespace dictate::detail
 
@@ -2399,6 +2401,48 @@ int main() {
         check(dictate_engine_load_progress(eng, &prog) == DICTATE_OK &&
                   prog.phase == DICTATE_LOAD_IDLE && prog.completed_stages == 0u && prog.total_stages == 0u,
               "fresh engine reports IDLE zero-stage load_progress");
+        // Verify packed atomic monotonicity: stale parallel stage callbacks never regress phase or completed count,
+        // and reads never observe torn tuples.
+        dictate::detail::test_emit_load_progress(eng, 1u, 3u, 1u, DICTATE_LOAD_COMPILING_STAGE);
+        dictate::detail::test_emit_load_progress(eng, 2u, 3u, 2u, DICTATE_LOAD_COMPILING_STAGE);
+        dictate::detail::test_emit_load_progress(eng, 1u, 3u, 1u, DICTATE_LOAD_COMPILING_STAGE); // stale
+        dictate::detail::test_emit_load_progress(eng, 0u, 3u, 0u, DICTATE_LOAD_CHECKING_CACHE);  // stale phase
+        check(dictate_engine_load_progress(eng, &prog) == DICTATE_OK &&
+                  prog.phase == DICTATE_LOAD_COMPILING_STAGE && prog.completed_stages == 2u &&
+                  prog.warm_stages == 2u && prog.total_stages == 3u,
+              "load_progress packed CAS rejects stale out-of-order phase/stage regressions");
+        // Concurrent readers never see torn (completed > total or warm > total) snapshots.
+        std::atomic<bool> stop_readers{false};
+        std::atomic<bool> saw_torn{false};
+        std::thread reader([&] {
+            dictate_load_progress_c snap{};
+            while (!stop_readers.load(std::memory_order_acquire)) {
+                if (dictate_engine_load_progress(eng, &snap) == DICTATE_OK) {
+                    if (snap.total_stages > 0u &&
+                        (snap.completed_stages > snap.total_stages || snap.warm_stages > snap.total_stages)) {
+                        saw_torn.store(true, std::memory_order_release);
+                    }
+                }
+            }
+        });
+        for (uint32_t i = 0; i < 200u; ++i) {
+            const uint32_t stage = (i % 4u);
+            dictate::detail::test_emit_load_progress(eng, stage, 3u, stage, DICTATE_LOAD_COMPILING_STAGE);
+        }
+        stop_readers.store(true, std::memory_order_release);
+        reader.join();
+        check(!saw_torn.load(std::memory_order_acquire), "load_progress readers never observe torn snapshots");
+        // dictate_inspect_plan rejects empty dir / bad precision / bad bucket loudly without an engine handle.
+        dictate_plan_stats_c pstats{};
+        char perr[256]{};
+        check(dictate_inspect_plan("", DICTATE_PRECISION_Q4, "encoder_t112", &pstats, perr, sizeof(perr)) == 30,
+              "dictate_inspect_plan rejects empty model_dir with rc == 30");
+        check(dictate_inspect_plan("/tmp/dummy", static_cast<dictate_precision_c>(1), "encoder_t112", &pstats, perr,
+                                   sizeof(perr)) == 31,
+              "dictate_inspect_plan rejects invalid precision with rc == 31");
+        check(dictate_inspect_plan("/tmp/dummy", DICTATE_PRECISION_Q4, "bad_bucket", &pstats, perr,
+                                   sizeof(perr)) == 31,
+              "dictate_inspect_plan rejects unknown bucket with rc == 31");
         dictate_engine_destroy(eng);
     }
     if (failures == 0)

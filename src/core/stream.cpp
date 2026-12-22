@@ -812,7 +812,7 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
             ++covered;
         if (covered < timed.size() && !agreement_.committed.empty()) {
             constexpr size_t recover_echo_slack = stream_rate * 24 / 100; // 240 ms
-            const size_t max_tail = std::min<size_t>({2u, agreement_.committed.size(), timed.size() - covered});
+            const size_t max_tail = std::min<size_t>({3u, agreement_.committed.size(), timed.size() - covered});
             size_t extra_skip = 0;
             for (size_t k = max_tail; k >= 1; --k) {
                 bool match = true;
@@ -828,17 +828,16 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
                 const size_t last_start =
                     agreement_.committed_starts.empty() ? 0 : agreement_.committed_starts.back();
                 const size_t ws = timed[covered].start_sample;
-                const size_t we = timed[covered].end_sample;
+                const size_t we_k = timed[covered + k - 1].end_sample;
                 const size_t tail_start =
                     agreement_.committed_starts.size() >= k
                         ? agreement_.committed_starts[agreement_.committed_starts.size() - k]
                         : last_start;
                 const bool adj_dup =
-                    ws < frontier && covered + k < timed.size() &&
-                    timed[covered + k - 1].end_sample == timed[covered + k].start_sample;
-                const bool close_to_frontier = ws <= frontier + recover_echo_slack;
-                if (adj_dup || intervals_compete(tail_start, frontier, ws, we) ||
-                    (k >= 2 && close_to_frontier)) {
+                    ws < frontier && covered + k < timed.size() && we_k == timed[covered + k].start_sample;
+                const bool span_competes = intervals_compete(tail_start, frontier, ws, we_k);
+                const bool close_echo = k >= 2 && (ws < frontier || we_k <= frontier + recover_echo_slack);
+                if (adj_dup || span_competes || close_echo) {
                     extra_skip = k;
                     break;
                 }
@@ -1238,7 +1237,7 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
                     fb = std::max(fb, watermark_index_timed(timed, frontier));
                     if (fb < timed.size() && !agreement_.committed.empty()) {
                         constexpr size_t finish_echo_slack = stream_rate * 24 / 100; // 240 ms
-                        const size_t max_tail = std::min<size_t>({2u, agreement_.committed.size(), timed.size() - fb});
+                        const size_t max_tail = std::min<size_t>({3u, agreement_.committed.size(), timed.size() - fb});
                         for (size_t k = max_tail; k >= 1; --k) {
                             bool match = true;
                             for (size_t i = 0; i < k; ++i) {
@@ -1256,8 +1255,11 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
                                 agreement_.committed_starts.size() >= k
                                     ? agreement_.committed_starts[agreement_.committed_starts.size() - k]
                                     : last_start;
-                            if (intervals_compete(tail_start, frontier, timed.start(fb), timed.end(fb)) ||
-                                (k >= 2 && timed.start(fb) <= frontier + finish_echo_slack)) {
+                            const size_t ws = timed.start(fb);
+                            const size_t we_k = timed.end(fb + k - 1);
+                            const bool span_competes = intervals_compete(tail_start, frontier, ws, we_k);
+                            const bool close_echo = k >= 2 && (ws < frontier || we_k <= frontier + finish_echo_slack);
+                            if (span_competes || close_echo) {
                                 fb += k;
                                 break;
                             }

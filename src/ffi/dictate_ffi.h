@@ -204,7 +204,7 @@ void dictate_speech_ring_reset(dictate_speech_ring_c *ring) DICTATE_NONBLOCKING;
 /* Single-owner streaming + batch ASR engine behind opaque C99 handle.
  * Mutating lifecycle calls (load, unload, set_vocab, start_stream, poll_stream, stop_stream, abort_stream,
  * transcribe_wav, inspect_plan, trim_scratch) are serialized by the caller's single-owner queue/thread;
- * push_audio and push_audio_checked are wait-free and safe from a real-time audio thread under a strict
+ * push_audio and push_for_stream are wait-free and safe from a real-time audio thread under a strict
  * single-producer-at-a-time (SPSC) contract (never invoked concurrently from multiple producer threads);
  * is_model_loaded, is_streaming, dropped_samples, and stream_dropped_samples are wait-free from any thread. */
 typedef struct dictate_loaded_model_c dictate_loaded_model_c;
@@ -315,6 +315,8 @@ int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path
                                   bool clean_mode, dictate_batch_result_c *out_result, char *err_buf, size_t err_cap);
 void dictate_batch_result_free(dictate_batch_result_c *result);
 
+int dictate_inspect_plan(const char *model_dir, dictate_precision_c precision, const char *bucket_name,
+                         dictate_plan_stats_c *out_stats, char *err_buf, size_t err_cap);
 int dictate_engine_inspect_plan(const dictate_engine_c *engine, const char *bucket_name,
                                 dictate_plan_stats_c *out_stats, char *err_buf, size_t err_cap);
 

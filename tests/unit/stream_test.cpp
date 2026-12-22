@@ -3374,6 +3374,82 @@ int main() {
                     .text();
         expect(out6, "Alpha beta gamma",
                "2-word cut echo guard: echoed 'Alpha beta' after mid-speech cut is absorbed without doubling");
+
+        // (6) Legitimate immediate 2-word repeat starting 50 ms after frontier and extending past frontier+240 ms
+        //     ("thank you, thank you") must NOT be dropped by recover_anchor() or finish_with().
+        {
+            const std::vector<Word> first_ty{
+                {"thank", sr * 10 / 100, sr * 35 / 100, 0.96f, 0.9f},
+                {"you", sr * 35 / 100, sr * 60 / 100, 0.96f, 0.9f},
+            };
+            const std::vector<Word> both_ty{
+                {"thank", sr * 10 / 100, sr * 35 / 100, 0.96f, 0.9f},
+                {"you", sr * 35 / 100, sr * 60 / 100, 0.96f, 0.9f},
+                {"thank", sr * 65 / 100, sr * 95 / 100, 0.96f, 0.9f},
+                {"you", sr * 95 / 100, sr * 125 / 100, 0.96f, 0.9f},
+            };
+            LiveStream ls_rep;
+            std::string out_rep, settled_rep;
+            std::vector<float> rep_audio(sr * 2, 0.f);
+            for (size_t i = sr * 10 / 100; i < sr * 60 / 100; ++i)
+                rep_audio[i] = 0.14f * std::sin(2.0f * 3.1415926f * 440.0f * float(i) / float(sr));
+            // Brief quiet gap [600, 950) lets word_pause commit "thank you", then second "thank you" speaks at [650, 1250).
+            std::vector<float> commit_audio(sr * 100 / 100, 0.f);
+            for (size_t i = sr * 10 / 100; i < sr * 60 / 100; ++i)
+                commit_audio[i] = 0.14f * std::sin(2.0f * 3.1415926f * 440.0f * float(i) / float(sr));
+            auto plan_rep = ls_rep.plan_tick(commit_audio.data(), sr * 96 / 100, settled_rep);
+            out_rep += settled_rep;
+            out_rep += ls_rep.apply_words(commit_audio.data(), sr * 96 / 100, first_ty, plan_rep.hold_words);
+            plan_rep = ls_rep.plan_tick(commit_audio.data(), sr * 100 / 100, settled_rep);
+            out_rep += settled_rep;
+            out_rep += ls_rep.apply_words(commit_audio.data(), sr * 100 / 100, first_ty, plan_rep.hold_words);
+            expect(out_rep, "thank you", "legitimate 2-word repeat setup: committed first 'thank you'");
+            for (size_t i = sr * 65 / 100; i < sr * 125 / 100; ++i)
+                rep_audio[i] = 0.14f * std::sin(2.0f * 3.1415926f * 440.0f * float(i) / float(sr));
+            out_rep += ls_rep.finish_with(rep_audio.data(), sr * 150 / 100,
+                                          [&](const std::vector<float> &, LiveStream::Pass) {
+                                              return both_ty;
+                                          })
+                           .text();
+            expect(out_rep, "thank you thank you",
+                   "finish_with echo guard: preserves legitimate immediate 2-word repeat starting 50 ms after frontier");
+
+            // Also verify overlapping 3-word echo in finish_with() is dropped.
+            const std::vector<Word> three_init{
+                {"we", sr * 10 / 100, sr * 30 / 100, 0.96f, 0.9f},
+                {"want", sr * 30 / 100, sr * 55 / 100, 0.96f, 0.9f},
+                {"this", sr * 55 / 100, sr * 80 / 100, 0.96f, 0.9f},
+            };
+            const std::vector<Word> three_echo_tail{
+                {"we", sr * 60 / 100, sr * 72 / 100, 0.96f, 0.9f},
+                {"want", sr * 72 / 100, sr * 85 / 100, 0.96f, 0.9f},
+                {"this", sr * 85 / 100, sr * 98 / 100, 0.96f, 0.9f},
+                {"now", sr * 98 / 100, sr * 130 / 100, 0.96f, 0.9f},
+            };
+            LiveStream ls_3;
+            std::string out_3, settled_3;
+            std::vector<float> three_commit(sr * 120 / 100, 0.f);
+            for (size_t i = sr * 10 / 100; i < sr * 80 / 100; ++i)
+                three_commit[i] = 0.14f * std::sin(2.0f * 3.1415926f * 440.0f * float(i) / float(sr));
+            auto plan_3 = ls_3.plan_tick(three_commit.data(), sr * 116 / 100, settled_3);
+            out_3 += settled_3;
+            out_3 += ls_3.apply_words(three_commit.data(), sr * 116 / 100, three_init, plan_3.hold_words);
+            plan_3 = ls_3.plan_tick(three_commit.data(), sr * 120 / 100, settled_3);
+            out_3 += settled_3;
+            out_3 += ls_3.apply_words(three_commit.data(), sr * 120 / 100, three_init, plan_3.hold_words);
+            expect(out_3, "we want this", "3-word echo guard setup: committed 'we want this'");
+            std::vector<float> three_finish = three_commit;
+            three_finish.resize(sr * 150 / 100, 0.f);
+            for (size_t i = sr * 98 / 100; i < sr * 130 / 100; ++i)
+                three_finish[i] = 0.14f * std::sin(2.0f * 3.1415926f * 440.0f * float(i) / float(sr));
+            out_3 += ls_3.finish_with(three_finish.data(), three_finish.size(),
+                                      [&](const std::vector<float> &, LiveStream::Pass) {
+                                          return three_echo_tail;
+                                      })
+                         .text();
+            expect(out_3, "we want this now",
+                   "finish_with 3-word echo guard: drops overlapping 3-word echo while keeping 'now'");
+        }
     }
 
     if (failures)

@@ -93,6 +93,9 @@ int dictate_c11_abi_cold_check(void) {
     dictate_load_progress_c prog = {0};
     if (dictate_engine_load_progress(NULL, &prog) != DICTATE_INVALID)
         return 15;
+    dictate_plan_stats_c pstats = {0};
+    if (dictate_inspect_plan("", DICTATE_PRECISION_Q4, NULL, &pstats, err, sizeof(err)) != 30)
+        return 16;
     double prewarm_ms = 99.0;
     if (dictate_prewarm_e5("", DICTATE_PRECISION_Q4, &prewarm_ms, err, sizeof(err)) != 1 || prewarm_ms != 0.0)
         return 9;

@@ -1102,7 +1102,7 @@ OverlappedLoadResult load_chains_overlapped(const CohereResolvedPaths &paths, in
         } catch (...) {
             errors[0] = std::current_exception();
         }
-        if (progress)
+        if (progress && !errors[0])
             progress->emit(LoadPhase::loading_cpu_head);
         dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
         for (const auto &err : errors) {
