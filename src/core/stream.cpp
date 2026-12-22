@@ -825,6 +825,8 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
                 }
                 if (!match)
                     continue;
+                if (k == 1 && covered > 0 && same_word(timed[covered - 1].text, agreement_.committed.back()))
+                    continue;
                 const size_t last_start =
                     agreement_.committed_starts.empty() ? 0 : agreement_.committed_starts.back();
                 const size_t ws = timed[covered].start_sample;
@@ -837,7 +839,9 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
                     ws < frontier && covered + k < timed.size() && we_k == timed[covered + k].start_sample;
                 const bool span_competes = intervals_compete(tail_start, frontier, ws, we_k);
                 const bool close_echo = k >= 2 && (ws < frontier || we_k <= frontier + recover_echo_slack);
-                if (adj_dup || span_competes || close_echo) {
+                const bool seam_echo =
+                    k == 1 && ws <= frontier + anchor_time_slack && we_k <= frontier + anchor_time_slack;
+                if (adj_dup || span_competes || close_echo || seam_echo) {
                     extra_skip = k;
                     break;
                 }

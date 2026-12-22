@@ -107,13 +107,15 @@ struct DecodeSession {
 
     const CohereHotwordTrie *hotwords = nullptr;
     const std::array<int, 6> *prompt_ids = nullptr;
+    LanguageMask active_languages = LanguageMask::all_supported();
     int hw_state = 0;
 
     DecodeSession(const CohereDecoder &d, simd::LaneTeam &t, CohereDecoder::Scratch &s, int vt, int act_f, int plen,
                   int mgen, bool clean, const CohereHotwordTrie *hw = nullptr,
-                  const std::array<int, 6> *pids = nullptr) noexcept
+                  const std::array<int, 6> *pids = nullptr,
+                  LanguageMask active_langs = LanguageMask::all_supported()) noexcept
         : dec(d), team(t), sc(s), valid_t(vt), active_frames(act_f), prompt_len(plen), max_gen(mgen),
-          clean_mode(clean), hotwords(hw), prompt_ids(pids) {}
+          clean_mode(clean), hotwords(hw), prompt_ids(pids), active_languages(active_langs) {}
 
     void reserve_scratch(int pf_cap, int verif_cap, bool reuse_cross_kv = false) {
         // Size scratch deterministically from valid_t (never draft_count) so repeated decode() calls with
@@ -666,7 +668,8 @@ struct DecodeSession {
                  span_len >= prompt_len);
             const bool hit_l0_prompt =
                 can_cache_l0_prompt && sc.has_cached_l0_prompt && sc.cached_l0_prompt_owner == &dec &&
-                sc.cached_l0_prompt_ids == *prompt_ids && sc.l0_prompt_x.size() >= prompt_x_elems &&
+                sc.cached_l0_prompt_ids == *prompt_ids && sc.cached_l0_active_languages == active_languages &&
+                sc.l0_prompt_x.size() >= prompt_x_elems &&
                 sc.l0_prompt_cq.size() >= prompt_cq_elems && sc.l0_prompt_k.size() >= prompt_kv_elems &&
                 sc.l0_prompt_v.size() >= prompt_kv_elems;
 
@@ -807,6 +810,7 @@ struct DecodeSession {
                 std::copy_n(work, prompt_cq_elems, sc.l0_prompt_cq.data());
                 sc.cached_l0_prompt_owner = &dec;
                 sc.cached_l0_prompt_ids = *prompt_ids;
+                sc.cached_l0_active_languages = active_languages;
                 sc.has_cached_l0_prompt = true;
             }
             linear_b64(ly.cross_o, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), post_cnt, work);
@@ -936,6 +940,7 @@ void CohereDecoder::Scratch::trim() noexcept {
     cached_cross_kv_valid_t = 0;
     cached_l0_prompt_owner = nullptr;
     cached_l0_prompt_ids.fill(-1);
+    cached_l0_active_languages = LanguageMask::all_supported();
     has_cached_l0_prompt = false;
     hotword_hits = 0;
     draft_offered = 0;
@@ -974,7 +979,8 @@ simd::LaneTeam *CohereDecoder::mutable_team(size_t lanes) const {
 std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
                                         bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids,
                                         size_t draft_count, size_t active_samples,
-                                        const CohereHotwordTrie *hotwords, uint64_t enc_epoch) const {
+                                        const CohereHotwordTrie *hotwords, uint64_t enc_epoch,
+                                        LanguageMask active_languages) const {
     if (!enc_row || valid_t <= 0)
         return {};
     if (layers.empty() || int(layers.size()) != vocab.dec_layers)
@@ -1038,7 +1044,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         eff_samples > 0 ? int(std::min<size_t>(size_t(valid_t), (eff_samples + frame_samples - 1) / frame_samples))
                         : valid_t;
     DecodeSession session(*this, *team_, sc, valid_t, active_frames, prompt_len, max_gen, clean_mode, hotwords,
-                          &prompt);
+                          &prompt, active_languages);
     session.reserve_scratch(pf_cap, verif_cap, reuse_cross_kv);
     sc.draft_offered = size_t(draft_len);
     sc.cross_kv_reuses = reuse_cross_kv ? 1u : 0u;
@@ -1056,15 +1062,73 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     // 2. Batched causal prompt (+ optional self-speculative draft) prefill & greedy verification.
     const bool will_hit_l0_prompt =
         (session.n_layers >= 2 && prompt_len == 6 && sc.has_cached_l0_prompt && sc.cached_l0_prompt_owner == this &&
-         sc.cached_l0_prompt_ids == prompt && sc.l0_prompt_x.size() >= size_t(prompt_len) * size_t(session.d_dec) &&
+         sc.cached_l0_prompt_ids == prompt && sc.cached_l0_active_languages == active_languages &&
+         sc.l0_prompt_x.size() >= size_t(prompt_len) * size_t(session.d_dec) &&
          sc.l0_prompt_cq.size() >= size_t(prompt_len) * size_t(session.cq_dim) &&
          sc.l0_prompt_k.size() >= size_t(session.kv_heads) * size_t(prompt_len) * size_t(session.hd) &&
          sc.l0_prompt_v.size() >= size_t(session.kv_heads) * size_t(prompt_len) * size_t(session.hd));
+    const bool use_soft_lang = (language == Language::detect && !active_languages.is_unconstrained());
     float *pf_dst = sc.pf_x.data();
-    for (const int tok : prompt) {
+    for (int pi = 0; pi < prompt_len; ++pi) {
+        const int tok = prompt[size_t(pi)];
         sc.history.push_back(tok);
-        if (!will_hit_l0_prompt)
+        if (!will_hit_l0_prompt) {
             lookup_embedding(tok, pf_dst);
+            if (pi == 5 && use_soft_lang) {
+                const size_t d_dec = size_t(session.d_dec);
+                const auto l2_norm_d = [](const float *v, size_t len) noexcept -> double {
+                    double ss = 0.0;
+                    for (size_t j = 0; j < len; ++j)
+                        ss += double(v[j]) * double(v[j]);
+                    return std::sqrt(ss);
+                };
+                const double r_unk = l2_norm_d(pf_dst, d_dec);
+                if (r_unk > 0.0) {
+                    // Reuse unused sc.pf_gu (>= 6 * d_dec floats) for zero-alloc unit-sphere accumulation.
+                    float *accum = sc.pf_gu.data();
+                    float *tmp = sc.pf_gu.data() + d_dec;
+                    std::fill_n(accum, d_dec, 0.f);
+                    size_t matched = 0;
+                    std::string tok_key;
+                    for (size_t li = 0; li < language_codes.size(); ++li) {
+                        const Language lang = Language(li);
+                        if (!active_languages.contains(lang))
+                            continue;
+                        tok_key.assign("<|");
+                        tok_key.append(language_codes[li]);
+                        tok_key.append("|>");
+                        const auto it = vocab.control_ids.find(tok_key);
+                        if (it == vocab.control_ids.end())
+                            continue;
+                        lookup_embedding(it->second, tmp);
+                        const double r_l = l2_norm_d(tmp, d_dec);
+                        if (!(r_l > 0.0))
+                            continue;
+                        const float w = (lang == active_languages.primary) ? 1.6f : 1.0f;
+                        const float inv = static_cast<float>(double(w) / r_l);
+                        for (size_t j = 0; j < d_dec; ++j)
+                            accum[j] += inv * tmp[j];
+                        ++matched;
+                    }
+                    if (matched > 0) {
+                        const double r_c = l2_norm_d(accum, d_dec);
+                        if (r_c > 0.0) {
+                            const float alpha = (matched == 1) ? 0.30f : 0.45f;
+                            const float w_unk = static_cast<float>(double(1.f - alpha) / r_unk);
+                            const float w_c = static_cast<float>(double(alpha) / r_c);
+                            for (size_t j = 0; j < d_dec; ++j)
+                                pf_dst[j] = w_unk * pf_dst[j] + w_c * accum[j];
+                            const double r_b = l2_norm_d(pf_dst, d_dec);
+                            if (r_b > 0.0) {
+                                const float scale = static_cast<float>(r_unk / r_b);
+                                for (size_t j = 0; j < d_dec; ++j)
+                                    pf_dst[j] *= scale;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         pf_dst += session.d_dec;
     }
     for (int d = 0; d < draft_len; ++d, pf_dst += session.d_dec)
@@ -1132,7 +1196,11 @@ void CohereBackend::set_vocab(const std::string &vocab_path) {
 }
 
 void CohereBackend::set_active_languages(LanguageMask mask) {
-    active_languages_ = mask.empty() ? LanguageMask::all_supported() : mask;
+    const LanguageMask resolved = mask.empty() ? LanguageMask::all_supported() : mask;
+    if (resolved != active_languages_) {
+        active_languages_ = resolved;
+        draft_cache_.clear();
+    }
 }
 
 void CohereBackend::trim_idle_scratch() {
@@ -1151,13 +1219,7 @@ size_t CohereBackend::scratch_capacity_bytes() const noexcept {
            draft_cache_.capacity_bytes();
 }
 
-Language CohereBackend::resolve_language(Language language) const noexcept {
-    if (language == Language::detect) {
-        if (const auto single = active_languages_.single_language())
-            return *single;
-    }
-    return language;
-}
+Language CohereBackend::resolve_language(Language language) const noexcept { return language; }
 
 std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples,
                                                       Language language, const int *draft_ids, size_t draft_count,
@@ -1168,7 +1230,8 @@ std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int 
     const auto t_dec0 = Clock::now();
     std::vector<Word> words =
         decoder_.decode(enc_out, valid_t, n_samples, eff_lang, clean_mode_, lanes_, dec_scratch_, draft_ids,
-                        draft_count, active_samples, hotwords_.empty() ? nullptr : &hotwords_, enc_epoch);
+                        draft_count, active_samples, hotwords_.empty() ? nullptr : &hotwords_, enc_epoch,
+                        active_languages_);
     const size_t rep_hits = hotwords_.apply_replacements(words);
     timing_.hotword_hits += dec_scratch_.hotword_hits + rep_hits;
     timing_.draft_offered += dec_scratch_.draft_offered;
@@ -1244,6 +1307,7 @@ std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n
     constexpr size_t kConditionedTailSlack = 960;
     const size_t prefix_same = mel_scratch_.last_prefix_same;
     const bool use_draft = !draft_cache_.token_ids.empty() && draft_cache_.language == eff_lang &&
+                           draft_cache_.active_languages == active_languages_ &&
                            draft_cache_.clean_mode == clean_mode_ && prefix_same >= size_t(2 * hop) &&
                            eff_n + frame_samples >= draft_cache_.prev_samples &&
                            prefix_same + kConditionedTailSlack >= draft_cache_.prev_samples;
@@ -1257,6 +1321,7 @@ std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n
                                   dec_scratch_.gen_ids.begin() + std::ptrdiff_t(keep));
     draft_cache_.prev_samples = eff_n;
     draft_cache_.language = eff_lang;
+    draft_cache_.active_languages = active_languages_;
     draft_cache_.clean_mode = clean_mode_;
 
     if (recover_uncovered_speech(samples, n, eff_n, valid_t, language, words))

@@ -586,6 +586,7 @@ class CohereDecoder {
         int cached_cross_kv_valid_t = 0;
         const CohereDecoder *cached_l0_prompt_owner = nullptr;
         std::array<int, 6> cached_l0_prompt_ids{{-1, -1, -1, -1, -1, -1}};
+        LanguageMask cached_l0_active_languages = LanguageMask::all_supported();
         bool has_cached_l0_prompt = false;
         size_t hotword_hits = 0;         // terminal hotword trie matches in finalized gen_ids
         size_t draft_offered = 0;        // speculative draft tokens offered in batched prefill
@@ -624,7 +625,8 @@ class CohereDecoder {
     std::vector<Word> decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
                              bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids = nullptr,
                              size_t draft_count = 0, size_t active_samples = 0,
-                             const CohereHotwordTrie *hotwords = nullptr, uint64_t enc_epoch = 0) const;
+                             const CohereHotwordTrie *hotwords = nullptr, uint64_t enc_epoch = 0,
+                             LanguageMask active_languages = LanguageMask::all_supported()) const;
 
     // Read-only introspection for verifying RAII worker-team reuse across repeated decodes.
     const simd::LaneTeam *persistent_team() const { return team_.get(); }
@@ -681,6 +683,7 @@ class CohereBackend : public Transcriber {
         std::vector<int> token_ids;
         size_t prev_samples = 0;
         Language language = Language::detect;
+        LanguageMask active_languages = LanguageMask::all_supported();
         bool clean_mode = true;
 
         size_t capacity_bytes() const noexcept { return token_ids.capacity() * sizeof(int); }

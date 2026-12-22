@@ -63,6 +63,7 @@ struct Engine {
     Transcriber &transcriber;
     RecorderPort recorder;
     const Language language;
+    const LanguageMask active_languages;
     std::string vocab_path;
 
   private:
@@ -73,8 +74,10 @@ struct Engine {
     DiagTraceRing<256> diag_trace_;
 
   public:
-    Engine(Transcriber &t, RecorderPort r, Language lang, std::string vocab = {})
-        : transcriber(t), recorder(std::move(r)), language(lang), vocab_path(std::move(vocab)) {}
+    Engine(Transcriber &t, RecorderPort r, Language lang, std::string vocab = {},
+           LanguageMask active_langs = LanguageMask::all_supported())
+        : transcriber(t), recorder(std::move(r)), language(lang), active_languages(active_langs),
+          vocab_path(std::move(vocab)) {}
 
     void record_diag(DiagKind kind, int32_t arg0 = 0, int32_t arg1 = 0, std::string_view tag = {},
                      uint8_t flags = 0) noexcept {
@@ -115,6 +118,7 @@ struct SocketCall {
     uint64_t abort_watermark = 0;
     Kind kind = Kind::start;
     Language lang = Language::detect;
+    LanguageMask active_languages = LanguageMask::all_supported();
     std::string arg;
     std::string reply;
 };
@@ -220,7 +224,8 @@ class EngineActor {
 
     // Reactor-thread-only: submits an async command into the fixed-size pool without blocking.
     // Returns false immediately when all `max_pending_calls` slots are in flight.
-    bool submit(uint64_t request_id, SocketCall::Kind kind, Language lang = Language::detect, std::string arg = {});
+    bool submit(uint64_t request_id, SocketCall::Kind kind, Language lang = Language::detect, std::string arg = {},
+                LanguageMask active_languages = LanguageMask::all_supported());
 
     // Reactor-thread-only: acknowledges ABORT immediately without waiting on inference or consuming a pool slot.
     void request_abort() noexcept {

@@ -278,8 +278,8 @@ void apply_and_validate_config(Args &a, const Spec &spec) {
         a.lang = *a.config.lang;
     }
 
-    if (a.command == Command::stop && !a.lang.empty() && !dictate::parse_language(a.lang))
-        throw Usage("--lang for stop expects auto or a supported ISO 639-1 language code");
+    if (a.command == Command::stop && !a.lang.empty() && !dictate::LanguageMask::parse(a.lang))
+        throw Usage("--lang for stop expects auto or comma-separated supported ISO 639-1 language codes");
     if (!a.lang.empty() && !dictate::LanguageMask::parse(a.lang))
         throw Usage("--lang expects auto or comma-separated supported ISO 639-1 language codes");
 }
@@ -557,9 +557,8 @@ int transcribe(const Args &a) {
         }
     }
     const auto mask = *dictate::LanguageMask::parse(lang);
-    const bool single_or_auto = lang.find(',') == std::string::npos;
-    const bool use_daemon = plain && single_or_auto && !env_override && a.backend_name.empty() &&
-                            a.precision_name.empty() && !a.explicit_model && !a.explicit_vocab;
+    const bool use_daemon = plain && !env_override && a.backend_name.empty() && a.precision_name.empty() &&
+                            !a.explicit_model && !a.explicit_vocab;
     if (use_daemon) {
         if (const auto text = daemon_transcript(a, a.inputs.front(), lang)) {
             print(*text);
@@ -573,7 +572,7 @@ int transcribe(const Args &a) {
     options.output = a.output;
     options.output_dir = a.output_dir;
     options.quiet = a.quiet;
-    options.language = mask.primary_or_detect();
+    options.language = dictate::Language::detect;
     options.active_languages = mask;
     // Before the model is loaded: a mistyped path fails at once.
     const auto jobs = dictate::plan_batch(options);
@@ -585,7 +584,7 @@ int transcribe(const Args &a) {
 }
 int bench(const Args &a) {
     const auto mask = *dictate::LanguageMask::parse(a.lang.empty() ? "auto" : a.lang);
-    const dictate::Language lang = mask.primary_or_detect();
+    const dictate::Language lang = dictate::Language::detect;
     const bool pipelined = (a.bench_mode_name != "serial");
     struct LoadedClip {
         std::vector<float> samples;
@@ -741,7 +740,7 @@ int main(int argc, char **argv) try {
         return doctor(a);
     case Command::serve: {
         const auto mask = *dictate::LanguageMask::parse(a.lang.empty() ? "auto" : a.lang);
-        dictate::serve({a.backend, a.precision, a.model, a.socket, mask.primary_or_detect(), a.hotkeys,
+        dictate::serve({a.backend, a.precision, a.model, a.socket, dictate::Language::detect, a.hotkeys,
                         a.config.max_minutes.value_or(0), a.vocab, mask, a.voice_commands, 30000, a.no_hud});
         return 0;
     }

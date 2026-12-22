@@ -323,7 +323,7 @@ int main(int argc, char **argv) {
                 if (!m)
                     throw std::invalid_argument("unknown language");
                 lang_mask = *m;
-                lang = m->primary_or_detect();
+                lang = Language::detect;
             } else if (arg == "--vocab" && i + 1 < argc) {
                 vocab_path = argv[++i];
             } else if (arg == "--clean") {

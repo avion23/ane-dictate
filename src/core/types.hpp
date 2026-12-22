@@ -215,22 +215,24 @@ constexpr std::optional<Language> parse_language(std::string_view code) noexcept
     return std::nullopt;
 }
 
-// Compact 32-bit bitset over all 14 supported Cohere ISO 639-1 languages.
-// Under `--lang auto` (`all_supported()`), Cohere uses `<|unklang|>` for automatic language detection / code-switching;
-// when a single language is selected, Cohere locks its 6-token prompt to that language.
+// Compact 32-bit bitset over all 14 supported Cohere ISO 639-1 languages, plus optional primary language order prior.
+// Under `--lang auto` (`all_supported()`), Cohere uses `<|unklang|>` directly; when a constrained mask/primary is
+// active, Cohere applies an RMSNorm-invariant soft unit-sphere prior over `<|unklang|>` without hard-locking decode.
 struct LanguageMask {
     uint32_t bits = all_bits;
+    Language primary = Language::detect;
     static constexpr uint32_t all_bits = (uint32_t(1) << language_codes.size()) - 1u;
 
-    static constexpr LanguageMask all_supported() noexcept { return {all_bits}; }
+    static constexpr LanguageMask all_supported() noexcept { return {all_bits, Language::detect}; }
 
     static constexpr LanguageMask from_language(Language lang) noexcept {
         if (lang == Language::detect || size_t(lang) >= language_codes.size())
             return all_supported();
-        return {uint32_t(1) << uint32_t(lang)};
+        return {uint32_t(1) << uint32_t(lang), lang};
     }
 
     constexpr bool empty() const noexcept { return bits == 0; }
+    constexpr bool is_unconstrained() const noexcept { return bits == all_bits && primary == Language::detect; }
 
     constexpr bool contains(Language lang) const noexcept {
         if (lang == Language::detect)
@@ -249,15 +251,21 @@ struct LanguageMask {
         return std::nullopt;
     }
 
+    // Returns the first listed language if non-detect, else the lone bit, else Language::detect.
     constexpr Language primary_or_detect() const noexcept {
+        if (primary != Language::detect)
+            return primary;
         const auto single = single_language();
         return single ? *single : Language::detect;
     }
 
-    constexpr bool operator==(LanguageMask other) const noexcept { return bits == other.bits; }
-    constexpr bool operator!=(LanguageMask other) const noexcept { return bits != other.bits; }
+    constexpr bool operator==(LanguageMask other) const noexcept {
+        return bits == other.bits && primary == other.primary;
+    }
+    constexpr bool operator!=(LanguageMask other) const noexcept { return !(*this == other); }
 
     // Parses "auto" or a comma-separated list of supported codes ("de", "en,de,es,pt,ja", "de_DE,en_US").
+    // Records the first valid non-detect token as `primary`.
     static constexpr std::optional<LanguageMask> parse(std::string_view spec) noexcept {
         spec = trim(spec);
         if (spec.empty())
@@ -265,6 +273,7 @@ struct LanguageMask {
         if (spec == "auto")
             return all_supported();
         uint32_t acc = 0;
+        Language first = Language::detect;
         const bool ok = for_each_comma_token(spec, [&](std::string_view raw) noexcept {
             const std::string_view part = trim(raw);
             if (part.empty())
@@ -272,23 +281,30 @@ struct LanguageMask {
             const auto lang = parse_language(part);
             if (!lang)
                 return false;
+            if (first == Language::detect && *lang != Language::detect)
+                first = *lang;
             acc |= from_language(*lang).bits;
             return true;
         });
-        return (ok && acc != 0) ? std::optional<LanguageMask>(LanguageMask{acc}) : std::nullopt;
+        return (ok && acc != 0) ? std::optional<LanguageMask>(LanguageMask{acc, first}) : std::nullopt;
     }
 
     // Parses spec strictly when valid, or salvages recognized ISO 639-1 subtags from mixed comma-separated FFI inputs.
+    // Records the first valid non-detect token as `primary`.
     static constexpr std::optional<LanguageMask> parse_lenient(std::string_view spec) noexcept {
         if (const auto exact = parse(spec))
             return exact;
         uint32_t acc = 0;
+        Language first = Language::detect;
         (void)for_each_comma_token(spec, [&](std::string_view part) noexcept {
-            if (const auto lang = parse_language(part); lang && *lang != Language::detect)
+            if (const auto lang = parse_language(part); lang && *lang != Language::detect) {
+                if (first == Language::detect)
+                    first = *lang;
                 acc |= from_language(*lang).bits;
+            }
             return true;
         });
-        return acc ? std::optional<LanguageMask>(LanguageMask{acc}) : std::nullopt;
+        return acc ? std::optional<LanguageMask>(LanguageMask{acc, first}) : std::nullopt;
     }
 };
 
@@ -300,5 +316,10 @@ static_assert(parse_precision("q4") == Precision::q4 && !parse_precision("q8").h
 static_assert(parse_language("de_DE") == Language::de && parse_language("auto") == Language::detect);
 static_assert(LanguageMask::parse("en, de")->contains(Language::en) &&
               LanguageMask::parse("en, de")->contains(Language::de));
-static_assert(LanguageMask::parse_lenient("xx,es-419")->single_language() == Language::es);
+static_assert(LanguageMask::parse("es,de,en")->primary == Language::es &&
+              LanguageMask::parse("de,en,es")->primary == Language::de &&
+              *LanguageMask::parse("de,en") != *LanguageMask::parse("en,de") &&
+              LanguageMask::parse("auto")->is_unconstrained());
+static_assert(LanguageMask::parse_lenient("xx,es-419")->single_language() == Language::es &&
+              LanguageMask::parse_lenient("xx,es-419")->primary == Language::es);
 } // namespace dictate

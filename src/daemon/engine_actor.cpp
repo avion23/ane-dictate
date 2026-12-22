@@ -216,12 +216,25 @@ bool EngineActor::record_audio_health(size_t &last_dropped, size_t &last_recover
 }
 
 std::string EngineActor::handle_socket_call(const SocketCall &call) {
+    struct RestoreActiveLanguages {
+        Transcriber &tr;
+        LanguageMask prev;
+        bool active = false;
+        ~RestoreActiveLanguages() {
+            if (active)
+                tr.set_active_languages(prev);
+        }
+    };
     switch (call.kind) {
     case SocketCall::Kind::transcribe: {
         if (engine_.session_state() != SessionState::idle)
             return "ERR busy: recording in progress";
         // Read the WAV on the actor thread so disk I/O never blocks the kqueue reactor.
         const auto samples = read_wav(call.arg);
+        const bool override_langs = call.active_languages != engine_.active_languages;
+        RestoreActiveLanguages restore{engine_.transcriber, engine_.active_languages, override_langs};
+        if (override_langs)
+            engine_.transcriber.set_active_languages(call.active_languages);
         return "OK " + engine_.transcribe(samples, call.lang, "file");
     }
     case SocketCall::Kind::start: {
@@ -256,6 +269,10 @@ std::string EngineActor::handle_socket_call(const SocketCall &call) {
                          double(samples.size()) / sample_rate);
             return "OK";
         }
+        const bool override_langs = call.active_languages != engine_.active_languages;
+        RestoreActiveLanguages restore{engine_.transcriber, engine_.active_languages, override_langs};
+        if (override_langs)
+            engine_.transcriber.set_active_languages(call.active_languages);
         return "OK " + engine_.transcribe(samples, call.lang, "dictation");
     }
     case SocketCall::Kind::reload_vocab: {
@@ -644,7 +661,8 @@ void EngineActor::run() {
     }
 }
 
-bool EngineActor::submit(uint64_t request_id, SocketCall::Kind kind, Language lang, std::string arg) {
+bool EngineActor::submit(uint64_t request_id, SocketCall::Kind kind, Language lang, std::string arg,
+                         LanguageMask active_languages) {
     uint8_t slot_idx = max_pending_calls;
     for (uint8_t i = 0; i < max_pending_calls; ++i) {
         if (!slot_in_use_[i]) {
@@ -660,6 +678,7 @@ bool EngineActor::submit(uint64_t request_id, SocketCall::Kind kind, Language la
     slot.abort_watermark = reactor_abort_seq_;
     slot.kind = kind;
     slot.lang = lang;
+    slot.active_languages = active_languages;
     slot.arg = std::move(arg);
     slot.reply.clear();
     slot_in_use_[slot_idx] = true;

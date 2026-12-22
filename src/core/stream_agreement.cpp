@@ -139,6 +139,38 @@ std::optional<size_t> locate_held(const Words &pending, const Transcript &words,
 }
 
 
+// Skips a single seam echo of `state.committed.back()` at `words[out]` after anchor drift or recovery,
+// without swallowing a genuine adjacent repeat already present in `words` itself.
+// `allow_shifted_echo` is only enabled when anchor matching failed (`loc.score == 0` via `locate_held`) so
+// non-overlapping future repeated words on normal anchored matches (`ws >= frontier`) are never swallowed.
+template <class Transcript>
+size_t skip_committed_tail_echo(const Agreement &state, const Transcript &words, size_t out,
+                                bool allow_shifted_echo = false) {
+    if (out >= words.size() || state.committed.empty() || !same_word(words.text(out), state.committed.back()))
+        return out;
+    if (out > 0 && same_word(words.text(out - 1), state.committed.back()))
+        return out;
+    const size_t last_end = state.committed_ends.empty() ? 0 : state.committed_ends.back();
+    const size_t frontier = std::max(last_end, state.typed_end);
+    const bool has_times = words.timed() && frontier > 0 && words.size() > 0 && words.end(words.size() - 1) > 0 &&
+                           state.committed_ends.size() >= state.committed.size();
+    if (!has_times)
+        return out + 1;
+    const size_t we = words.end(out);
+    if (words.has_starts()) {
+        const size_t last_start = state.committed_starts.empty() ? 0 : state.committed_starts.back();
+        const size_t ws = words.start(out);
+        if (intervals_compete(last_start, frontier, ws, we))
+            return out + 1;
+        if (allow_shifted_echo && ws <= frontier + anchor_time_slack && we <= frontier + anchor_time_slack)
+            return out + 1;
+        return out;
+    }
+    if (allow_shifted_echo && we <= frontier + anchor_time_slack)
+        return out + 1;
+    return out;
+}
+
 // Where typing resumes in `words`, the newest transcript of the window: after the committed words. nullopt when `words` hold neither an established (>= 2 words) committed anchor nor the held
 // words, so nothing places them.
 template <class Transcript> std::optional<size_t> resume_point(const Agreement &state, const Transcript &words) {
@@ -181,10 +213,11 @@ template <class Transcript> std::optional<size_t> resume_point(const Agreement &
             if (!dup_at_frontier && anchored_end > 0 && anchored_end + back_time_slack >= frontier) {
                 const size_t shrunk_frontier =
                     std::min(frontier, std::max(anchored_end, frontier > back_time_slack ? frontier - back_time_slack : 0));
-                return std::max(loc.end, watermark_index(words, shrunk_frontier));
+                return skip_committed_tail_echo(state, words,
+                                                std::max(loc.end, watermark_index(words, shrunk_frontier)));
             }
         }
-        return enforce_frontier(loc.end);
+        return skip_committed_tail_echo(state, words, enforce_frontier(loc.end));
     }
     const auto held = locate_held(state.pending, words, loc.end, has_times ? frontier : 0);
     // Held words at the very start mean the transcript dropped the committed speech altogether: a glitch, and its
@@ -192,7 +225,7 @@ template <class Transcript> std::optional<size_t> resume_point(const Agreement &
     // watermark is clearly future speech and must never be discarded solely by |committed|.
     if (loc.score == 0 && state.committed.size() >= 2) {
         if (held && *held > 0)
-            return enforce_frontier(*held);
+            return skip_committed_tail_echo(state, words, enforce_frontier(*held), /*allow_shifted_echo=*/true);
         if (has_times && words.start(0) > frontier + frontier_slack)
             return enforce_frontier(0);
         return std::nullopt;
@@ -221,16 +254,7 @@ template <class Transcript> std::optional<size_t> resume_point(const Agreement &
         from = covered;
     }
     const size_t res = held ? std::min(from, *held) : from;
-    size_t out = enforce_frontier(res);
-    if (has_times && words.has_starts() && out < words.size() && !state.committed.empty() &&
-        same_word(words.text(out), state.committed.back())) {
-        const size_t last_start = state.committed_starts.empty() ? 0 : state.committed_starts.back();
-        const size_t ws = words.start(out);
-        const size_t we = words.end(out);
-        if (intervals_compete(last_start, frontier, ws, we))
-            ++out;
-    }
-    return out;
+    return skip_committed_tail_echo(state, words, enforce_frontier(res));
 }
 
 

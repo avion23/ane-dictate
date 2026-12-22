@@ -46,13 +46,13 @@ constexpr std::pair<std::string_view, std::string_view> head(std::string_view s)
     return {s.substr(0, space), trim(s.substr(space + 1))};
 }
 
-Language language_or(std::string_view code, Language fallback) {
+LanguageMask language_mask_or(std::string_view code, LanguageMask fallback) {
     if (code.empty())
         return fallback;
-    const auto language = parse_language(code);
-    if (!language)
+    const auto mask = LanguageMask::parse(code);
+    if (!mask)
         throw std::runtime_error("unknown language '" + std::string(code) + "'");
-    return *language;
+    return *mask;
 }
 
 static_assert(head("STOP   de ").first == "STOP" && head("STOP   de ").second == "de" &&
@@ -90,18 +90,18 @@ struct Daemon {
             return std::string("OK");
         }
         if (command == "TRANSCRIBE") {
-            // The path may contain spaces; a trailing word is a language only if it names one.
+            // The path may contain spaces; a trailing word is a language spec only if it parses as one.
             auto path = rest;
-            auto lang = engine.language;
+            auto mask = engine.active_languages;
             if (const auto space = rest.rfind(' '); space != std::string_view::npos) {
-                if (const auto code = parse_language(rest.substr(space + 1))) {
-                    lang = *code;
+                if (const auto parsed = LanguageMask::parse(rest.substr(space + 1))) {
+                    mask = *parsed;
                     path = trim(rest.substr(0, space));
                 }
             }
             if (path.empty() || path[0] != '/')
                 throw std::runtime_error("TRANSCRIBE needs an absolute WAV path");
-            if (!actor.submit(request_id, SocketCall::Kind::transcribe, lang, std::string(path)))
+            if (!actor.submit(request_id, SocketCall::Kind::transcribe, Language::detect, std::string(path), mask))
                 return std::string("ERR busy");
             return std::nullopt;
         }
@@ -111,8 +111,8 @@ struct Daemon {
             return std::nullopt;
         }
         if (command == "STOP") {
-            const Language lang = language_or(rest, engine.language);
-            if (!actor.submit(request_id, SocketCall::Kind::stop, lang))
+            const LanguageMask mask = language_mask_or(rest, engine.active_languages);
+            if (!actor.submit(request_id, SocketCall::Kind::stop, Language::detect, {}, mask))
                 return std::string("ERR busy");
             return std::nullopt;
         }
@@ -218,7 +218,7 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
     Listener listener(options.socket);
     arm_nonblocking_listener(events_fd, listener.fd());
     std::fprintf(stderr, "ane-dictate: serving on %s\n", options.socket.c_str());
-    Engine engine{transcriber, std::move(recorder_port), options.language, options.vocab};
+    Engine engine{transcriber, std::move(recorder_port), options.language, options.vocab, options.active_languages};
     engine.set_accessibility_trusted(live_output.is_trusted());
     engine.record_diag(DiagKind::engine_load, clamp_ms_i32(load_ms), options.precision == Precision::q4 ? 4 : 0,
                        "cohere_coreml");

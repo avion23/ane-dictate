@@ -190,6 +190,21 @@ int main() try {
         check(!dictate::parse_language(removed).has_value(), "reject non-Cohere/unknown lang");
         check(!dictate::LanguageMask::parse(removed).has_value(), "LanguageMask rejects non-Cohere/unknown lang");
     }
+    // Order-preserving primary language prior in LanguageMask.
+    {
+        const auto m_es = dictate::LanguageMask::parse("es,de,en");
+        const auto m_de = dictate::LanguageMask::parse("de,en,es");
+        const auto m_auto = dictate::LanguageMask::parse("auto");
+        check(m_es.has_value() && m_es->primary == dictate::Language::es, "parse es,de,en records primary=es");
+        check(m_de.has_value() && m_de->primary == dictate::Language::de, "parse de,en,es records primary=de");
+        check(m_es->bits == m_de->bits && *m_es != *m_de, "de,en,es != es,de,en despite identical bitset");
+        check(m_auto.has_value() && m_auto->is_unconstrained() && m_auto->primary == dictate::Language::detect,
+              "auto mask is unconstrained");
+        const auto m_lenient = dictate::LanguageMask::parse_lenient("xx,es-419,de");
+        check(m_lenient.has_value() && m_lenient->primary == dictate::Language::es &&
+                  m_lenient->contains(dictate::Language::de),
+              "parse_lenient records first valid non-detect primary");
+    }
     return 0;
 } catch (const std::exception &e) {
     std::fprintf(stderr, "config-test: %s\n", e.what());

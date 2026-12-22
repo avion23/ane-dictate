@@ -3452,6 +3452,110 @@ int main() {
         }
     }
 
+    {
+        // Seam echo suppression after language-drift anchor recovery:
+        // "Però non sfalta un" committed, followed by corrected "Pero nos falta un último empujón" where "un"
+        // shifts slightly past the committed frontier. Must emit "último empujón" without doubling "un".
+        const size_t sr = stream_rate;
+        std::vector<float> audio(sr * 4, 0.f);
+        for (size_t i = sr * 20 / 100; i < sr * 320 / 100; ++i)
+            audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 440.0f * float(i) / float(sr));
+        const std::vector<Word> drifted_es{
+            {"Però", sr * 20 / 100, sr * 55 / 100, 0.96f, 0.90f},
+            {"non", sr * 55 / 100, sr * 85 / 100, 0.96f, 0.90f},
+            {"sfalta", sr * 85 / 100, sr * 125 / 100, 0.96f, 0.90f},
+            {"un", sr * 125 / 100, sr * 145 / 100, 0.96f, 0.90f},
+            {"ultimo", sr * 145 / 100, sr * 185 / 100, 0.70f, 0.20f},
+        };
+        const std::vector<Word> corrected_es{
+            {"Pero", sr * 20 / 100, sr * 55 / 100, 0.96f, 0.90f},
+            {"nos", sr * 55 / 100, sr * 85 / 100, 0.96f, 0.90f},
+            {"falta", sr * 85 / 100, sr * 125 / 100, 0.96f, 0.90f},
+            {"un", sr * 150 / 100, sr * 175 / 100, 0.96f, 0.90f},
+            {"último", sr * 180 / 100, sr * 230 / 100, 0.96f, 0.90f},
+            {"empujón", sr * 230 / 100, sr * 280 / 100, 0.96f, 0.90f},
+        };
+        {
+            // (a) Via recover_anchor() with pending tail after language-drift correction.
+            LiveStream ls;
+            std::string out;
+            out += ls.apply_words(audio.data(), sr * 190 / 100, drifted_es, 1);
+            out += ls.apply_words(audio.data(), sr * 198 / 100, drifted_es, 1);
+            out += ls.apply_words(audio.data(), sr * 206 / 100, drifted_es, 1);
+            expect(out, "Però non sfalta un", "seam echo setup: committed drifted prefix");
+            // 3 unaligned ticks trigger recover_anchor(), followed by steady-state emission.
+            for (int i = 0; i < 4; ++i)
+                out += ls.apply_words(audio.data(), sr * 310 / 100, corrected_es, 1);
+            out += ls.finish_with(audio.data(), sr * 330 / 100,
+                                  [&](const std::vector<float> &, LiveStream::Pass) { return corrected_es; })
+                       .text();
+            expect(out, "Però non sfalta un último empujón",
+                   "seam echo (recover_anchor): shifted 'un' after language-drift correction is not doubled");
+        }
+        {
+            // (b) Via locate_held() early-return path when loc.score == 0 and pending starts with drifted tail "un".
+            Agreement st;
+            st.committed = {"Claro", "non", "sfalta", "un"};
+            st.committed_starts = {sr * 20 / 100, sr * 55 / 100, sr * 85 / 100, sr * 125 / 100};
+            st.committed_ends = {sr * 55 / 100, sr * 85 / 100, sr * 125 / 100, sr * 145 / 100};
+            st.typed_end = sr * 145 / 100;
+            st.typed = true;
+            st.pending = {"un", "último"};
+            st.pending_runs = {1u, 1u};
+            const std::vector<Word> held_shifted{
+                {"Pero", sr * 20 / 100, sr * 55 / 100, 0.96f, 0.90f},
+                {"nos", sr * 55 / 100, sr * 85 / 100, 0.96f, 0.90f},
+                {"falta", sr * 85 / 100, sr * 150 / 100, 0.96f, 0.90f},
+                {"un", sr * 150 / 100, sr * 175 / 100, 0.96f, 0.90f},
+                {"último", sr * 180 / 100, sr * 225 / 100, 0.96f, 0.90f},
+                {"empujón", sr * 225 / 100, sr * 270 / 100, 0.96f, 0.90f},
+            };
+            // Tick 1 hits loc.score == 0 -> locate_held() = 3 ("un"), skipped to 4 ("último"); tick 2 emits " último".
+            std::string emitted = commit(st, held_shifted, 1, 2);
+            emitted += commit(st, held_shifted, 1, 2);
+            expect(emitted, " último",
+                   "seam echo (locate_held): early-return path skips drifted tail echo 'un'");
+        }
+        {
+            // (c) Genuine adjacent repeats ("that that" and "dinero, dinero") must be preserved intact.
+            Agreement en;
+            const std::vector<Word> en_first{
+                {"I", sr * 10 / 100, sr * 25 / 100, 0.96f, 0.90f},
+                {"know", sr * 25 / 100, sr * 55 / 100, 0.96f, 0.90f},
+                {"that", sr * 55 / 100, sr * 80 / 100, 0.96f, 0.90f},
+            };
+            const std::vector<Word> en_both{
+                {"I", sr * 10 / 100, sr * 25 / 100, 0.96f, 0.90f},
+                {"know", sr * 25 / 100, sr * 55 / 100, 0.96f, 0.90f},
+                {"that", sr * 55 / 100, sr * 80 / 100, 0.96f, 0.90f},
+                {"that", sr * 82 / 100, sr * 105 / 100, 0.96f, 0.90f},
+                {"works.", sr * 105 / 100, sr * 140 / 100, 0.96f, 0.90f},
+            };
+            std::string en_out = commit(en, en_first, 0, 2);
+            en_out += commit(en, en_first, 0, 2);
+            en_out += commit(en, en_both, 0, 2);
+            en_out += commit(en, en_both, 0, 2);
+            expect(en_out, "I know that that works.", "genuine adjacent repeat: 'that that' preserved intact");
+
+            Agreement es;
+            const std::vector<Word> es_first{
+                {"solo", sr * 10 / 100, sr * 40 / 100, 0.96f, 0.90f},
+                {"dinero,", sr * 40 / 100, sr * 80 / 100, 0.96f, 0.90f},
+            };
+            const std::vector<Word> es_both{
+                {"solo", sr * 10 / 100, sr * 40 / 100, 0.96f, 0.90f},
+                {"dinero,", sr * 40 / 100, sr * 80 / 100, 0.96f, 0.90f},
+                {"dinero", sr * 82 / 100, sr * 118 / 100, 0.96f, 0.90f},
+                {"real.", sr * 118 / 100, sr * 155 / 100, 0.96f, 0.90f},
+            };
+            std::string es_out = commit(es, es_first, 0, 2);
+            es_out += commit(es, es_first, 0, 2);
+            es_out += commit(es, es_both, 0, 2);
+            es_out += commit(es, es_both, 0, 2);
+            expect(es_out, "solo dinero, dinero real.", "genuine adjacent repeat: 'dinero, dinero' preserved intact");
+        }
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

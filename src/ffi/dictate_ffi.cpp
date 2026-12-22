@@ -1125,7 +1125,7 @@ int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_c
         engine->credited_cursor = static_cast<uint64_t>(engine->audio_ring.write_cursor());
         engine->model->transcriber->set_active_languages(active_mask);
         engine->model->transcriber->set_clean_mode(clean_mode);
-        engine->session_language = active_mask.primary_or_detect();
+        engine->session_language = Language::detect;
         if (engine->begin_stream_binding() == 0u) {
             write_str(err_buf, err_cap, "Stream generation exhausted or producer active.");
             return 10;
@@ -1440,7 +1440,7 @@ int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path
         }
         tr->set_active_languages(active_mask);
         tr->set_clean_mode(clean_mode);
-        const Language eff_lang = active_mask.primary_or_detect();
+        const Language eff_lang = Language::detect;
         const auto samples = read_wav(wav_path);
         const double dur_sec = double(samples.size()) / double(audio::sample_rate);
         const std::string text = (*tr)(samples, eff_lang);

@@ -4812,6 +4812,144 @@ void test_cohere_detail_kernels_direct() {
           "cohere_detail::is_punct_only_slice classifies punctuation slices accurately");
 }
 
+void test_soft_language_prior_and_cache_invalidation() {
+    using namespace dictate::cohere;
+    CohereDecoder dec{};
+    dec.vocab.enc_hidden = 64;
+    dec.vocab.dec_hidden = 64;
+    dec.vocab.dec_layers = 2;
+    dec.vocab.dec_q_heads = 2;
+    dec.vocab.dec_kv_heads = 1;
+    dec.vocab.dec_head_dim = 32;
+    dec.vocab.dec_ffn = 128;
+    dec.vocab.dec_vocab = 24;
+    dec.vocab.eos_id = 3;
+    dec.vocab.nospeech_id = 2;
+    dec.vocab.max_length = 32;
+    dec.vocab.control_ids = {
+        {"<|startoftranscript|>", 1}, {"<|nospeech|>", 2}, {"<|endoftext|>", 3}, {"\u2581", 4},
+        {"<|pnc|>", 5},               {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+        {"<|verbatim|>", 10},         {"<|en|>", 11},      {"<|de|>", 12},
+    };
+    dec.vocab.is_special.assign(24, 0);
+    for (int id : {1, 2, 3, 5, 7, 8, 9, 10, 11, 12})
+        dec.vocab.is_special[size_t(id)] = 1;
+    dec.vocab.decoded_bytes.assign(24, "x");
+    dec.vocab.decoded_bytes[13] = " hi";
+
+    const auto make_sin_m8 = [](size_t rows, size_t cols, float scale, float phase) {
+        std::vector<float> buf(rows * cols);
+        for (size_t i = 0; i < buf.size(); ++i)
+            buf[i] = scale * std::sin(float(i + 1) * 0.053f + phase);
+        return dictate::simd::quantize_matrix(buf.data(), nullptr, rows, cols);
+    };
+
+    dec.lm_head = make_sin_m8(24, 64, 0.02f, 0.3f);
+    dec.special_embeds.ids = {0, 1, 3, 4, 5, 7, 8, 9, 10, 11, 12};
+    dec.special_embeds.vecs.assign(dec.special_embeds.ids.size() * 64, 0.f);
+    for (size_t i = 0; i < 64; ++i) {
+        // Distinct norms: ||unklang|| << ||en||, ||de||, and orthogonal directions so ordering changes position-5.
+        dec.special_embeds.vecs[6 * 64 + i] = (i == 0) ? 0.027f : 0.0f;  // <|unklang|> (id 8)
+        dec.special_embeds.vecs[9 * 64 + i] = (i == 1) ? 0.085f : 0.0f;  // <|en|> (id 11)
+        dec.special_embeds.vecs[10 * 64 + i] = (i == 2) ? 0.085f : 0.0f; // <|de|> (id 12)
+    }
+    dec.final_norm.assign(64, 1.0f);
+    dec.rope_inv_freq.resize(16);
+    for (int j = 0; j < 16; ++j)
+        dec.rope_inv_freq[size_t(j)] = float(1.0 / std::pow(10000.0, double(2 * j) / 32.0));
+    for (int l = 0; l < 2; ++l) {
+        CohereDecoderLayer ly{};
+        ly.self_norm.assign(64, 1.0f);
+        ly.self_qkv = make_sin_m8(size_t((2 + 2 * 1) * 32), 64, 0.015f, float(l) + 0.1f);
+        ly.self_o = make_sin_m8(64, 64, 0.01f, float(l) + 0.2f);
+        ly.self_qn.assign(32, 1.0f);
+        ly.self_kn.assign(32, 1.0f);
+        ly.cross_norm.assign(64, 1.0f);
+        ly.cross_q = make_sin_m8(64, 64, 0.02f, float(l) + 0.3f);
+        ly.cross_kv = make_sin_m8(128, 64, 0.02f, float(l) + 0.4f);
+        ly.cross_o = make_sin_m8(64, 64, 0.01f, float(l) + 0.5f);
+        ly.cross_qn.assign(32, 1.0f);
+        ly.cross_kn.assign(32, 1.0f);
+        ly.ffn_norm.assign(64, 1.0f);
+        ly.ffn_gu = make_sin_m8(256, 64, 0.01f, float(l) + 0.6f);
+        ly.ffn_down = make_sin_m8(64, 128, 0.01f, float(l) + 0.7f);
+        dec.layers.push_back(std::move(ly));
+    }
+
+    constexpr int valid_t = 4;
+    std::vector<float> enc_row(size_t(valid_t) * 64);
+    for (size_t i = 0; i < enc_row.size(); ++i)
+        enc_row[i] = 0.2f * std::sin(float(i + 1) * 0.07f);
+
+    const auto mask_auto = *dictate::LanguageMask::parse("auto");
+    const auto mask_de_en = *dictate::LanguageMask::parse("de,en");
+    const auto mask_en_de = *dictate::LanguageMask::parse("en,de");
+
+    CohereDecoder::Scratch sc_auto{}, sc_de_en{}, sc_en_de_fresh{}, sc_switch{};
+    (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::detect, true, 1,
+                     sc_auto, nullptr, 0, 0, nullptr, 10, mask_auto);
+    (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::detect, true, 1,
+                     sc_de_en, nullptr, 0, 0, nullptr, 10, mask_de_en);
+    (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::detect, true, 1,
+                     sc_en_de_fresh, nullptr, 0, 0, nullptr, 10, mask_en_de);
+
+    // 1. Soft unit-sphere prior modifies position-5 residual relative to unconstrained <|unklang|>.
+    const size_t pos5_off = 5u * 64u;
+    float max_diff_auto_de = 0.f;
+    float max_diff_order = 0.f;
+    for (size_t j = 0; j < 64; ++j) {
+        max_diff_auto_de = std::max(max_diff_auto_de, std::fabs(sc_auto.l0_prompt_x[pos5_off + j] -
+                                                                sc_de_en.l0_prompt_x[pos5_off + j]));
+        max_diff_order = std::max(max_diff_order, std::fabs(sc_de_en.l0_prompt_x[pos5_off + j] -
+                                                            sc_en_de_fresh.l0_prompt_x[pos5_off + j]));
+    }
+    check(max_diff_auto_de > 1e-4f, "soft active-language prior modifies prompt position-5 hidden state");
+    check(max_diff_order > 1e-4f, "primary language order (de,en vs en,de) changes prompt position-5 hidden state");
+
+    // 2. L0 prompt cache invalidates when switching "de,en" -> "en,de" with 0-ULP parity vs fresh scratch.
+    (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::detect, true, 1,
+                     sc_switch, nullptr, 0, 0, nullptr, 11, mask_de_en);
+    check(sc_switch.l0_prompt_reuses == 0 && sc_switch.cached_l0_active_languages == mask_de_en,
+          "initial decode populates L0 prompt cache with de,en mask");
+    (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::detect, true, 1,
+                     sc_switch, nullptr, 0, 0, nullptr, 11, mask_en_de);
+    check(sc_switch.l0_prompt_reuses == 0 && sc_switch.cached_l0_active_languages == mask_en_de &&
+              sc_switch.l0_prompt_x == sc_en_de_fresh.l0_prompt_x &&
+              sc_switch.l0_prompt_cq == sc_en_de_fresh.l0_prompt_cq &&
+              sc_switch.gen_ids == sc_en_de_fresh.gen_ids,
+          "switching de,en -> en,de invalidates L0 prompt cache with 0-ULP parity vs fresh scratch");
+    (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::detect, true, 1,
+                     sc_switch, nullptr, 0, 0, nullptr, 11, mask_en_de);
+    check(sc_switch.l0_prompt_reuses == 1, "repeating identical en,de mask hits L0 prompt cache");
+
+    // 3. CohereBackend::set_active_languages invalidates draft_cache_ when mask/primary changes.
+    struct DraftProbeBackend final : CohereBackend {
+        std::vector<float> dummy_enc;
+        explicit DraftProbeBackend(CohereCpuHead &&head) : CohereBackend(std::move(head)) {}
+        const char *encoder_device() const noexcept override { return "Synthetic"; }
+        int encode_piece(const float *, size_t, const float *&enc_out) override {
+            dummy_enc.assign(4 * 64, 0.f);
+            enc_out = dummy_enc.data();
+            return 4;
+        }
+        void seed_draft() {
+            draft_cache_.token_ids = {13};
+            draft_cache_.prev_samples = 1600;
+            draft_cache_.active_languages = active_languages_;
+        }
+        size_t draft_size() const noexcept { return draft_cache_.token_ids.size(); }
+    };
+    CohereCpuHead probe_head{};
+    probe_head.decoder = std::move(dec);
+    DraftProbeBackend probe(std::move(probe_head));
+    probe.set_active_languages(mask_de_en);
+    probe.seed_draft();
+    probe.set_active_languages(mask_de_en);
+    check(probe.draft_size() == 1, "identical set_active_languages preserves draft_cache_");
+    probe.set_active_languages(mask_en_de);
+    check(probe.draft_size() == 0, "changed active-language primary invalidates draft_cache_");
+}
+
 int main() try {
     test_cohere_detail_kernels_direct();
     dictate::test_support::test_coreml_strided_iosurface_runtime();
@@ -4822,6 +4960,7 @@ int main() try {
     test_decoder_q4_b64_parity();
     test_adaptive_spec_draft_cap_and_fused_q4_cross_kv();
     test_luoke_cross_kv_l0_prompt_receptive_field_and_hybrid_v3();
+    test_soft_language_prior_and_cache_invalidation();
     test_decoder_bounds_rep_cjk_nan_and_validation();
     test_dynamic_row_stealing_gemv_parity();
     test_fp16_cross_kv_parity_and_persistent_team_reuse();
