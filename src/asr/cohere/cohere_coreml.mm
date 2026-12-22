@@ -589,8 +589,9 @@ class CohereCoreML final : public CohereBackend {
 
   public:
     CohereCoreML(const std::string &model_dir, Precision precision, CoreMLBuckets buckets,
-                 const BundleInfo *bundle_info = nullptr)
-        : CohereCoreML(load_cohere_coreml(model_dir, precision, buckets, bundle_info)) {}
+                 const BundleInfo *bundle_info = nullptr, CoreMLLoadProgressFn on_progress = nullptr,
+                 void *progress_ctx = nullptr)
+        : CohereCoreML(load_cohere_coreml(model_dir, precision, buckets, bundle_info, on_progress, progress_ctx)) {}
 
     const char *encoder_device() const override { return "ANE (CoreML)"; }
     bool has_t32_bucket() const noexcept override { return small_.has_value(); }
@@ -624,8 +625,9 @@ std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string
 }
 
 std::unique_ptr<Transcriber> make_coreml_transcriber(const std::string &model_dir, Precision precision,
-                                                     CoreMLBuckets buckets, const BundleInfo *bundle_info) {
-    return std::make_unique<CohereCoreML>(model_dir, precision, buckets, bundle_info);
+                                                     CoreMLBuckets buckets, const BundleInfo *bundle_info,
+                                                     CoreMLLoadProgressFn on_progress, void *progress_ctx) {
+    return std::make_unique<CohereCoreML>(model_dir, precision, buckets, bundle_info, on_progress, progress_ctx);
 }
 
 } // namespace dictate

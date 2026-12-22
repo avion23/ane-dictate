@@ -183,10 +183,10 @@ void sanitize_samples_copy(float *out, const float *src, size_t n) noexcept {
         return;
     const float32x4_t vneg1 = vdupq_n_f32(-1.f), vpos1 = vdupq_n_f32(1.f), vzero = vdupq_n_f32(0.f);
     auto sanitize4 = [&](float32x4_t v) noexcept {
-        // NaN fails self-equality and selects 0; +-Inf clamps to +-1; finite values in [-1, 1] pass bit-exact.
-        const uint32x4_t valid = vceqq_f32(v, v);
+        // NaN and +-Inf both produce non-zero/NaN in (v - v), so select 0; finite values clamp to [-1, 1] bit-exact.
+        const uint32x4_t finite = vceqq_f32(vsubq_f32(v, v), vzero);
         const float32x4_t clamped = vminq_f32(vmaxq_f32(v, vneg1), vpos1);
-        return vbslq_f32(valid, clamped, vzero);
+        return vbslq_f32(finite, clamped, vzero);
     };
     size_t i = 0;
     for (; i + 8 <= n; i += 8) {
@@ -195,11 +195,8 @@ void sanitize_samples_copy(float *out, const float *src, size_t n) noexcept {
     }
     for (; i + 4 <= n; i += 4)
         vst1q_f32(out + i, sanitize4(vld1q_f32(src + i)));
-    constexpr auto clamp_nan_zero = [](float s) constexpr noexcept {
-        return s >= 1.f ? 1.f : (s <= -1.f ? -1.f : (s == s ? s : 0.f));
-    };
     for (; i < n; ++i)
-        out[i] = clamp_nan_zero(src[i]);
+        out[i] = detail::sanitize_unit_f32(src[i]);
 }
 } // namespace
 
@@ -576,49 +573,12 @@ bool trailing_silence(const std::vector<float> &samples, size_t tail_samples) {
     return trailing_silence(samples.data(), samples.size(), tail_samples);
 }
 
-namespace {
-// 2nd-order Butterworth high-pass (Q = 1/sqrt(2)) at 80 Hz for 16 kHz audio, transposed direct form II.
-struct Biquad {
-    double b0, b1, b2, a1, a2;
-};
-constexpr double ct_cos(double x) noexcept {
-    const double x2 = x * x;
-    return 1.0 - x2 * (1.0 / 2.0 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0 - x2 * (1.0 / 40320.0 - x2 / 3628800.0))));
-}
-constexpr double ct_sin(double x) noexcept {
-    const double x2 = x * x;
-    return x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 * (1.0 / 362880.0 - x2 / 39916800.0)))));
-}
-constexpr double ct_sqrt(double v) noexcept {
-    double x = v;
-    for (int i = 0; i < 16; ++i)
-        x = 0.5 * (x + v / x);
-    return x;
-}
-constexpr Biquad make_hpf_80hz() noexcept {
-    constexpr double pi = 3.14159265358979323846;
-    constexpr double w0 = 2.0 * pi * 80.0 / double(sample_rate);
-    constexpr double cos_w0 = ct_cos(w0);
-    constexpr double alpha = ct_sin(w0) / ct_sqrt(2.0);
-    constexpr double inv_a0 = 1.0 / (1.0 + alpha);
-    constexpr double b0 = 0.5 * (1.0 + cos_w0) * inv_a0;
-    return Biquad{b0, -(1.0 + cos_w0) * inv_a0, b0, -2.0 * cos_w0 * inv_a0, (1.0 - alpha) * inv_a0};
-}
-constexpr Biquad hpf_80hz = make_hpf_80hz();
-constexpr double ct_abs(double x) noexcept { return x < 0.0 ? -x : x; }
-// Compile-time proof of 80 Hz Butterworth HPF: exact DC rejection, exact bilinear Nyquist unity gain, and Jury IIR stability.
-static_assert(ct_abs(hpf_80hz.b0 + hpf_80hz.b1 + hpf_80hz.b2) < 1e-15 &&
-              ct_abs((hpf_80hz.b0 - hpf_80hz.b1 + hpf_80hz.b2) / (1.0 - hpf_80hz.a1 + hpf_80hz.a2) - 1.0) < 1e-14 &&
-              ct_abs(hpf_80hz.a2) < 1.0 && (1.0 + hpf_80hz.a1 + hpf_80hz.a2) > 0.0 &&
-              (1.0 - hpf_80hz.a1 + hpf_80hz.a2) > 0.0);
-} // namespace
-
 float HighPassFilter::process(double x) noexcept DICTATE_NONBLOCKING {
     // Sanitize non-finite input before touching filter state so a single NaN/Inf sample from a float capture path
     // cannot poison z1_/z2_ permanently.
     if (!std::isfinite(x))
         x = std::isnan(x) ? 0.0 : (x > 0.0 ? 1.0 : -1.0);
-    const Biquad &c = hpf_80hz;
+    const BiquadCoeffs &c = coeffs_80hz;
     const double y = c.b0 * x + z1_;
     z1_ = c.b1 * x - c.a1 * y + z2_;
     z2_ = c.b2 * x - c.a2 * y;

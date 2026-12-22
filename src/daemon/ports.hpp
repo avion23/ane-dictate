@@ -18,8 +18,22 @@ namespace dictate {
 
 // Lightweight non-owning adapter over Recorder so production runs direct calls while unit tests drive
 // EngineActor / Daemon / ClientReactor deterministically without CoreAudio hardware.
+enum class RecorderOp : uint8_t {
+    start,
+    stop,
+    abort,
+    freeze_slice_from,
+    finish_stop,
+    slice_from,
+    discard_before,
+    peak_milli,
+    dropped_samples,
+    recovery_count,
+    capture_state,
+};
+
 struct RecorderPort {
-    using OpFn = std::function<bool(std::string_view cmd, SampleWindow::Mode mode, size_t arg,
+    using OpFn = std::function<bool(RecorderOp op, SampleWindow::Mode mode, size_t arg,
                                     Recorder::AudioSlice *out_slice, std::vector<float> *out_samples,
                                     size_t *out_count, Recorder::CaptureState *out_state)>;
     using WaitFn = std::function<Recorder::Wake(size_t until_sample, Clock::time_point deadline,
@@ -30,7 +44,7 @@ struct RecorderPort {
     WaitFn wait_fn;
 
   private:
-    bool call_op(std::string_view cmd, SampleWindow::Mode mode = SampleWindow::Mode::unbounded, size_t arg = 0,
+    bool call_op(RecorderOp cmd, SampleWindow::Mode mode = SampleWindow::Mode::unbounded, size_t arg = 0,
                  Recorder::AudioSlice *out_slice = nullptr, std::vector<float> *out_samples = nullptr,
                  size_t *out_count = nullptr, Recorder::CaptureState *out_state = nullptr) const {
         return op ? op(cmd, mode, arg, out_slice, out_samples, out_count, out_state) : true;
@@ -48,7 +62,7 @@ struct RecorderPort {
             real->start(mode);
             return;
         }
-        if (!call_op("start", mode))
+        if (!call_op(RecorderOp::start, mode))
             throw std::runtime_error("test recorder start failed");
     }
 
@@ -56,7 +70,7 @@ struct RecorderPort {
         if (real)
             return real->stop();
         std::vector<float> out;
-        (void)call_op("stop", SampleWindow::Mode::unbounded, 0, nullptr, &out);
+        (void)call_op(RecorderOp::stop, SampleWindow::Mode::unbounded, 0, nullptr, &out);
         return out;
     }
 
@@ -65,14 +79,14 @@ struct RecorderPort {
             real->abort();
             return;
         }
-        (void)call_op("abort");
+        (void)call_op(RecorderOp::abort);
     }
 
     Recorder::AudioSlice freeze_slice_from(size_t from) const {
         if (real)
             return real->freeze_slice_from(from);
         Recorder::AudioSlice slice;
-        (void)call_op("freeze_slice_from", SampleWindow::Mode::unbounded, from, &slice);
+        (void)call_op(RecorderOp::freeze_slice_from, SampleWindow::Mode::unbounded, from, &slice);
         return slice;
     }
 
@@ -81,14 +95,14 @@ struct RecorderPort {
             real->finish_stop();
             return;
         }
-        (void)call_op("finish_stop");
+        (void)call_op(RecorderOp::finish_stop);
     }
 
     Recorder::AudioSlice slice_from(size_t from) const {
         if (real)
             return real->slice_from(from);
         Recorder::AudioSlice slice;
-        (void)call_op("slice_from", SampleWindow::Mode::unbounded, from, &slice);
+        (void)call_op(RecorderOp::slice_from, SampleWindow::Mode::unbounded, from, &slice);
         return slice;
     }
 
@@ -118,7 +132,7 @@ struct RecorderPort {
             real->discard_before(abs_sample);
             return;
         }
-        (void)call_op("discard_before", SampleWindow::Mode::unbounded, abs_sample);
+        (void)call_op(RecorderOp::discard_before, SampleWindow::Mode::unbounded, abs_sample);
     }
 
     Recorder::Wake wait_for(size_t until_sample, Clock::time_point deadline,
@@ -134,7 +148,7 @@ struct RecorderPort {
         if (real)
             return real->peak();
         size_t milli = 0;
-        if (op && call_op("peak_milli", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, &milli))
+        if (op && call_op(RecorderOp::peak_milli, SampleWindow::Mode::unbounded, 0, nullptr, nullptr, &milli))
             return static_cast<float>(milli) / 1000.f;
         return 0.f;
     }
@@ -143,7 +157,7 @@ struct RecorderPort {
         if (real)
             return real->dropped_samples();
         size_t cnt = 0;
-        (void)call_op("dropped_samples", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, &cnt);
+        (void)call_op(RecorderOp::dropped_samples, SampleWindow::Mode::unbounded, 0, nullptr, nullptr, &cnt);
         return cnt;
     }
 
@@ -151,7 +165,7 @@ struct RecorderPort {
         if (real)
             return real->recovery_count();
         size_t cnt = 0;
-        (void)call_op("recovery_count", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, &cnt);
+        (void)call_op(RecorderOp::recovery_count, SampleWindow::Mode::unbounded, 0, nullptr, nullptr, &cnt);
         return cnt;
     }
 
@@ -159,7 +173,7 @@ struct RecorderPort {
         if (real)
             return real->capture_state();
         Recorder::CaptureState st = Recorder::CaptureState::stopped;
-        (void)call_op("capture_state", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, nullptr, &st);
+        (void)call_op(RecorderOp::capture_state, SampleWindow::Mode::unbounded, 0, nullptr, nullptr, nullptr, &st);
         return st;
     }
 };
@@ -169,8 +183,6 @@ struct RecorderPort {
 struct LiveOutputPort {
     std::function<bool()> trusted_fn;
     std::function<void()> prompt_fn;
-    std::function<void(std::string_view)> type_fn;
-    std::function<void(size_t)> erase_fn;
     std::function<TextInjectionMode(size_t, std::string_view)> edit_fn;
 
     bool is_trusted() const { return trusted_fn ? trusted_fn() : accessibility_trusted(); }
@@ -186,13 +198,6 @@ struct LiveOutputPort {
     TextInjectionMode edit(size_t erase_clusters, std::string_view utf8, WakeSignal *modifier_release_wake) const {
         if (edit_fn)
             return edit_fn(erase_clusters, utf8);
-        if (erase_fn || type_fn) {
-            if (erase_clusters > 0 && erase_fn)
-                erase_fn(erase_clusters);
-            if (!utf8.empty() && type_fn)
-                type_fn(utf8);
-            return (erase_clusters > 0 || !utf8.empty()) ? TextInjectionMode::cgevent : TextInjectionMode::none;
-        }
         return edit_text(erase_clusters, utf8, modifier_release_wake);
     }
 };

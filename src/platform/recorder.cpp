@@ -298,12 +298,11 @@ void Recorder::start(SampleWindow::Mode mode) {
     recovery_count_.store(0, std::memory_order_relaxed);
     try {
         open_queue();
+        check(AudioQueueStart(queue_.get(), nullptr), "AudioQueueStart");
         state_.store(CaptureState::running, std::memory_order_seq_cst);
         stopped_wake_.signal();
-        check(AudioQueueStart(queue_.get(), nullptr), "AudioQueueStart");
     } catch (...) {
-        // If open_queue() failed while still in `starting`, tear down directly on this owner thread so close() never
-        // races with or waits on our own `starting` state.
+        // Still in `starting` (close() waits on stopped_wake_), so tear down directly on this owner thread.
         if (state_.load(std::memory_order_acquire) == CaptureState::starting) {
             teardown_queue();
             ring_.discard_all();
@@ -400,29 +399,25 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
             return Wake::interrupted;
         }
 
-        bool transitioned_to_running = false;
         try {
             open_queue();
+            if (state_.load(std::memory_order_seq_cst) != CaptureState::recovering) {
+                teardown_queue();
+                publish_stopped();
+                return Wake::stopped;
+            }
+            check(AudioQueueStart(queue_.get(), nullptr), "AudioQueueStart");
             CaptureState rec = CaptureState::recovering;
             if (!state_.compare_exchange_strong(rec, CaptureState::running, std::memory_order_seq_cst)) {
                 teardown_queue();
                 publish_stopped();
                 return Wake::stopped;
             }
-            transitioned_to_running = true;
-            check(AudioQueueStart(queue_.get(), nullptr), "AudioQueueStart");
             recovery_count_.fetch_add(1, std::memory_order_relaxed);
             std::fprintf(stderr, "ane-dictate: audio input route recovered (%s)\n",
                          format_route_events(reasons).c_str());
             return std::nullopt;
         } catch (const std::exception &e) {
-            // Re-enter recovering if AudioQueueStart failed after transitioning to running. If another thread
-            // already transitioned running -> stopping/frozen, it now owns teardown_queue() and state_.
-            if (transitioned_to_running) {
-                CaptureState cur = CaptureState::running;
-                if (!state_.compare_exchange_strong(cur, CaptureState::recovering, std::memory_order_seq_cst))
-                    return Wake::stopped;
-            }
             teardown_queue();
             if (state_.load(std::memory_order_seq_cst) != CaptureState::recovering) {
                 publish_stopped();

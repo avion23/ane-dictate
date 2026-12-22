@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <malloc/malloc.h>
 #if TARGET_OS_IPHONE
+#include <os/log.h>
 #include <os/proc.h>
 #include <unordered_set>
 #endif
@@ -101,50 +102,88 @@ struct OverlappedLoadResult {
     double overlap_ms = 0.0;
 };
 
-bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBucketChain &chain,
-                            const char *function_name = nullptr, bool known_warm_cache = false,
-                            bool allow_self_heal = true, bool *out_purged_e5 = nullptr,
-                            std::vector<double> *out_stage_ms = nullptr, double *out_rdadvise_ms = nullptr
+struct LoadProgressReporter {
+    CoreMLLoadProgressFn fn = nullptr;
+    void *ctx = nullptr;
+    std::atomic<uint32_t> completed{0};
+    std::atomic<uint32_t> warm{0};
+    uint32_t total = 0;
+
+    void emit(LoadPhase phase) noexcept {
+        if (!fn)
+            return;
+        fn(completed.load(std::memory_order_relaxed), total, warm.load(std::memory_order_relaxed), phase, ctx);
+    }
+
+    void reset_chain(uint32_t base_completed, uint32_t base_warm, LoadPhase phase) noexcept {
+        completed.store(base_completed, std::memory_order_relaxed);
+        warm.store(base_warm, std::memory_order_relaxed);
+        emit(phase);
+    }
+
+    void stage_finished(bool was_warm) noexcept {
+        completed.fetch_add(1u, std::memory_order_relaxed);
+        if (was_warm)
+            warm.fetch_add(1u, std::memory_order_relaxed);
+        emit(LoadPhase::compiling_stage);
+    }
+};
+
+struct StageLoadOptions {
+    const char *function_name = nullptr;
+    bool known_warm_cache = false;
+    bool allow_self_heal = true;
+    bool *out_purged_e5 = nullptr;
+    std::vector<double> *out_stage_ms = nullptr;
+    double *out_rdadvise_ms = nullptr;
+    LoadProgressReporter *progress = nullptr;
 #if TARGET_OS_IPHONE
-                            ,
-                            const IosE5Env *ios_env = nullptr,
-                            const size_t *prechecked_e5_bundles = nullptr,
-                            void (*before_last_stage)(void *) = nullptr,
-                            void *before_last_ctx = nullptr,
-                            bool *out_needs_vault_snapshot = nullptr
+    const IosE5Env *ios_env = nullptr;
+    const size_t *prechecked_e5_bundles = nullptr;
+    void (*before_last_stage)(void *) = nullptr;
+    void *before_last_ctx = nullptr;
+    bool *out_needs_vault_snapshot = nullptr;
 #endif
-) {
+};
+
+bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBucketChain &chain,
+                            const StageLoadOptions &opts = {}) {
     const size_t k_cnt = stage_paths.size();
     bool did_cold_compile = false;
+    const uint32_t base_completed = opts.progress ? opts.progress->completed.load(std::memory_order_relaxed) : 0u;
+    const uint32_t base_warm = opts.progress ? opts.progress->warm.load(std::memory_order_relaxed) : 0u;
 #if TARGET_OS_IPHONE
-    bool fast_warm = known_warm_cache;
+    bool fast_warm = opts.known_warm_cache;
 #else
-    (void)known_warm_cache;
+    (void)opts.known_warm_cache;
 #endif
     bool self_healed_once = false;
     double rdadvise_ms = 0.0;
-    if (out_stage_ms)
-        out_stage_ms->assign(k_cnt, 0.0);
+    if (opts.out_stage_ms)
+        opts.out_stage_ms->assign(k_cnt, 0.0);
 #if TARGET_OS_IPHONE
     bool fired_before_last = false;
-    const std::string os_ver = ios_env ? ios_env->os_ver : os_build_version();
-    const fs::path vault_root = ios_env ? ios_env->vault_root : ensure_e5_vault_root_dir();
+    const std::string os_ver = opts.ios_env ? opts.ios_env->os_ver : os_build_version();
+    const fs::path vault_root = opts.ios_env ? opts.ios_env->vault_root : ensure_e5_vault_root_dir();
 #if !TARGET_OS_SIMULATOR
     size_t initial_e5 =
-        fast_warm ? k_cnt : (prechecked_e5_bundles ? *prechecked_e5_bundles : count_compiled_e5_bundles(os_ver));
+        fast_warm ? k_cnt
+                  : (opts.prechecked_e5_bundles ? *opts.prechecked_e5_bundles : count_compiled_e5_bundles(os_ver));
     uint64_t initial_fp = darwin_phys_footprint_bytes();
     bool any_stage_fp_jump = false;
 #else
-    (void)prechecked_e5_bundles;
+    (void)opts.prechecked_e5_bundles;
 #endif
 #endif
     // Synchronous F_RDADVISE across 1.17 GB weight.bin stalls cold iOS loads by ~1.02 s with zero macOS gain
     // because ANECompilerService mmaps weight.bin directly under its global serial queue.
+    if (opts.progress)
+        opts.progress->emit(LoadPhase::compiling_stage);
     for (size_t k = 0; k < k_cnt;) {
 #if TARGET_OS_IPHONE
-        if (before_last_stage && !fired_before_last && k + 1 == k_cnt) {
+        if (opts.before_last_stage && !fired_before_last && k + 1 == k_cnt) {
             fired_before_last = true;
-            before_last_stage(before_last_ctx);
+            opts.before_last_stage(opts.before_last_ctx);
         }
 #if !TARGET_OS_SIMULATOR
         const uint64_t stage_before_fp = darwin_phys_footprint_bytes();
@@ -155,7 +194,7 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
         try {
             @autoreleasepool {
                 const auto t0 = Clock::now();
-                loaded_stage_model = coreml::load_model(stage_paths[k], kTag, function_name);
+                loaded_stage_model = coreml::load_model(stage_paths[k], kTag, opts.function_name);
                 stage_ms = ms_since(t0);
             }
         } catch (const std::exception &e) {
@@ -163,7 +202,7 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
                 chain.stages.assign(k_cnt, CohereStageUnit{});
                 chain.any_attn_mask = false;
             }
-            if (!begin_cold_retry_after_stage_failure(stage_paths, e.what(), allow_self_heal, self_healed_once
+            if (!begin_cold_retry_after_stage_failure(stage_paths, e.what(), opts.allow_self_heal, self_healed_once
 #if TARGET_OS_IPHONE
                                                       ,
                                                       os_ver, vault_root
@@ -171,10 +210,10 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
                                                       ))
                 throw;
             self_healed_once = true;
-            if (out_purged_e5)
-                *out_purged_e5 = true;
-            if (out_stage_ms)
-                out_stage_ms->assign(k_cnt, 0.0);
+            if (opts.out_purged_e5)
+                *opts.out_purged_e5 = true;
+            if (opts.out_stage_ms)
+                opts.out_stage_ms->assign(k_cnt, 0.0);
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
             initial_e5 = 0;
             initial_fp = darwin_phys_footprint_bytes();
@@ -184,6 +223,8 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
 #if TARGET_OS_IPHONE
             fast_warm = false;
 #endif
+            if (opts.progress)
+                opts.progress->reset_chain(base_completed, base_warm, LoadPhase::compiling_stage);
             k = 0;
             continue;
         }
@@ -191,15 +232,18 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
             chain.stages[k] = make_stage_unit(loaded_stage_model, chain, k);
             loaded_stage_model = nil;
         }
-        if (out_stage_ms && k < out_stage_ms->size())
-            (*out_stage_ms)[k] = stage_ms;
-        if (stage_ms >= kColdCompileThresholdMs) {
+        if (opts.out_stage_ms && k < opts.out_stage_ms->size())
+            (*opts.out_stage_ms)[k] = stage_ms;
+        const bool was_warm = stage_ms < kColdCompileThresholdMs;
+        if (!was_warm) {
             did_cold_compile = true;
 #if TARGET_OS_IPHONE
             fast_warm = false;
 #endif
             malloc_zone_pressure_relief(nullptr, 0);
         }
+        if (opts.progress)
+            opts.progress->stage_finished(was_warm);
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
         const uint64_t stage_loaded_fp = darwin_phys_footprint_bytes();
         if (stage_before_fp > 0 && stage_loaded_fp > stage_before_fp + e5rt::kCpuFallbackFootprintDeltaBytes)
@@ -207,8 +251,8 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
 #endif
         ++k;
     }
-    if (out_rdadvise_ms)
-        *out_rdadvise_ms = rdadvise_ms;
+    if (opts.out_rdadvise_ms)
+        *opts.out_rdadvise_ms = rdadvise_ms;
 #if TARGET_OS_IPHONE
 #if !TARGET_OS_SIMULATOR
     if (!fast_warm) {
@@ -225,8 +269,8 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
         }
     }
 #endif
-    if (out_needs_vault_snapshot)
-        *out_needs_vault_snapshot = (!fast_warm || did_cold_compile);
+    if (opts.out_needs_vault_snapshot)
+        *opts.out_needs_vault_snapshot = (!fast_warm || did_cold_compile);
 #endif
     if (did_cold_compile)
         malloc_zone_pressure_relief(nullptr, 0);
@@ -236,7 +280,7 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
 CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, int cap, int enc_hidden,
                                     bool allow_parallel_stages = true, const char *function_name = nullptr,
                                     size_t min_coherent_entries = 0, std::vector<double> *out_stage_ms = nullptr,
-                                    double *out_rdadvise_ms = nullptr
+                                    double *out_rdadvise_ms = nullptr, LoadProgressReporter *progress = nullptr
 #if TARGET_OS_IPHONE
                                     ,
                                     const IosE5Env *ios_env = nullptr,
@@ -293,20 +337,32 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
         deferred_backing_alloc = true;
     }
     bool seq_purged_e5 = false;
+    const uint32_t chain_base_completed = progress ? progress->completed.load(std::memory_order_relaxed) : 0u;
+    const uint32_t chain_base_warm = progress ? progress->warm.load(std::memory_order_relaxed) : 0u;
     if (k_cnt == 1 || max_parallel_stages <= 1) {
-        (void)load_stages_sequential(stage_paths, chain, function_name, e5_warm, /*allow_self_heal=*/true,
-                                     &seq_purged_e5, out_stage_ms, out_rdadvise_ms
+        StageLoadOptions seq_opts{};
+        seq_opts.function_name = function_name;
+        seq_opts.known_warm_cache = e5_warm;
+        seq_opts.allow_self_heal = true;
+        seq_opts.out_purged_e5 = &seq_purged_e5;
+        seq_opts.out_stage_ms = out_stage_ms;
+        seq_opts.out_rdadvise_ms = out_rdadvise_ms;
+        seq_opts.progress = progress;
 #if TARGET_OS_IPHONE
-                                     ,
-                                     &local_env, &e5_counts.e5_bundles, before_last_stage, before_last_ctx,
-                                     &needs_vault_snapshot
+        seq_opts.ios_env = &local_env;
+        seq_opts.prechecked_e5_bundles = &e5_counts.e5_bundles;
+        seq_opts.before_last_stage = before_last_stage;
+        seq_opts.before_last_ctx = before_last_ctx;
+        seq_opts.out_needs_vault_snapshot = &needs_vault_snapshot;
 #endif
-        );
+        (void)load_stages_sequential(stage_paths, chain, seq_opts);
 #if TARGET_OS_IPHONE
         if (seq_purged_e5)
             had_stamp = false;
 #endif
     } else {
+        if (progress)
+            progress->emit(LoadPhase::compiling_stage);
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
         const uint64_t before_par_fp = darwin_phys_footprint_bytes();
 #endif
@@ -331,6 +387,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
             size_t count;
             double cold_threshold_ms;
             const char *fn_name;
+            LoadProgressReporter *progress;
         } ctx{&stage_paths,
               loaded_models.data(),
               out_stage_ms ? out_stage_ms->data() : nullptr,
@@ -340,7 +397,8 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
               &did_cold_compile,
               k_cnt,
               kColdCompileThresholdMs,
-              function_name};
+              function_name,
+              progress};
 
         // Longest-Processing-Time-First (LPT) dispatch: slot 0 allocates IOSurface backings in parallel with s2..s0 loads.
         CohereBucketChain *chain_ptr = deferred_backing_alloc ? &chain : nullptr;
@@ -373,8 +431,11 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
                                          const double dt = ms_since(t0);
                                          if (c.stage_ms)
                                              c.stage_ms[k] = dt;
-                                         if (dt >= c.cold_threshold_ms)
+                                         const bool was_warm = dt < c.cold_threshold_ms;
+                                         if (!was_warm)
                                              c.did_cold->store(true, std::memory_order_relaxed);
+                                         if (c.progress)
+                                             c.progress->stage_finished(was_warm);
                                      } catch (...) {
                                          c.errors[k] = std::current_exception();
                                          c.failed->store(true, std::memory_order_relaxed);
@@ -415,16 +476,23 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
 #endif
                                                       ))
                 std::rethrow_exception(first_err);
+            if (progress)
+                progress->reset_chain(chain_base_completed, chain_base_warm, LoadPhase::compiling_stage);
+            StageLoadOptions retry_opts{};
+            retry_opts.function_name = function_name;
+            retry_opts.known_warm_cache = false;
+            retry_opts.allow_self_heal = false;
+            retry_opts.out_stage_ms = out_stage_ms;
+            retry_opts.out_rdadvise_ms = out_rdadvise_ms;
+            retry_opts.progress = progress;
 #if TARGET_OS_IPHONE
             had_stamp = false;
             const size_t zero_e5 = 0;
-            (void)load_stages_sequential(stage_paths, chain, function_name, /*known_warm_cache=*/false,
-                                         /*allow_self_heal=*/false, nullptr, out_stage_ms, out_rdadvise_ms, &local_env,
-                                         &zero_e5, nullptr, nullptr, &needs_vault_snapshot);
-#else
-            (void)load_stages_sequential(stage_paths, chain, function_name, /*known_warm_cache=*/false,
-                                         /*allow_self_heal=*/false, nullptr, out_stage_ms, out_rdadvise_ms);
+            retry_opts.ios_env = &local_env;
+            retry_opts.prechecked_e5_bundles = &zero_e5;
+            retry_opts.out_needs_vault_snapshot = &needs_vault_snapshot;
 #endif
+            (void)load_stages_sequential(stage_paths, chain, retry_opts);
         } else {
             for (size_t k = 0; k < k_cnt; ++k) {
                 chain.stages[k] = make_stage_unit(loaded_models[k], chain, k);
@@ -444,9 +512,9 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
                 (before_par_fp > 0 && after_par_fp > before_par_fp + e5rt::kCpuFallbackFootprintDeltaBytes);
             if (e5rt::did_chain_fall_back_to_cpu(e5_counts.e5_bundles, after_par_e5, k_cnt, before_par_fp, after_par_fp,
                                                  par_fp_jump)) {
-                std::fprintf(stderr,
+                os_log_error(OS_LOG_DEFAULT,
                              "ane-dictate: cohere-coreml parallel warm load hit CPU fallback (e5 %zu->%zu); retrying "
-                             "sequentially\n",
+                             "sequentially",
                              e5_counts.e5_bundles, after_par_e5);
                 {
                     std::error_code rm_ec;
@@ -464,9 +532,18 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
                 sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/false, local_env.os_ver, local_env.vault_root);
                 alloc_chain_backing(chain);
                 chain.stages.resize(k_cnt);
-                (void)load_stages_sequential(stage_paths, chain, function_name, /*known_warm_cache=*/false,
-                                             /*allow_self_heal=*/false, nullptr, out_stage_ms, out_rdadvise_ms,
-                                             &local_env, nullptr, nullptr, nullptr, &needs_vault_snapshot);
+                if (progress)
+                    progress->reset_chain(chain_base_completed, chain_base_warm, LoadPhase::compiling_stage);
+                StageLoadOptions fallback_opts{};
+                fallback_opts.function_name = function_name;
+                fallback_opts.known_warm_cache = false;
+                fallback_opts.allow_self_heal = false;
+                fallback_opts.out_stage_ms = out_stage_ms;
+                fallback_opts.out_rdadvise_ms = out_rdadvise_ms;
+                fallback_opts.progress = progress;
+                fallback_opts.ios_env = &local_env;
+                fallback_opts.out_needs_vault_snapshot = &needs_vault_snapshot;
+                (void)load_stages_sequential(stage_paths, chain, fallback_opts);
             }
 #endif
 #endif
@@ -907,7 +984,7 @@ OverlappedLoadResult load_chains_overlapped(const CohereResolvedPaths &paths, in
                                             std::optional<CohereVocab> &preloaded_voc, bool prewarm_team,
                                             bool allow_parallel_large, bool load_small_now,
                                             HeadOverlapMode head_mode, const char *fn_large, const char *fn_small,
-                                            size_t min_e5_entries
+                                            size_t min_e5_entries, LoadProgressReporter *progress
 #if TARGET_OS_IPHONE
                                             ,
                                             const IosE5Env &ios_env, const PrecheckedIosE5State &prechecked_large,
@@ -937,10 +1014,11 @@ OverlappedLoadResult load_chains_overlapped(const CohereResolvedPaths &paths, in
         small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, /*allow_parallel_warm=*/false, fn_small,
                                   paths.t32_stages.size(),
 #if TARGET_OS_IPHONE
-                                  record_t32_stages ? &t32_ms : nullptr, &small_ra_ms, &ios_env, prechecked_small,
-                                  nullptr, nullptr, /*defer_async_vault_snapshot=*/true, out_need_small_snap
+                                  record_t32_stages ? &t32_ms : nullptr, &small_ra_ms, progress, &ios_env,
+                                  prechecked_small, nullptr, nullptr, /*defer_async_vault_snapshot=*/true,
+                                  out_need_small_snap
 #else
-                                  nullptr, &small_ra_ms
+                                  nullptr, &small_ra_ms, progress
 #endif
         );
         rdadvise_ms += small_ra_ms;
@@ -955,7 +1033,7 @@ OverlappedLoadResult load_chains_overlapped(const CohereResolvedPaths &paths, in
     if (head_mode == HeadOverlapMode::none) {
         const auto t_l0 = Clock::now();
         large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, allow_parallel_large, fn_large,
-                                  min_e5_entries, &t112_ms, &rdadvise_ms
+                                  min_e5_entries, &t112_ms, &rdadvise_ms, progress
 #if TARGET_OS_IPHONE
                                   ,
                                   &ios_env, &prechecked_large, nullptr, nullptr, /*defer_async_vault_snapshot=*/true,
@@ -974,6 +1052,8 @@ OverlappedLoadResult load_chains_overlapped(const CohereResolvedPaths &paths, in
                                               prechecked_large.stamp_fp);
 #endif
         malloc_zone_pressure_relief(nullptr, 0);
+        if (progress)
+            progress->emit(LoadPhase::loading_cpu_head);
         const auto t_h0 = Clock::now();
         CohereVocab voc = preloaded_voc ? std::move(*preloaded_voc) : load_cohere_vocab(paths.vocab_path.string());
         head_opt = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc), prewarm_team);
@@ -1002,7 +1082,7 @@ OverlappedLoadResult load_chains_overlapped(const CohereResolvedPaths &paths, in
         try {
             const auto t_l0 = Clock::now();
             large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, allow_parallel_large, fn_large,
-                                      min_e5_entries, &t112_ms, &rdadvise_ms
+                                      min_e5_entries, &t112_ms, &rdadvise_ms, progress
 #if TARGET_OS_IPHONE
                                       ,
                                       &ios_env, &prechecked_large,
@@ -1022,6 +1102,8 @@ OverlappedLoadResult load_chains_overlapped(const CohereResolvedPaths &paths, in
         } catch (...) {
             errors[0] = std::current_exception();
         }
+        if (progress)
+            progress->emit(LoadPhase::loading_cpu_head);
         dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
         for (const auto &err : errors) {
             if (err)
@@ -1057,8 +1139,11 @@ OverlappedLoadResult load_chains_overlapped(const CohereResolvedPaths &paths, in
 } // namespace
 
 LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision precision, CoreMLBuckets buckets,
-                                      const BundleInfo *bundle_info) {
+                                      const BundleInfo *bundle_info, CoreMLLoadProgressFn on_progress,
+                                      void *progress_ctx) {
     @autoreleasepool {
+        LoadProgressReporter progress{on_progress, progress_ctx, 0, 0, 0};
+        progress.emit(LoadPhase::checking_cache);
         const CohereResolvedPaths paths = resolve_cohere_paths(model_dir, precision, buckets, bundle_info);
         std::optional<CohereVocab> preloaded_voc;
         int enc_hidden = 0;
@@ -1084,6 +1169,8 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         const char *const fn_large = paths.multifunction ? "t112" : nullptr;
         const char *const fn_small = paths.multifunction ? "t32" : nullptr;
         const size_t min_e5_entries = paths.t112_stages.size();
+        progress.total =
+            static_cast<uint32_t>(paths.t112_stages.size() + (load_small ? paths.t32_stages.size() : 0u));
 
 #if TARGET_OS_IPHONE
         const auto t_load_all0 = Clock::now();
@@ -1141,6 +1228,7 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
                 } else {
                     load_small_now = false;
                     t32_skipped_cold = true;
+                    progress.total = static_cast<uint32_t>(paths.t112_stages.size());
                 }
             }
             const bool overlap_head = e5rt::should_overlap_head_on_cold_final_stage(
@@ -1151,8 +1239,9 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             const char *const cold_mode = parallel_cold ? "parallel_cold" : "serial";
             OverlappedLoadResult loaded = load_chains_overlapped(
                 paths, enc_hidden, preloaded_voc, prewarm_team, /*allow_parallel_large=*/parallel_cold, load_small_now,
-                head_mode, fn_large, fn_small, min_e5_entries, ios_env, prechecked_large,
+                head_mode, fn_large, fn_small, min_e5_entries, &progress, ios_env, prechecked_large,
                 prechecked_small ? &*prechecked_small : nullptr, /*record_t32_stages=*/true);
+            progress.emit(LoadPhase::ready);
             const double total_ms = ms_since(t_load_all0);
             const double s0 = loaded.t112_ms.size() > 0 ? loaded.t112_ms[0] : -1.0;
             const double s1 = loaded.t112_ms.size() > 1 ? loaded.t112_ms[1] : -1.0;
@@ -1192,8 +1281,9 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         const bool allow_parallel_stages = high_headroom && parallel_warm;
         OverlappedLoadResult loaded = load_chains_overlapped(
             paths, enc_hidden, preloaded_voc, prewarm_team, allow_parallel_stages, load_small,
-            HeadOverlapMode::immediate, fn_large, fn_small, min_e5_entries, ios_env, prechecked_large, nullptr,
-            /*record_t32_stages=*/false);
+            HeadOverlapMode::immediate, fn_large, fn_small, min_e5_entries, &progress, ios_env, prechecked_large,
+            nullptr, /*record_t32_stages=*/false);
+        progress.emit(LoadPhase::ready);
         const double total_ms = ms_since(t_load_all0);
         const double avail_mb = double(avail_bytes) / double(1ULL << 20);
 #if !TARGET_OS_SIMULATOR
@@ -1231,7 +1321,8 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         reap_dead_compiler_tmp_bundles(macos_app_e5_bundle_cache_root_dir(), macos_app_e5_bundle_cache_os_dir());
         OverlappedLoadResult loaded = load_chains_overlapped(
             paths, enc_hidden, preloaded_voc, /*prewarm_team=*/true, /*allow_parallel_large=*/true, load_small,
-            HeadOverlapMode::immediate, fn_large, fn_small, min_e5_entries);
+            HeadOverlapMode::immediate, fn_large, fn_small, min_e5_entries, &progress);
+        progress.emit(LoadPhase::ready);
         bool any_cold_stage = false;
         for (const double sm : loaded.t112_ms) {
             if (sm >= kColdCompileThresholdMs)

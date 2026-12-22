@@ -43,7 +43,7 @@ namespace dictate::detail {
 void serve_for_test(
     Transcriber &transcriber, const ServeOptions &options, std::shared_ptr<WakeSignal> wake,
     const std::function<void(int kq_fd, uintptr_t shutdown_ident)> &on_ready, std::function<void()> on_empty_pop,
-    std::function<bool(std::string_view cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *out_slice,
+    std::function<bool(RecorderOp cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *out_slice,
                        std::vector<float> *out_samples, size_t *out_count, Recorder::CaptureState *out_state)>
         on_recorder_op,
     std::function<Recorder::Wake(size_t until_sample, Clock::time_point deadline,
@@ -54,7 +54,7 @@ void serve_for_test_live(
     Transcriber &transcriber, const ServeOptions &options, std::shared_ptr<WakeSignal> wake,
     const std::function<void(int kq_fd, uintptr_t shutdown_ident)> &on_ready,
     const std::function<void(std::function<void(bool cancel)>)> &on_live_control,
-    std::function<bool(std::string_view cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *out_slice,
+    std::function<bool(RecorderOp cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *out_slice,
                        std::vector<float> *out_samples, size_t *out_count, Recorder::CaptureState *out_state)>
         on_recorder_op,
     std::function<Recorder::Wake(size_t until_sample, Clock::time_point deadline,
@@ -432,9 +432,10 @@ int main() {
                 }
             }
 
-            bool on_op(std::string_view cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *out_slice,
+            bool on_op(RecorderOp cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *out_slice,
                        std::vector<float> *out_samples, size_t *out_count, Recorder::CaptureState *out_state) {
-                if (cmd == "start") {
+                switch (cmd) {
+                case RecorderOp::start:
                     if (state.load(std::memory_order_acquire) != Recorder::CaptureState::stopped)
                         return false;
                     ring.discard_all();
@@ -443,8 +444,7 @@ int main() {
                     state.store(Recorder::CaptureState::running, std::memory_order_release);
                     start_count.fetch_add(1, std::memory_order_relaxed);
                     return true;
-                }
-                if (cmd == "stop") {
+                case RecorderOp::stop:
                     if (state.load(std::memory_order_acquire) != Recorder::CaptureState::running)
                         return false;
                     (void)ring.drain(samples);
@@ -454,8 +454,7 @@ int main() {
                     state.store(Recorder::CaptureState::stopped, std::memory_order_release);
                     stop_count.fetch_add(1, std::memory_order_relaxed);
                     return true;
-                }
-                if (cmd == "abort") {
+                case RecorderOp::abort:
                     if (hold_abort.exchange(false, std::memory_order_acq_rel)) {
                         abort_entered.signal();
                         (void)abort_release.wait_until(Clock::now() + std::chrono::seconds(2));
@@ -466,22 +465,23 @@ int main() {
                     abort_count.fetch_add(1, std::memory_order_relaxed);
                     wake->signal();
                     return true;
-                }
-                if (cmd == "slice_from") {
+                case RecorderOp::slice_from:
                     (void)ring.drain(samples);
                     *out_slice = {samples.snapshot(arg), std::max(arg, samples.base()), samples.end()};
                     return true;
-                }
-                if (cmd == "dropped_samples") {
+                case RecorderOp::dropped_samples:
                     *out_count = ring.dropped();
                     return true;
-                }
-                if (cmd == "recovery_count") {
+                case RecorderOp::recovery_count:
                     *out_count = 0;
                     return true;
-                }
-                if (cmd == "capture_state") {
+                case RecorderOp::capture_state:
                     *out_state = state.load(std::memory_order_acquire);
+                    return true;
+                case RecorderOp::freeze_slice_from:
+                case RecorderOp::finish_stop:
+                case RecorderOp::discard_before:
+                case RecorderOp::peak_milli:
                     return true;
                 }
                 return true;
@@ -560,7 +560,7 @@ int main() {
                         }
                     }
                 },
-                [&](std::string_view cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *sl,
+                [&](RecorderOp cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *sl,
                     std::vector<float> *smp, size_t *cnt, Recorder::CaptureState *st) {
                     return rec.on_op(cmd, mode, arg, sl, smp, cnt, st);
                 },
@@ -941,16 +941,16 @@ int main() {
                 }
             }
 
-            bool on_op(std::string_view cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *out_slice,
+            bool on_op(RecorderOp cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *out_slice,
                        std::vector<float> *, size_t *out_count, Recorder::CaptureState *out_state) {
-                if (cmd == "start") {
+                switch (cmd) {
+                case RecorderOp::start:
                     ring.discard_all();
                     samples.reset(mode, mode == SampleWindow::Mode::sliding_window ? audio::window_cap_samples : 0);
                     produced.store(0, std::memory_order_release);
                     state.store(Recorder::CaptureState::running, std::memory_order_release);
                     return true;
-                }
-                if (cmd == "freeze_slice_from") {
+                case RecorderOp::freeze_slice_from: {
                     (void)ring.drain(samples);
                     const size_t start = std::max(arg, samples.base());
                     const size_t end = samples.end();
@@ -958,36 +958,33 @@ int main() {
                     state.store(Recorder::CaptureState::frozen, std::memory_order_release);
                     return true;
                 }
-                if (cmd == "finish_stop" || cmd == "abort") {
+                case RecorderOp::finish_stop:
+                case RecorderOp::abort:
                     ring.discard_all();
                     (void)samples.take_from(0);
                     state.store(Recorder::CaptureState::stopped, std::memory_order_release);
                     wake->signal();
                     return true;
-                }
-                if (cmd == "slice_from") {
+                case RecorderOp::slice_from:
                     (void)ring.drain(samples);
                     *out_slice = {samples.snapshot(arg), std::max(arg, samples.base()), samples.end()};
                     return true;
-                }
-                if (cmd == "discard_before") {
+                case RecorderOp::discard_before:
                     samples.discard_before(arg);
                     return true;
-                }
-                if (cmd == "dropped_samples") {
+                case RecorderOp::dropped_samples:
                     *out_count = ring.dropped();
                     return true;
-                }
-                if (cmd == "recovery_count") {
+                case RecorderOp::recovery_count:
                     *out_count = recoveries.load(std::memory_order_acquire);
                     return true;
-                }
-                if (cmd == "peak_milli") {
+                case RecorderOp::peak_milli:
                     *out_count = produced.load(std::memory_order_acquire) > 0 ? 250 : 0;
                     return true;
-                }
-                if (cmd == "capture_state") {
+                case RecorderOp::capture_state:
                     *out_state = state.load(std::memory_order_acquire);
+                    return true;
+                case RecorderOp::stop:
                     return true;
                 }
                 return true;
@@ -1050,7 +1047,7 @@ int main() {
                     lready.signal();
                 },
                 [&](std::function<void(bool)> fn) { post_hotkey = std::move(fn); },
-                [&](std::string_view cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *sl,
+                [&](RecorderOp cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *sl,
                     std::vector<float> *smp, size_t *cnt, Recorder::CaptureState *st) {
                     return lrec.on_op(cmd, mode, arg, sl, smp, cnt, st);
                 },

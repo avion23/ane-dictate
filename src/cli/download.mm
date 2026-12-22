@@ -314,8 +314,11 @@ void enforce_unmetered_wifi_preflight(bool allow_metered) {
         }
         nw_path_monitor_cancel(mon);
 
-        if (!got_path)
+        if (!got_path) {
+            std::fprintf(stderr,
+                         "ane-dictate: nw_path_monitor timed out after 2s; relying on NSURLSession network constraints\n");
             return;
+        }
         if (!satisfied) {
             throw std::runtime_error("download paused: no active network connection — connect to Wi-Fi and retry");
         }
@@ -352,6 +355,8 @@ void fetch_https_file(const std::string &url, const fs::path &part, bool resumab
         cfg.allowsCellularAccess = allow_metered ? YES : NO;
         cfg.allowsExpensiveNetworkAccess = allow_metered ? YES : NO;
         cfg.allowsConstrainedNetworkAccess = allow_metered ? YES : NO;
+        cfg.timeoutIntervalForRequest = 60.0;
+        cfg.timeoutIntervalForResource = 3600.0;
 
         AneCliDownloadDelegate *delegate = [[AneCliDownloadDelegate alloc] init];
         delegate.runLoop = CFRunLoopGetCurrent();

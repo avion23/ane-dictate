@@ -383,15 +383,6 @@ std::string format_doctor_accessibility_status(const DoctorAccessibilityContext 
     return msg;
 }
 
-std::string format_accessibility_status(bool process_trusted, const std::optional<std::string> &daemon_status,
-                                        std::string_view binary_path) {
-    DoctorAccessibilityContext ctx{};
-    ctx.process_trusted = process_trusted;
-    ctx.daemon_status = daemon_status;
-    ctx.cli_binary_path = std::string(binary_path);
-    return format_doctor_accessibility_status(ctx);
-}
-
 bool try_ax_edit_surface(const AxTextSurface &surface, size_t erase_clusters, std::string_view utf8) {
     if (erase_clusters == 0 && utf8.empty())
         return true;

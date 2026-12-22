@@ -32,7 +32,7 @@ int dictate_c11_abi_smoke_check(void) DICTATE_NONBLOCKING {
         return 7;
     if (dictate_poll_gate_closed_discarded(NULL) != 0u)
         return 10;
-    if (dictate_reset_segment(NULL) != 0u)
+    if (dictate_engine_reset_segment(NULL) != 0u)
         return 8;
     if (dictate_engine_current_segment_epoch(NULL) != 0u)
         return 9;
@@ -40,7 +40,7 @@ int dictate_c11_abi_smoke_check(void) DICTATE_NONBLOCKING {
         return 11;
     if (dictate_engine_stream_dropped_samples(NULL) != 0u)
         return 12;
-    if (dictate_engine_push_audio_checked(NULL, buf, 4u, 0.25f) != 0u)
+    if (dictate_engine_push_audio(NULL, buf, 4u, 0.25f) != 0u)
         return 13;
     if (dictate_engine_stream_id(NULL) != 0u)
         return 15;
@@ -78,18 +78,21 @@ int dictate_c11_abi_cold_check(void) {
     dictate_engine_apply_pending_segment_reset(NULL);
     if (dictate_engine_trim_scratch(NULL))
         return 8;
-    if (dictate_engine_try_reset_inference_cache(NULL) != DICTATE_INVALID)
+    if (dictate_engine_reset_inference_cache(NULL) != DICTATE_INVALID)
         return 10;
     if (dictate_engine_close_input(NULL, 1u) != DICTATE_INVALID)
         return 11;
-    if (dictate_engine_poll_credited(NULL, 1u, NULL, &snap) != DICTATE_INVALID)
+    if (dictate_engine_poll_stream(NULL, 1u, NULL, &snap) != DICTATE_INVALID)
         return 12;
     dictate_loaded_model_c *inc = NULL;
     dictate_loaded_model_c *ret = NULL;
-    if (dictate_engine_exchange_model_v2(NULL, &inc, &ret, err, sizeof(err)) != DICTATE_INVALID)
+    if (dictate_engine_exchange_model(NULL, &inc, &ret, err, sizeof(err)) != DICTATE_INVALID)
         return 13;
-    if (dictate_engine_exchange_model_v2(NULL, &inc, &inc, err, sizeof(err)) != DICTATE_INVALID)
+    if (dictate_engine_exchange_model(NULL, &inc, &inc, err, sizeof(err)) != DICTATE_INVALID)
         return 14;
+    dictate_load_progress_c prog = {0};
+    if (dictate_engine_load_progress(NULL, &prog) != DICTATE_INVALID)
+        return 15;
     double prewarm_ms = 99.0;
     if (dictate_prewarm_e5("", DICTATE_PRECISION_Q4, &prewarm_ms, err, sizeof(err)) != 1 || prewarm_ms != 0.0)
         return 9;

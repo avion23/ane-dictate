@@ -20,44 +20,6 @@ namespace {
 using namespace dictate;
 using namespace dictate::ffi_detail;
 
-// Steady-state 2nd-order 80 Hz Butterworth high-pass coefficients (Q = 1/sqrt(2), fs = 16 kHz, transposed DF-II),
-// bit-identical to dictate::HighPassFilter::process() once the initial 20 ms (320-sample) fade-in completes.
-struct FfiHpfBiquad {
-    double b0, b1, b2, a1, a2;
-};
-constexpr double ffi_ct_cos(double x) noexcept {
-    const double x2 = x * x;
-    return 1.0 - x2 * (1.0 / 2.0 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0 - x2 * (1.0 / 40320.0 - x2 / 3628800.0))));
-}
-constexpr double ffi_ct_sin(double x) noexcept {
-    const double x2 = x * x;
-    return x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 * (1.0 / 362880.0 - x2 / 39916800.0)))));
-}
-constexpr double ffi_ct_sqrt(double v) noexcept {
-    double x = v;
-    for (int i = 0; i < 16; ++i)
-        x = 0.5 * (x + v / x);
-    return x;
-}
-constexpr FfiHpfBiquad make_ffi_hpf_80hz() noexcept {
-    constexpr double pi = 3.14159265358979323846;
-    constexpr double w0 = 2.0 * pi * 80.0 / double(audio::sample_rate);
-    constexpr double cos_w0 = ffi_ct_cos(w0);
-    constexpr double alpha = ffi_ct_sin(w0) / ffi_ct_sqrt(2.0);
-    constexpr double inv_a0 = 1.0 / (1.0 + alpha);
-    constexpr double b0 = 0.5 * (1.0 + cos_w0) * inv_a0;
-    return FfiHpfBiquad{b0, -(1.0 + cos_w0) * inv_a0, b0, -2.0 * cos_w0 * inv_a0, (1.0 - alpha) * inv_a0};
-}
-constexpr FfiHpfBiquad kFfiHpf80Hz = make_ffi_hpf_80hz();
-constexpr double ffi_ct_abs(double x) noexcept { return x < 0.0 ? -x : x; }
-static_assert(ffi_ct_abs(kFfiHpf80Hz.b0 + kFfiHpf80Hz.b1 + kFfiHpf80Hz.b2) < 1e-15 &&
-              ffi_ct_abs((kFfiHpf80Hz.b0 - kFfiHpf80Hz.b1 + kFfiHpf80Hz.b2) /
-                             (1.0 - kFfiHpf80Hz.a1 + kFfiHpf80Hz.a2) -
-                         1.0) < 1e-14 &&
-              ffi_ct_abs(kFfiHpf80Hz.a2) < 1.0 && (1.0 + kFfiHpf80Hz.a1 + kFfiHpf80Hz.a2) > 0.0 &&
-              (1.0 - kFfiHpf80Hz.a1 + kFfiHpf80Hz.a2) > 0.0);
-
-
 constexpr DiagKind to_diag_kind(dictate_diag_kind_c kind) noexcept DICTATE_NONBLOCKING {
     switch (kind) {
     case DICTATE_DIAG_NONE:
@@ -202,7 +164,7 @@ float dictate_hpf_process_block(dictate_hpf_c *hpf, float *samples, size_t count
         z2 = cpp_hpf.z2();
         seen = cpp_hpf.seen();
     }
-    const FfiHpfBiquad c = kFfiHpf80Hz;
+    const dictate::HighPassFilter::BiquadCoeffs c = dictate::HighPassFilter::coeffs_80hz;
     for (; i < count; ++i) {
         const float raw = samples[i];
         const double x = dictate::detail::is_finite_f32(raw) ? double(raw) : 0.0;
@@ -245,7 +207,7 @@ float dictate_hpf_process_pcm16le_block(dictate_hpf_c *hpf, const void *pcm16le,
         z2 = cpp_hpf.z2();
         seen = cpp_hpf.seen();
     }
-    const FfiHpfBiquad c = kFfiHpf80Hz;
+    const dictate::HighPassFilter::BiquadCoeffs c = dictate::HighPassFilter::coeffs_80hz;
     for (; i < sample_count; ++i) {
         const uint16_t u = uint16_t(bytes[2u * i]) | uint16_t(uint16_t(bytes[2u * i + 1u]) << 8u);
         const auto s = static_cast<int16_t>(u);

@@ -1,5 +1,6 @@
 #include "platform/hud.hpp"
 #include "core/audio_constants.hpp"
+#include "core/utf8.hpp"
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -69,7 +70,13 @@ BOOL is_dark_appearance(NSAppearance *appearance) {
 NSString *utf8_string(const std::string &s) {
     if (s.empty())
         return nil;
-    return [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSUTF8StringEncoding];
+    NSString *ns = [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSUTF8StringEncoding];
+    if (ns)
+        return ns;
+    const std::string clean = strip_ill_formed_utf8(s);
+    if (clean.empty())
+        return nil;
+    return [[NSString alloc] initWithBytes:clean.data() length:clean.size() encoding:NSUTF8StringEncoding];
 }
 
 NSColor *adaptive_color(CGFloat dr, CGFloat dg, CGFloat db, CGFloat lr, CGFloat lg, CGFloat lb) {

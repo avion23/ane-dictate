@@ -24,6 +24,22 @@ typedef enum dictate_precision_c {
     DICTATE_PRECISION_Q4 = 0,
 } dictate_precision_c;
 
+typedef enum dictate_load_phase_c {
+    DICTATE_LOAD_IDLE = 0,
+    DICTATE_LOAD_CHECKING_CACHE = 1,
+    DICTATE_LOAD_COMPILING_STAGE = 2,
+    DICTATE_LOAD_LOADING_CPU_HEAD = 3,
+    DICTATE_LOAD_READY = 4,
+} dictate_load_phase_c;
+
+typedef struct dictate_load_progress_c {
+    uint32_t completed_stages;
+    uint32_t total_stages;
+    uint32_t warm_stages;
+    dictate_load_phase_c phase;
+    uint32_t stage_elapsed_ms;
+} dictate_load_progress_c;
+
 typedef struct dictate_load_info_c {
     char resolved_directory[1024];
     char precision_name[8];
@@ -147,7 +163,9 @@ float dictate_hpf_process_pcm16le_block(dictate_hpf_c *hpf, const void *pcm16le,
  * causal ring-drain cut (`dictate_consume_pending_samples`) from post-inference rescheduling
  * (`dictate_poll_gate_poll_finished`). Exact conservation:
  *   - `total_arrived == pushed + dropped` (open and closed; never double-counts close-discarded samples)
- *   - `pushed == consumed + pending_samples + dictate_poll_gate_closed_discarded(gate)` */
+ *   - `pushed == consumed + pending_samples + dictate_poll_gate_closed_discarded(gate)`
+ * Note: individual telemetry counters are updated relaxed after the core.state CAS, so a concurrent snapshot
+ * may observe slightly lagging pushed/dropped/scheduled_polls relative to pending_samples/is_in_flight. */
 typedef struct dictate_poll_gate_telemetry_c {
     uint64_t pushed;
     uint64_t dropped;
@@ -225,12 +243,9 @@ void dictate_engine_destroy(dictate_engine_c *engine);
 bool dictate_engine_trim_scratch(dictate_engine_c *engine);
 
 /* Clears exact-window and mel-prefix inference caches while keeping loaded CoreML stages, weights, and
- * active vocab warm. Safe no-op when `engine` is NULL, unloaded, or busy. */
-void dictate_engine_reset_inference_cache(dictate_engine_c *engine);
-/* Strict status-returning variant of dictate_engine_reset_inference_cache():
- * returns DICTATE_INVALID on NULL, DICTATE_BUSY while streaming/closing/trimming,
+ * active vocab warm. Returns DICTATE_INVALID on NULL, DICTATE_BUSY while streaming/closing/trimming,
  * DICTATE_NOT_LOADED when no model is installed, DICTATE_FAILED on exception, or DICTATE_OK on reset. */
-dictate_status_c dictate_engine_try_reset_inference_cache(dictate_engine_c *engine);
+dictate_status_c dictate_engine_reset_inference_cache(dictate_engine_c *engine);
 
 bool dictate_engine_is_model_loaded(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 bool dictate_engine_has_native_clean_punctuation(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
@@ -244,19 +259,21 @@ size_t dictate_engine_dropped_samples(const dictate_engine_c *engine) DICTATE_NO
 uint64_t dictate_engine_stream_dropped_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 uint64_t dictate_engine_current_segment_epoch(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 
-/* Atomically swaps `new_model` into `engine` (resetting active stream state and applying custom vocab)
- * and returns the previously installed model so the caller may destroy it outside the engine queue. */
-dictate_loaded_model_c *dictate_engine_exchange_model(dictate_engine_c *engine, dictate_loaded_model_c *new_model,
-                                                      char *err_buf, size_t err_cap);
+/* Lock-free in-flight model compilation/load progress snapshot callable from any thread during dictate_engine_load. */
+dictate_status_c dictate_engine_load_progress(const dictate_engine_c *engine,
+                                              dictate_load_progress_c *out_progress);
+
 /* Unambiguous ownership-transferring model exchange:
  *   - Rejects NULL `engine`/`incoming`/`retired` and `incoming == retired` aliasing with DICTATE_INVALID.
  *   - On DICTATE_OK: installs `*incoming` (may be NULL to unload), sets `*incoming = NULL`, and transfers the
  *     previously installed model (possibly NULL) to `*retired`.
  *   - On any failure: leaves `*incoming` owned by caller, sets `*retired = NULL`, and preserves the active model. */
-dictate_status_c dictate_engine_exchange_model_v2(dictate_engine_c *engine, dictate_loaded_model_c **incoming,
-                                                  dictate_loaded_model_c **retired, char *error,
-                                                  size_t error_capacity);
+dictate_status_c dictate_engine_exchange_model(dictate_engine_c *engine, dictate_loaded_model_c **incoming,
+                                               dictate_loaded_model_c **retired, char *error,
+                                               size_t error_capacity);
 
+/* Unloads any currently resident model BEFORE loading the new one (for iOS Jetsam headroom); a failed load
+ * therefore leaves `engine` unloaded rather than preserving the prior model. */
 int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate_precision_c precision,
                         bool allow_dual_buckets, dictate_load_info_c *out_info, char *err_buf, size_t err_cap);
 void dictate_engine_unload(dictate_engine_c *engine);
@@ -264,20 +281,13 @@ int dictate_engine_set_vocab(dictate_engine_c *engine, const char *vocab_path, c
 
 int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_code, bool clean_mode, char *err_buf,
                                 size_t err_cap);
-/* Wait-free real-time audio push (convenience wrapper over dictate_engine_push_audio_checked discarding the return).
- * SPSC contract: callers MUST serialize audio production to at most one producer thread at a time (e.g., a single
- * real-time audio tap callback); concurrent calls to push_audio / push_audio_checked from multiple threads are
- * unsupported on the underlying SPSC sample ring. Safe to call concurrently with single-owner stream lifecycle calls. */
-void dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, size_t count,
-                               float precomputed_rms) DICTATE_NONBLOCKING;
 /* Wait-free real-time audio push returning the exact number of accepted samples (`<= count`; `0` when not streaming or
  * full). Any rejected tail (`count - accepted`) while streaming increments both lifetime and per-stream drop counters.
- * SPSC contract: at most one producer thread may call push_audio / push_audio_checked at a time; concurrent
- * multi-producer pushes are unsupported on the underlying SPSC sample ring. Safe to call concurrently with single-owner
- * start_stream / poll_stream / stop_stream / abort_stream (active-producer fence prevents post-stop/cross-stream
- * sample or drop-counter contamination). */
-size_t dictate_engine_push_audio_checked(dictate_engine_c *engine, const float *samples, size_t count,
-                                         float precomputed_rms) DICTATE_NONBLOCKING;
+ * SPSC contract: at most one producer thread may call push_audio at a time; concurrent multi-producer pushes are
+ * unsupported on the underlying SPSC sample ring. Safe to call concurrently with single-owner stream lifecycle calls
+ * (active-producer fence prevents post-stop/cross-stream sample or drop-counter contamination). */
+size_t dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, size_t count,
+                                 float precomputed_rms) DICTATE_NONBLOCKING;
 /* Wait-free binding-checked real-time audio push using a single strong CAS on (stream_id, accepting, !active_producer).
  * Returns accepted sample count (<= count); returns 0 immediately on stale/closed/busy binding without blocking. */
 size_t dictate_engine_push_for_stream(dictate_engine_c *engine, uint64_t stream_id, const float *pcm, size_t count,
@@ -286,27 +296,23 @@ size_t dictate_engine_push_for_stream(dictate_engine_c *engine, uint64_t stream_
  * Returns DICTATE_OK once no producer is in flight, DICTATE_BUSY while an admitted push is still running,
  * DICTATE_STALE if `stream_id` does not match an open/closing binding, or DICTATE_INVALID on NULL engine. */
 dictate_status_c dictate_engine_close_input(dictate_engine_c *engine, uint64_t stream_id);
-/* Credited poll synchronized to a single session-local cumulative credit cursor (never samples a later write cursor
- * ahead of consumed gate credits). Reconciles cleanly across dictate_reset_segment() / discard_up_to(). */
-dictate_status_c dictate_engine_poll_credited(dictate_engine_c *engine, uint64_t stream_id,
-                                              dictate_poll_gate_c *gate, dictate_poll_snapshot_c *out);
-void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot);
+/* Polls the active stream. When `gate != NULL`, performs a credited poll bound to `stream_id` (never sampling a
+ * later write cursor ahead of consumed gate credits). When `gate == NULL` and `stream_id == 0`, drains coherently
+ * from the active stream. Reconciles cleanly across dictate_engine_reset_segment() / discard_up_to(). */
+dictate_status_c dictate_engine_poll_stream(dictate_engine_c *engine, uint64_t stream_id, dictate_poll_gate_c *gate,
+                                            dictate_poll_snapshot_c *out);
 void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot);
 void dictate_engine_abort_stream(dictate_engine_c *engine);
 /* Wait-free causal segment reset callable from any thread (e.g., iOS Send-while-speaking):
  * atomically publishes `{epoch, write_cursor}` in one lock-free 16-byte CAS so pre-reset audio is
  * discarded in O(1) while post-reset audio survives. Returns new epoch (>= 1). */
-uint64_t dictate_reset_segment(dictate_engine_c *engine) DICTATE_NONBLOCKING;
-/* Single-owner queue helper: eagerly applies any pending dictate_reset_segment() request. */
+uint64_t dictate_engine_reset_segment(dictate_engine_c *engine) DICTATE_NONBLOCKING;
+/* Single-owner queue helper: eagerly applies any pending dictate_engine_reset_segment() request. */
 void dictate_engine_apply_pending_segment_reset(dictate_engine_c *engine);
-void dictate_engine_reset_segment(dictate_engine_c *engine, size_t target_write_cursor);
 void dictate_poll_snapshot_free(dictate_poll_snapshot_c *snapshot);
 
-int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path, dictate_batch_result_c *out_result,
-                                  char *err_buf, size_t err_cap);
-int dictate_engine_transcribe_wav_ex(dictate_engine_c *engine, const char *wav_path, const char *language_code,
-                                     bool clean_mode, dictate_batch_result_c *out_result, char *err_buf,
-                                     size_t err_cap);
+int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path, const char *language_code,
+                                  bool clean_mode, dictate_batch_result_c *out_result, char *err_buf, size_t err_cap);
 void dictate_batch_result_free(dictate_batch_result_c *result);
 
 int dictate_engine_inspect_plan(const dictate_engine_c *engine, const char *bucket_name,

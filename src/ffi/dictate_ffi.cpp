@@ -142,10 +142,22 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free,
 struct alignas(128) EngineTelemetryLine {
     std::atomic<float> latest_rms{0.f};
     std::atomic<uint64_t> stream_dropped_samples{0};
+    std::atomic<uint32_t> load_completed_stages{0};
+    std::atomic<uint32_t> load_total_stages{0};
+    std::atomic<uint32_t> load_warm_stages{0};
+    std::atomic<uint32_t> load_phase{static_cast<uint32_t>(DICTATE_LOAD_IDLE)};
+    std::atomic<uint64_t> load_stage_started_ns{0};
 };
 static_assert(sizeof(EngineTelemetryLine) == 128, "EngineTelemetryLine must occupy one 128 B cache line");
 static_assert(std::atomic<uint64_t>::is_always_lock_free,
               "stream_dropped_samples atomic must be lock-free on arm64");
+
+namespace {
+uint64_t monotonic_ns_now() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+}
+} // namespace
 
 struct alignas(128) dictate_engine_c {
     static constexpr unsigned kGenShift = 16u;
@@ -709,7 +721,7 @@ bool dictate_engine_trim_scratch(dictate_engine_c *engine) {
     }
 }
 
-dictate_status_c dictate_engine_try_reset_inference_cache(dictate_engine_c *engine) {
+dictate_status_c dictate_engine_reset_inference_cache(dictate_engine_c *engine) {
     if (!engine)
         return DICTATE_INVALID;
     if ((engine->ctrl.stream_state.load(std::memory_order_acquire) & dictate_engine_c::kActiveStateMask) != 0u)
@@ -729,8 +741,31 @@ dictate_status_c dictate_engine_try_reset_inference_cache(dictate_engine_c *engi
     }
 }
 
-void dictate_engine_reset_inference_cache(dictate_engine_c *engine) {
-    (void)dictate_engine_try_reset_inference_cache(engine);
+dictate_status_c dictate_engine_load_progress(const dictate_engine_c *engine,
+                                              dictate_load_progress_c *out_progress) {
+    if (!engine || !out_progress)
+        return DICTATE_INVALID;
+    const uint32_t completed = engine->telemetry.load_completed_stages.load(std::memory_order_acquire);
+    const uint32_t total = engine->telemetry.load_total_stages.load(std::memory_order_acquire);
+    const uint32_t warm = engine->telemetry.load_warm_stages.load(std::memory_order_acquire);
+    const uint32_t phase_raw = engine->telemetry.load_phase.load(std::memory_order_acquire);
+    const uint64_t started_ns = engine->telemetry.load_stage_started_ns.load(std::memory_order_acquire);
+    uint32_t elapsed_ms = 0u;
+    if (started_ns > 0u && phase_raw != uint32_t(DICTATE_LOAD_IDLE) && phase_raw != uint32_t(DICTATE_LOAD_READY)) {
+        const uint64_t now_ns = monotonic_ns_now();
+        if (now_ns > started_ns) {
+            const uint64_t delta_ms = (now_ns - started_ns) / 1000000ULL;
+            elapsed_ms = static_cast<uint32_t>(std::min<uint64_t>(delta_ms, UINT32_MAX));
+        }
+    }
+    *out_progress = dictate_load_progress_c{
+        completed,
+        total,
+        warm,
+        static_cast<dictate_load_phase_c>(std::min<uint32_t>(phase_raw, uint32_t(DICTATE_LOAD_READY))),
+        elapsed_ms,
+    };
+    return DICTATE_OK;
 }
 
 bool dictate_engine_is_model_loaded(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
@@ -769,9 +804,10 @@ uint64_t dictate_engine_current_segment_epoch(const dictate_engine_c *engine) DI
     return engine ? engine->ctrl.reset_state.load(std::memory_order_acquire).epoch : 0u;
 }
 
-dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precision_c precision,
-                                           bool allow_dual_buckets, dictate_load_info_c *out_info, char *err_buf,
-                                           size_t err_cap, int *out_err_code) {
+namespace {
+dictate_loaded_model_c *model_load_impl(const char *directory, dictate_precision_c precision, bool allow_dual_buckets,
+                                        dictate_load_info_c *out_info, char *err_buf, size_t err_cap,
+                                        int *out_err_code, CoreMLLoadProgressFn on_progress, void *progress_ctx) {
     const auto fail = [&](int code, std::string_view msg) -> dictate_loaded_model_c * {
         if (out_err_code)
             *out_err_code = code;
@@ -804,7 +840,7 @@ dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precis
         const CoreMLBuckets buckets = allow_dual_buckets ? CoreMLBuckets::both : CoreMLBuckets::large_only;
         const auto load_start = Clock::now();
         std::unique_ptr<Transcriber> tr =
-            make_coreml_transcriber(inspected->bundle_dir, prec, buckets, &*inspected);
+            make_coreml_transcriber(inspected->bundle_dir, prec, buckets, &*inspected, on_progress, progress_ctx);
         const double load_ms = ms_since(load_start);
         if (!tr)
             return fail(5, "Backend factory returned null Transcriber.");
@@ -830,6 +866,29 @@ dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precis
     }
 }
 
+void engine_load_progress_cb(uint32_t completed, uint32_t total, uint32_t warm, LoadPhase phase, void *ctx) noexcept {
+    auto *engine = static_cast<dictate_engine_c *>(ctx);
+    if (!engine)
+        return;
+    const uint32_t prev_completed = engine->telemetry.load_completed_stages.load(std::memory_order_relaxed);
+    const uint32_t prev_phase = engine->telemetry.load_phase.load(std::memory_order_relaxed);
+    const uint32_t next_phase = static_cast<uint32_t>(phase);
+    engine->telemetry.load_total_stages.store(total, std::memory_order_relaxed);
+    engine->telemetry.load_warm_stages.store(warm, std::memory_order_relaxed);
+    engine->telemetry.load_completed_stages.store(completed, std::memory_order_release);
+    if (completed != prev_completed || next_phase != prev_phase)
+        engine->telemetry.load_stage_started_ns.store(monotonic_ns_now(), std::memory_order_release);
+    engine->telemetry.load_phase.store(next_phase, std::memory_order_release);
+}
+} // namespace
+
+dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precision_c precision,
+                                           bool allow_dual_buckets, dictate_load_info_c *out_info, char *err_buf,
+                                           size_t err_cap, int *out_err_code) {
+    return model_load_impl(directory, precision, allow_dual_buckets, out_info, err_buf, err_cap, out_err_code, nullptr,
+                           nullptr);
+}
+
 void dictate_model_destroy(dictate_loaded_model_c *model) {
     if (!model)
         return;
@@ -839,9 +898,9 @@ void dictate_model_destroy(dictate_loaded_model_c *model) {
     });
 }
 
-dictate_status_c dictate_engine_exchange_model_v2(dictate_engine_c *engine, dictate_loaded_model_c **incoming,
-                                                  dictate_loaded_model_c **retired, char *error,
-                                                  size_t error_capacity) {
+dictate_status_c dictate_engine_exchange_model(dictate_engine_c *engine, dictate_loaded_model_c **incoming,
+                                               dictate_loaded_model_c **retired, char *error,
+                                               size_t error_capacity) {
     write_str(error, error_capacity, {});
     if (incoming && retired && incoming == retired) {
         write_str(error, error_capacity, "Incoming and retired model pointers must not alias.");
@@ -890,14 +949,6 @@ dictate_status_c dictate_engine_exchange_model_v2(dictate_engine_c *engine, dict
     }
 }
 
-dictate_loaded_model_c *dictate_engine_exchange_model(dictate_engine_c *engine, dictate_loaded_model_c *new_model,
-                                                      char *err_buf, size_t err_cap) {
-    dictate_loaded_model_c *incoming = new_model;
-    dictate_loaded_model_c *retired = nullptr;
-    const dictate_status_c st = dictate_engine_exchange_model_v2(engine, &incoming, &retired, err_buf, err_cap);
-    return (st == DICTATE_OK) ? retired : incoming;
-}
-
 int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate_precision_c precision,
                         bool allow_dual_buckets, dictate_load_info_c *out_info, char *err_buf, size_t err_cap) {
     write_str(err_buf, err_cap, {});
@@ -916,25 +967,38 @@ int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate
     }
     return ffi_try_code(err_buf, err_cap, 5, "Unknown error loading model.", [&] {
         dictate_engine_unload(engine);
+        engine->telemetry.load_completed_stages.store(0u, std::memory_order_relaxed);
+        engine->telemetry.load_total_stages.store(0u, std::memory_order_relaxed);
+        engine->telemetry.load_warm_stages.store(0u, std::memory_order_relaxed);
+        engine->telemetry.load_stage_started_ns.store(monotonic_ns_now(), std::memory_order_relaxed);
+        engine->telemetry.load_phase.store(uint32_t(DICTATE_LOAD_CHECKING_CACHE), std::memory_order_release);
         int err_code = 0;
         dictate_loaded_model_c *loaded =
-            dictate_model_load(directory, precision, allow_dual_buckets, out_info, err_buf, err_cap, &err_code);
-        if (!loaded)
+            model_load_impl(directory, precision, allow_dual_buckets, out_info, err_buf, err_cap, &err_code,
+                            &engine_load_progress_cb, engine);
+        if (!loaded) {
+            engine->telemetry.load_phase.store(uint32_t(DICTATE_LOAD_IDLE), std::memory_order_release);
+            engine->telemetry.load_stage_started_ns.store(0u, std::memory_order_release);
             return err_code != 0 ? err_code : 5;
+        }
         char exch_err[512]{};
         dictate_loaded_model_c *retired = nullptr;
         const dictate_status_c st =
-            dictate_engine_exchange_model_v2(engine, &loaded, &retired, exch_err, sizeof(exch_err));
+            dictate_engine_exchange_model(engine, &loaded, &retired, exch_err, sizeof(exch_err));
         dictate_model_destroy(retired);
         if (st != DICTATE_OK) {
             dictate_model_destroy(loaded);
             if (out_info)
                 *out_info = {};
+            engine->telemetry.load_phase.store(uint32_t(DICTATE_LOAD_IDLE), std::memory_order_release);
+            engine->telemetry.load_stage_started_ns.store(0u, std::memory_order_release);
             write_str(err_buf, err_cap,
                       exch_err[0] != char(0) ? std::string_view(exch_err)
                                              : std::string_view("Failed to apply vocabulary to loaded model."));
             return 6;
         }
+        engine->telemetry.load_phase.store(uint32_t(DICTATE_LOAD_READY), std::memory_order_release);
+        engine->telemetry.load_stage_started_ns.store(0u, std::memory_order_release);
         write_str(err_buf, err_cap, {});
         return 0;
     });
@@ -946,9 +1010,14 @@ void dictate_engine_unload(dictate_engine_c *engine) {
     ffi_try_ignore([&] {
         dictate_loaded_model_c *incoming = nullptr;
         dictate_loaded_model_c *retired = nullptr;
-        if (dictate_engine_exchange_model_v2(engine, &incoming, &retired, nullptr, 0) == DICTATE_OK)
+        if (dictate_engine_exchange_model(engine, &incoming, &retired, nullptr, 0) == DICTATE_OK)
             dictate_model_destroy(retired);
     });
+    engine->telemetry.load_completed_stages.store(0u, std::memory_order_relaxed);
+    engine->telemetry.load_total_stages.store(0u, std::memory_order_relaxed);
+    engine->telemetry.load_warm_stages.store(0u, std::memory_order_relaxed);
+    engine->telemetry.load_stage_started_ns.store(0u, std::memory_order_relaxed);
+    engine->telemetry.load_phase.store(uint32_t(DICTATE_LOAD_IDLE), std::memory_order_release);
 }
 
 int dictate_engine_set_vocab(dictate_engine_c *engine, const char *vocab_path, char *err_buf, size_t err_cap) {
@@ -1046,8 +1115,8 @@ size_t dictate_engine_push_for_stream(dictate_engine_c *engine, uint64_t stream_
     return kept;
 }
 
-size_t dictate_engine_push_audio_checked(dictate_engine_c *engine, const float *samples, size_t count,
-                                         float precomputed_rms) DICTATE_NONBLOCKING {
+size_t dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, size_t count,
+                                 float precomputed_rms) DICTATE_NONBLOCKING {
     if (!engine || !samples || count == 0)
         return 0;
     const uint64_t st = engine->ctrl.stream_state.load(std::memory_order_acquire);
@@ -1056,11 +1125,6 @@ size_t dictate_engine_push_audio_checked(dictate_engine_c *engine, const float *
         return 0;
     }
     return dictate_engine_push_for_stream(engine, dictate_engine_c::extract_gen(st), samples, count, precomputed_rms);
-}
-
-void dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, size_t count,
-                               float precomputed_rms) DICTATE_NONBLOCKING {
-    (void)dictate_engine_push_audio_checked(engine, samples, count, precomputed_rms);
 }
 
 dictate_status_c dictate_engine_close_input(dictate_engine_c *engine, uint64_t stream_id) {
@@ -1085,11 +1149,26 @@ dictate_status_c dictate_engine_close_input(dictate_engine_c *engine, uint64_t s
     }
 }
 
-dictate_status_c dictate_engine_poll_credited(dictate_engine_c *engine, uint64_t stream_id,
-                                              dictate_poll_gate_c *gate, dictate_poll_snapshot_c *out) {
+dictate_status_c dictate_engine_poll_stream(dictate_engine_c *engine, uint64_t stream_id, dictate_poll_gate_c *gate,
+                                            dictate_poll_snapshot_c *out) {
     if (out)
         *out = {};
-    if (!engine || !gate || !out)
+    if (!engine || !out)
+        return DICTATE_INVALID;
+    if (!gate && stream_id == 0u) {
+        run_snapshot_op(engine, out, /*finished_on_error=*/false, "Internal error polling stream.", [&] {
+            engine->drain_coherent();
+            const bool active = engine->is_streaming();
+            const double audio_sec = double(engine->audio.end()) / double(audio::sample_rate);
+            if (!active || !engine->model || !engine->model->transcriber) {
+                engine->fill_snapshot(*out, /*finished=*/true, /*ran_inference=*/false, 0.f, audio_sec, {});
+                return;
+            }
+            engine->run_poll_step(*out);
+        });
+        return DICTATE_OK;
+    }
+    if (!gate)
         return DICTATE_INVALID;
     BusyOpGuard op_guard(engine->ctrl.busy_state);
     if (!op_guard.acquired()) {
@@ -1147,19 +1226,6 @@ dictate_status_c dictate_engine_poll_credited(dictate_engine_c *engine, uint64_t
                                      "Internal error polling credited stream.");
         return DICTATE_FAILED;
     }
-}
-
-void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot) {
-    run_snapshot_op(engine, out_snapshot, /*finished_on_error=*/false, "Internal error polling stream.", [&] {
-        engine->drain_coherent();
-        const bool active = engine->is_streaming();
-        const double audio_sec = double(engine->audio.end()) / double(audio::sample_rate);
-        if (!active || !engine->model || !engine->model->transcriber) {
-            engine->fill_snapshot(*out_snapshot, /*finished=*/true, /*ran_inference=*/false, 0.f, audio_sec, {});
-            return;
-        }
-        engine->run_poll_step(*out_snapshot);
-    });
 }
 
 void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot) {
@@ -1257,7 +1323,7 @@ void dictate_engine_abort_stream(dictate_engine_c *engine) {
     }
 }
 
-uint64_t dictate_reset_segment(dictate_engine_c *engine) DICTATE_NONBLOCKING {
+uint64_t dictate_engine_reset_segment(dictate_engine_c *engine) DICTATE_NONBLOCKING {
     if (!engine)
         return 0u;
     SegmentResetState cur = engine->ctrl.reset_state.load(std::memory_order_acquire);
@@ -1284,26 +1350,6 @@ void dictate_engine_apply_pending_segment_reset(dictate_engine_c *engine) {
     ffi_try_ignore([&] { engine->apply_pending_segment_reset(); });
 }
 
-void dictate_engine_reset_segment(dictate_engine_c *engine, size_t target_write_cursor) {
-    if (!engine)
-        return;
-    BusyOpGuard op_guard(engine->ctrl.busy_state);
-    if (!op_guard.acquired())
-        return;
-    ffi_try_ignore([&] {
-        if (!engine->is_streaming())
-            return;
-        const size_t ring_r = engine->audio_ring.read_cursor();
-        const size_t now_cursor = engine->audio_ring.write_cursor();
-        const size_t earliest_cursor = ring_r - engine->audio.held();
-        // Never allow a future cursor to pin reset_state.cursor ahead of written audio (wrap-safe mod 2^64).
-        const uint64_t clamped_cursor = static_cast<uint64_t>(
-            earliest_cursor + detail::bounded_cursor_distance(earliest_cursor, now_cursor, target_write_cursor));
-        (void)engine->advance_reset_state(clamped_cursor);
-        engine->apply_pending_segment_reset();
-    });
-}
-
 void dictate_poll_snapshot_free(dictate_poll_snapshot_c *snapshot) {
     if (!snapshot)
         return;
@@ -1314,9 +1360,8 @@ void dictate_poll_snapshot_free(dictate_poll_snapshot_c *snapshot) {
     *snapshot = {};
 }
 
-int dictate_engine_transcribe_wav_ex(dictate_engine_c *engine, const char *wav_path, const char *language_code,
-                                     bool clean_mode, dictate_batch_result_c *out_result, char *err_buf,
-                                     size_t err_cap) {
+int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path, const char *language_code,
+                                  bool clean_mode, dictate_batch_result_c *out_result, char *err_buf, size_t err_cap) {
     if (out_result)
         *out_result = {};
     if (!wav_path || !*wav_path) {
@@ -1384,11 +1429,6 @@ int dictate_engine_transcribe_wav_ex(dictate_engine_c *engine, const char *wav_p
     return rc;
 }
 
-int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path, dictate_batch_result_c *out_result,
-                                  char *err_buf, size_t err_cap) {
-    return dictate_engine_transcribe_wav_ex(engine, wav_path, nullptr, true, out_result, err_buf, err_cap);
-}
-
 void dictate_batch_result_free(dictate_batch_result_c *result) {
     if (!result)
         return;
@@ -1446,15 +1486,17 @@ int dictate_engine_inspect_plan(const dictate_engine_c *engine, const char *buck
             out_stats->available = false;
             write_str(out_stats->error_message, sizeof(out_stats->error_message), e.what());
         }
-        return 0;
+        write_str(err_buf, err_cap, e.what());
+        return 33;
     } catch (...) {
         release_malloc_pages();
+        constexpr const char *kMsg = "Unknown error inspecting CoreML plan.";
         if (out_stats) {
             out_stats->available = false;
-            write_str(out_stats->error_message, sizeof(out_stats->error_message),
-                      "Unknown error inspecting CoreML plan.");
+            write_str(out_stats->error_message, sizeof(out_stats->error_message), kMsg);
         }
-        return 0;
+        write_str(err_buf, err_cap, kMsg);
+        return 33;
     }
 }
 
@@ -1462,6 +1504,26 @@ int dictate_engine_inspect_plan(const dictate_engine_c *engine, const char *buck
 } // extern "C"
 
 namespace dictate::detail {
+void reset_segment_at_for_test(::dictate_engine_c *engine, size_t target_write_cursor) {
+    if (!engine)
+        return;
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired())
+        return;
+    ffi_try_ignore([&] {
+        if (!engine->is_streaming())
+            return;
+        const size_t ring_r = engine->audio_ring.read_cursor();
+        const size_t now_cursor = engine->audio_ring.write_cursor();
+        const size_t earliest_cursor = ring_r - engine->audio.held();
+        // Never allow a future cursor to pin reset_state.cursor ahead of written audio (wrap-safe mod 2^64).
+        const uint64_t clamped_cursor = static_cast<uint64_t>(
+            earliest_cursor + detail::bounded_cursor_distance(earliest_cursor, now_cursor, target_write_cursor));
+        (void)engine->advance_reset_state(clamped_cursor);
+        engine->apply_pending_segment_reset();
+    });
+}
+
 ::dictate_loaded_model_c *create_test_loaded_model(std::unique_ptr<Transcriber> tr) {
     auto loaded = std::make_unique<::dictate_loaded_model_c>();
     loaded->transcriber = std::move(tr);

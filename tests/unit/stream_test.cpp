@@ -3334,6 +3334,46 @@ int main() {
                     .text();
         expect(out5, "Maybe later works.",
                "single-word revision guard: overlapping 'Baby' revision does not double 'Maybe'");
+
+        // (5) Two-word mid-speech cut echo guard: after anchor-loss cut behind frontier, a 2-word boundary echo
+        //     must be absorbed rather than emitted a second time.
+        const std::vector<Word> two_init{
+            {"Alpha", sr * 10 / 100, sr * 50 / 100, 0.96f, 0.9f},
+            {"beta", sr * 55 / 100, sr * 95 / 100, 0.96f, 0.9f},
+            {"gamma", sr * 105 / 100, sr * 150 / 100, 0.96f, 0.9f},
+        };
+        const std::vector<Word> anchor_lost{
+            {"delta", sr * 155 / 100, sr * 195 / 100, 0.96f, 0.9f},
+        };
+        LiveStream ls6;
+        std::string out6;
+        (void)ls6.plan_tick(audio.data(), sr * 200 / 100, settled);
+        out6 += ls6.apply_words(audio.data(), sr * 200 / 100, two_init, 1);
+        out6 += ls6.apply_words(audio.data(), sr * 208 / 100, two_init, 1);
+        expect(out6, "Alpha beta", "2-word cut echo setup: committed 'Alpha beta'");
+        // Force anchor_patience (3) unaligned ticks to trigger mid-speech cut behind frontier.
+        for (int i = 0; i < 3; ++i)
+            out6 += ls6.apply_words(audio.data(), sr * 208 / 100, anchor_lost, 1);
+        const size_t cut_off = ls6.offset();
+        // Now emit a transcript echoing "Alpha beta" right at the cut boundary (timestamps shifted slightly past cut).
+        const size_t rel_alpha_s = (sr * 10 / 100 > cut_off) ? (sr * 10 / 100 - cut_off) : 0;
+        const size_t rel_alpha_e = (sr * 55 / 100 > cut_off) ? (sr * 55 / 100 - cut_off) : sr * 12 / 100;
+        const size_t rel_beta_s = rel_alpha_e + sr * 2 / 100;
+        const size_t rel_beta_e = rel_beta_s + sr * 25 / 100;
+        const std::vector<Word> two_echo{
+            {"Alpha", rel_alpha_s, rel_alpha_e, 0.96f, 0.9f},
+            {"beta", rel_beta_s, rel_beta_e, 0.96f, 0.9f},
+            {"gamma", rel_beta_e + sr * 5 / 100, rel_beta_e + sr * 40 / 100, 0.96f, 0.9f},
+        };
+        const size_t tail_len = sr * 250 / 100 > cut_off ? sr * 250 / 100 - cut_off : sr * 100 / 100;
+        std::vector<float> echo_win(tail_len, 0.1f);
+        out6 += ls6.apply_words(echo_win.data(), echo_win.size(), two_echo, 1);
+        out6 += ls6.apply_words(echo_win.data(), echo_win.size(), two_echo, 1);
+        out6 += ls6.finish_with(echo_win.data(), echo_win.size(),
+                                [&](const std::vector<float> &, LiveStream::Pass) { return two_echo; })
+                    .text();
+        expect(out6, "Alpha beta gamma",
+               "2-word cut echo guard: echoed 'Alpha beta' after mid-speech cut is absorbed without doubling");
     }
 
     if (failures)

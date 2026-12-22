@@ -84,11 +84,6 @@ struct DoctorAccessibilityContext {
 
 std::string format_doctor_accessibility_status(const DoctorAccessibilityContext &ctx);
 
-// Formats the Accessibility status line for `ane-dictate doctor`, reconciling the running daemon's STATUS reply
-// (when available) with the calling CLI process's trust state so terminal TCC never masks daemon trust state.
-std::string format_accessibility_status(bool process_trusted, const std::optional<std::string> &daemon_status,
-                                        std::string_view binary_path);
-
 enum class Hotkey : uint8_t { toggle, cancel };
 
 // Pure, lock-free hotkey state filter: decides whether a keyboard event is passed through, swallowed, triggers a

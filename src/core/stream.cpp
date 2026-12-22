@@ -810,15 +810,40 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
     if (frontier > 0) {
         while (covered < timed.size() && (timed[covered].start_sample + timed[covered].end_sample) / 2 <= frontier)
             ++covered;
-        if (covered < timed.size() && !agreement_.committed.empty() &&
-            same_word(timed[covered].text, agreement_.committed.back())) {
-            const size_t last_start =
-                agreement_.committed_starts.empty() ? 0 : agreement_.committed_starts.back();
-            const size_t ws = timed[covered].start_sample;
-            const size_t we = timed[covered].end_sample;
-            const bool adj_dup = ws < frontier && covered + 1 < timed.size() && we == timed[covered + 1].start_sample;
-            if (adj_dup || intervals_compete(last_start, frontier, ws, we))
-                ++covered;
+        if (covered < timed.size() && !agreement_.committed.empty()) {
+            constexpr size_t recover_echo_slack = stream_rate * 24 / 100; // 240 ms
+            const size_t max_tail = std::min<size_t>({2u, agreement_.committed.size(), timed.size() - covered});
+            size_t extra_skip = 0;
+            for (size_t k = max_tail; k >= 1; --k) {
+                bool match = true;
+                for (size_t i = 0; i < k; ++i) {
+                    if (!same_word(timed[covered + i].text,
+                                   agreement_.committed[agreement_.committed.size() - k + i])) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (!match)
+                    continue;
+                const size_t last_start =
+                    agreement_.committed_starts.empty() ? 0 : agreement_.committed_starts.back();
+                const size_t ws = timed[covered].start_sample;
+                const size_t we = timed[covered].end_sample;
+                const size_t tail_start =
+                    agreement_.committed_starts.size() >= k
+                        ? agreement_.committed_starts[agreement_.committed_starts.size() - k]
+                        : last_start;
+                const bool adj_dup =
+                    ws < frontier && covered + k < timed.size() &&
+                    timed[covered + k - 1].end_sample == timed[covered + k].start_sample;
+                const bool close_to_frontier = ws <= frontier + recover_echo_slack;
+                if (adj_dup || intervals_compete(tail_start, frontier, ws, we) ||
+                    (k >= 2 && close_to_frontier)) {
+                    extra_skip = k;
+                    break;
+                }
+            }
+            covered += extra_skip;
         }
     } else
         covered = std::min(agreement_.committed.size(), timed.size());
@@ -962,70 +987,98 @@ void LiveStream::trim_if_needed(const float *window, size_t window_len) {
 }
 
 void LiveStream::clear_cut_echo_guard() noexcept {
-    cut_echo_guard_ = false;
-    last_cut_word_.clear();
-    last_cut_abs_start_ = 0;
-    last_cut_abs_end_ = 0;
+    for (auto &slot : cut_echo_words_) {
+        slot.text.clear();
+        slot.abs_start = 0;
+        slot.abs_end = 0;
+    }
+    cut_echo_count_ = 0;
 }
 
 void LiveStream::record_mid_speech_cut_guard() noexcept {
-    if (agreement_.committed.empty()) {
-        clear_cut_echo_guard();
+    clear_cut_echo_guard();
+    if (agreement_.committed.empty())
         return;
+    const size_t n = std::min(kMaxCutEchoWords, agreement_.committed.size());
+    const size_t base = agreement_.committed.size() - n;
+    for (size_t i = 0; i < n; ++i) {
+        const size_t idx = base + i;
+        const size_t rel_start = idx < agreement_.committed_starts.size() ? agreement_.committed_starts[idx] : 0;
+        size_t rel_end = idx < agreement_.committed_ends.size() ? agreement_.committed_ends[idx] : 0;
+        if (i + 1 == n)
+            rel_end = std::max(agreement_.typed_end, rel_end);
+        cut_echo_words_[i] = CutEchoWord{agreement_.committed[idx], offset_ + rel_start, offset_ + rel_end};
     }
-    last_cut_word_ = agreement_.committed.back();
-    const size_t rel_start = agreement_.committed_starts.empty() ? size_t(0) : agreement_.committed_starts.back();
-    const size_t rel_end =
-        std::max(agreement_.typed_end, agreement_.committed_ends.empty() ? size_t(0) : agreement_.committed_ends.back());
-    last_cut_abs_start_ = offset_ + rel_start;
-    last_cut_abs_end_ = offset_ + rel_end;
-    cut_echo_guard_ = true;
+    cut_echo_count_ = n;
 }
 
 void LiveStream::absorb_cut_boundary_echo(const std::vector<Word> &timed) {
-    if (!cut_echo_guard_ || !agreement_.committed.empty() || timed.empty() || last_cut_word_.empty())
+    if (cut_echo_count_ == 0 || !agreement_.committed.empty() || timed.empty())
         return;
-    const Word &w0 = timed.front();
-    if (w0.end_sample == 0)
+    if (timed.front().end_sample == 0)
         return;
-    constexpr size_t cut_echo_slack = stream_rate * 12 / 100; // 120 ms
-    constexpr size_t cut_echo_tail = stream_rate * 24 / 100;  // 240 ms
-    const size_t w0_abs_start = offset_ + w0.start_sample;
-    const size_t w0_abs_end = offset_ + w0.end_sample;
-    const bool competes =
-        last_cut_abs_end_ > last_cut_abs_start_ &&
-        intervals_compete(last_cut_abs_start_, last_cut_abs_end_, w0_abs_start, w0_abs_end);
-    const bool boundary_echo =
-        offset_ <= last_cut_abs_end_ + cut_echo_slack && w0.start_sample <= cut_echo_slack &&
-        w0_abs_end <= last_cut_abs_end_ + cut_echo_tail;
-    if (same_word(w0.text, last_cut_word_) && (competes || boundary_echo)) {
-        agreement_.committed.push_back(last_cut_word_);
-        agreement_.committed_starts.push_back(w0.start_sample);
-        agreement_.committed_ends.push_back(w0.end_sample);
-        agreement_.typed_end = std::max(agreement_.typed_end, w0.end_sample);
-        clear_cut_echo_guard();
+    constexpr size_t cut_echo_slack = stream_rate * 20 / 100; // 200 ms
+    constexpr size_t cut_echo_tail = stream_rate * 36 / 100;  // 360 ms
+    const size_t max_len = std::min(cut_echo_count_, timed.size());
+    for (size_t len = max_len; len >= 1; --len) {
+        const size_t tail_idx = cut_echo_count_ - len;
+        bool all_match = true;
+        for (size_t i = 0; i < len; ++i) {
+            if (cut_echo_words_[tail_idx + i].text.empty() ||
+                !same_word(timed[i].text, cut_echo_words_[tail_idx + i].text)) {
+                all_match = false;
+                break;
+            }
+        }
+        if (!all_match)
+            continue;
+        const CutEchoWord &first_saved = cut_echo_words_[tail_idx];
+        const CutEchoWord &last_saved = cut_echo_words_[cut_echo_count_ - 1];
+        const Word &w0 = timed.front();
+        const Word &wlast = timed[len - 1];
+        const size_t w0_abs_start = offset_ + w0.start_sample;
+        const size_t wlast_abs_end = offset_ + wlast.end_sample;
+        const bool competes =
+            last_saved.abs_end > first_saved.abs_start &&
+            intervals_compete(first_saved.abs_start, last_saved.abs_end, w0_abs_start, wlast_abs_end);
+        const bool boundary_echo =
+            offset_ <= last_saved.abs_end + cut_echo_slack && w0.start_sample <= cut_echo_slack &&
+            wlast_abs_end <= last_saved.abs_end + cut_echo_tail;
+        if (competes || boundary_echo) {
+            for (size_t i = 0; i < len; ++i) {
+                agreement_.committed.push_back(cut_echo_words_[tail_idx + i].text);
+                agreement_.committed_starts.push_back(timed[i].start_sample);
+                agreement_.committed_ends.push_back(timed[i].end_sample);
+                agreement_.typed_end = std::max(agreement_.typed_end, timed[i].end_sample);
+            }
+            clear_cut_echo_guard();
+            return;
+        }
     }
 }
 
 std::string LiveStream::apply_long_cut(std::string_view head_text, size_t cut_at) {
     const bool had_committed = !agreement_.committed.empty();
-    const std::string prev_word = had_committed ? agreement_.committed.back() : std::string{};
-    const size_t prev_abs_start =
-        had_committed ? (offset_ + (agreement_.committed_starts.empty() ? size_t(0) : agreement_.committed_starts.back()))
-                      : 0;
-    const size_t prev_abs_end =
-        had_committed
-            ? (offset_ + std::max(agreement_.typed_end,
-                                  agreement_.committed_ends.empty() ? size_t(0) : agreement_.committed_ends.back()))
-            : 0;
+    std::array<CutEchoWord, kMaxCutEchoWords> saved_tail{};
+    size_t saved_count = 0;
+    if (had_committed) {
+        saved_count = std::min(kMaxCutEchoWords, agreement_.committed.size());
+        const size_t base = agreement_.committed.size() - saved_count;
+        for (size_t i = 0; i < saved_count; ++i) {
+            const size_t idx = base + i;
+            const size_t rel_start = idx < agreement_.committed_starts.size() ? agreement_.committed_starts[idx] : 0;
+            size_t rel_end = idx < agreement_.committed_ends.size() ? agreement_.committed_ends[idx] : 0;
+            if (i + 1 == saved_count)
+                rel_end = std::max(agreement_.typed_end, rel_end);
+            saved_tail[i] = CutEchoWord{agreement_.committed[idx], offset_ + rel_start, offset_ + rel_end};
+        }
+    }
     std::string typed = advance(agreement_, head_text);
     // Committed words carried past the cut keep their place in the audio: move them to the new window origin.
     shift_committed_origin(agreement_, cut_at);
     if (had_committed && agreement_.committed.empty()) {
-        last_cut_word_ = prev_word;
-        last_cut_abs_start_ = prev_abs_start;
-        last_cut_abs_end_ = prev_abs_end;
-        cut_echo_guard_ = true;
+        cut_echo_words_ = std::move(saved_tail);
+        cut_echo_count_ = saved_count;
     } else {
         clear_cut_echo_guard();
     }
@@ -1183,12 +1236,32 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
                         }
                     }
                     fb = std::max(fb, watermark_index_timed(timed, frontier));
-                    if (fb < timed.size() && !agreement_.committed.empty() &&
-                        same_word(timed.text(fb), agreement_.committed.back())) {
-                        const size_t last_start =
-                            agreement_.committed_starts.empty() ? size_t(0) : agreement_.committed_starts.back();
-                        if (intervals_compete(last_start, frontier, timed.start(fb), timed.end(fb)))
-                            ++fb;
+                    if (fb < timed.size() && !agreement_.committed.empty()) {
+                        constexpr size_t finish_echo_slack = stream_rate * 24 / 100; // 240 ms
+                        const size_t max_tail = std::min<size_t>({2u, agreement_.committed.size(), timed.size() - fb});
+                        for (size_t k = max_tail; k >= 1; --k) {
+                            bool match = true;
+                            for (size_t i = 0; i < k; ++i) {
+                                if (!same_word(timed.text(fb + i),
+                                               agreement_.committed[agreement_.committed.size() - k + i])) {
+                                    match = false;
+                                    break;
+                                }
+                            }
+                            if (!match)
+                                continue;
+                            const size_t last_start =
+                                agreement_.committed_starts.empty() ? size_t(0) : agreement_.committed_starts.back();
+                            const size_t tail_start =
+                                agreement_.committed_starts.size() >= k
+                                    ? agreement_.committed_starts[agreement_.committed_starts.size() - k]
+                                    : last_start;
+                            if (intervals_compete(tail_start, frontier, timed.start(fb), timed.end(fb)) ||
+                                (k >= 2 && timed.start(fb) <= frontier + finish_echo_slack)) {
+                                fb += k;
+                                break;
+                            }
+                        }
                     }
                 }
                 return fb;

@@ -345,7 +345,16 @@ void serve_for_test_live(Transcriber &transcriber, const ServeOptions &options, 
     RecorderPort port;
     port.op = std::move(on_recorder_op);
     port.wait_fn = std::move(on_wait_for);
-    LiveOutputPort out{std::move(is_trusted), std::move(on_prompt), std::move(on_type), std::move(on_erase), {}};
+    LiveOutputPort out{std::move(is_trusted), std::move(on_prompt),
+                       [type_fn = std::move(on_type), erase_fn = std::move(on_erase)](size_t erase_clusters,
+                                                                                      std::string_view utf8) {
+                           if (erase_clusters > 0 && erase_fn)
+                               erase_fn(erase_clusters);
+                           if (!utf8.empty() && type_fn)
+                               type_fn(utf8);
+                           return (erase_clusters > 0 || !utf8.empty()) ? TextInjectionMode::cgevent
+                                                                        : TextInjectionMode::none;
+                       }};
     serve_with_port(events.get(), transcriber, opts, 0.0, std::move(wake), std::move(port), on_ready, {}, nullptr,
                     std::move(out), on_live_control, on_sleep_control);
 }

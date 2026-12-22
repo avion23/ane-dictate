@@ -152,8 +152,8 @@ int main() {
                               -std::numeric_limits<float>::infinity(), 0.25f};
         size_t kept = 0;
         const float *stored = w.append_sanitized(bad, 4, kept);
-        check(kept == 4 && stored[0] == 0.f && stored[1] == 1.f && stored[2] == -1.f && stored[3] == 0.25f,
-              "NaN becomes 0 and Inf clamps to +-1");
+        check(kept == 4 && stored[0] == 0.f && stored[1] == 0.f && stored[2] == 0.f && stored[3] == 0.25f,
+              "NaN and +-Inf become 0");
     }
 
     // P2.3: Sliding windows with max_unread smaller than, equal to, and slightly above discard_step make progress.

@@ -18,7 +18,9 @@ std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string
 // alongside cpu_head.safetensors and cohere_vocab.json. Runs 100% on CPU + ANE (0% Metal GPU).
 std::unique_ptr<Transcriber> make_coreml_transcriber(const std::string &model_dir, Precision precision,
                                                      CoreMLBuckets buckets = default_coreml_buckets,
-                                                     const BundleInfo *bundle_info = nullptr);
+                                                     const BundleInfo *bundle_info = nullptr,
+                                                     CoreMLLoadProgressFn on_progress = nullptr,
+                                                     void *progress_ctx = nullptr);
 
 // Device placement summary of one CoreML encoder bucket ("encoder_t32", "encoder_t112", or "encoder").
 CoreMLPlanStats inspect_coreml_plan(const std::string &model_dir, Precision precision,

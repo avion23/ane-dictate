@@ -152,9 +152,9 @@ int main() {
             AudioFile af32(f32_wav.string());
             std::vector<float> f32_buf(16, -9.f);
             const size_t got32 = af32.read(f32_buf.data(), f32_buf.size());
-            check(got32 == 6 && f32_buf[0] == 1.f && f32_buf[1] == -1.f && f32_buf[2] == 0.f && f32_buf[3] == 1.f &&
-                      f32_buf[4] == -1.f && f32_buf[5] == 0.25f,
-                  "AudioFile clamps float32 overshoots and non-finite values to [-1, 1]");
+            check(got32 == 6 && f32_buf[0] == 1.f && f32_buf[1] == -1.f && f32_buf[2] == 0.f && f32_buf[3] == 0.f &&
+                      f32_buf[4] == 0.f && f32_buf[5] == 0.25f,
+                  "AudioFile clamps float32 overshoots to [-1, 1] and maps non-finite values to 0");
             fs::remove(f32_wav);
         }
 

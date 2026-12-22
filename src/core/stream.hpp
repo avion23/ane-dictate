@@ -3,6 +3,7 @@
 #include "core/utf8.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -409,10 +410,14 @@ class LiveStream {
     size_t unaligned_ticks_ = 0;       // transcripts in a row without the committed anchor
     size_t stalled_tail_ticks_ = 0;    // consecutive active ticks stopping at/before frontier with tail speech
     size_t empty_retraction_ticks_ = 0; // consecutive empty passes retracting an uncommitted cold-onset guess
-    std::string last_cut_word_;
-    size_t last_cut_abs_start_ = 0;
-    size_t last_cut_abs_end_ = 0;
-    bool cut_echo_guard_ = false;
+    struct CutEchoWord {
+        std::string text;
+        size_t abs_start = 0;
+        size_t abs_end = 0;
+    };
+    static constexpr size_t kMaxCutEchoWords = 3;
+    std::array<CutEchoWord, kMaxCutEchoWords> cut_echo_words_{};
+    size_t cut_echo_count_ = 0;
     Phase phase_ = Phase::listening;
     bool active_speech_ = true; // the last planned tick was not in a word pause
     bool tail_dropped_ = false; // the last transcripts lost untyped words: the final pass must run

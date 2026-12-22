@@ -33,10 +33,18 @@ void test_set_engine_stream_gen(::dictate_engine_c *e, uint64_t gen);
 uint64_t test_max_stream_gen();
 bool test_try_acquire_producer(::dictate_engine_c *e, uint64_t stream_id);
 void test_release_producer(::dictate_engine_c *e);
+void reset_segment_at_for_test(::dictate_engine_c *e, size_t target_write_cursor);
 } // namespace dictate::detail
 
 namespace {
 namespace fs = std::filesystem;
+dictate_loaded_model_c *exchange_raw(dictate_engine_c *eng, dictate_loaded_model_c *m, char *err, size_t err_cap) {
+    dictate_loaded_model_c *in = m;
+    dictate_loaded_model_c *ret = nullptr;
+    const dictate_status_c st = dictate_engine_exchange_model(eng, &in, &ret, err, err_cap);
+    return (st == DICTATE_OK) ? ret : in;
+}
+
 int failures = 0;
 
 void check(bool ok, const char *what) {
@@ -253,31 +261,29 @@ void test_c11_and_realtime_primitives() {
               dictate_engine_available_samples(eng) == 0 && dictate_engine_write_cursor(eng) == 0 &&
               dictate_engine_current_segment_epoch(eng) == 0u,
           "fresh engine is unloaded, idle, and at segment_epoch 0");
-    dictate_engine_reset_segment(eng, 128);
+    dictate::detail::reset_segment_at_for_test(eng, 128);
     check(dictate_engine_current_segment_epoch(eng) == 0u,
           "legacy dictate_engine_reset_segment is a no-op when not streaming");
-    const uint64_t ep1 = dictate_reset_segment(eng);
-    check(ep1 == 1u && dictate_engine_current_segment_epoch(eng) == 1u,
-          "dictate_reset_segment returns monotonic epoch 1");
+    const uint64_t ep1 = dictate_engine_reset_segment(eng);
+    check(ep1 == 1u && dictate_engine_current_segment_epoch(eng) == 1u, "dictate_reset_segment returns monotonic epoch 1");
     char err[256]{};
     check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 10 && std::strlen(err) > 0,
           "starting stream without model returns error 10");
     dictate_poll_snapshot_c snap{};
-    dictate_engine_poll_stream(eng, &snap);
+    dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
     check(snap.is_finished && std::strcmp(snap.phase_name, "idle") == 0 && snap.segment_epoch == 1u,
           "poll_stream applies pending segment_epoch 1 and reports finished/idle");
     dictate_poll_snapshot_free(&snap);
 
-    const uint64_t ep2 = dictate_reset_segment(eng);
-    const uint64_t ep3 = dictate_reset_segment(eng);
-    check(ep2 == 2u && ep3 == 3u && dictate_engine_current_segment_epoch(eng) == 3u,
-          "rapid dictate_reset_segment calls advance epoch strictly monotonically");
+    const uint64_t ep2 = dictate_engine_reset_segment(eng);
+    const uint64_t ep3 = dictate_engine_reset_segment(eng);
+    check(ep2 == 2u && ep3 == 3u && dictate_engine_current_segment_epoch(eng) == 3u, "rapid dictate_reset_segment calls advance epoch strictly monotonically");
     dictate_engine_apply_pending_segment_reset(eng);
-    dictate_engine_poll_stream(eng, &snap);
+    dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
     check(snap.segment_epoch == 3u, "apply_pending_segment_reset advances active snapshot epoch to 3");
     dictate_poll_snapshot_free(&snap);
 
-    const uint64_t ep4 = dictate_reset_segment(eng);
+    const uint64_t ep4 = dictate_engine_reset_segment(eng);
     check(ep4 == 4u, "fourth dictate_reset_segment returns epoch 4");
     dictate_engine_stop_stream(eng, &snap);
     check(snap.is_finished && snap.segment_epoch == 4u, "stop_stream applies pending segment_epoch 4");
@@ -290,7 +296,7 @@ void test_c11_and_realtime_primitives() {
     std::thread resetter_a([&] {
         uint64_t prev = 0;
         for (uint64_t i = 0; i < resets_per_thread; ++i) {
-            const uint64_t next = dictate_reset_segment(eng);
+            const uint64_t next = dictate_engine_reset_segment(eng);
             if (next <= prev)
                 mono_a = false;
             prev = next;
@@ -299,7 +305,7 @@ void test_c11_and_realtime_primitives() {
     std::thread resetter_b([&] {
         uint64_t prev = 0;
         for (uint64_t i = 0; i < resets_per_thread; ++i) {
-            const uint64_t next = dictate_reset_segment(eng);
+            const uint64_t next = dictate_engine_reset_segment(eng);
             if (next <= prev)
                 mono_b = false;
             prev = next;
@@ -310,7 +316,7 @@ void test_c11_and_realtime_primitives() {
     check(mono_a && mono_b, "concurrent dictate_reset_segment calls are strictly monotonic per thread");
     check(dictate_engine_current_segment_epoch(eng) == 4u + 2u * resets_per_thread,
           "concurrent dictate_reset_segment preserves exact monotonic epoch count");
-    dictate_engine_poll_stream(eng, &snap);
+    dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
     check(snap.segment_epoch == 4u + 2u * resets_per_thread,
           "poll_stream catches up to final concurrent segment_epoch");
     dictate_poll_snapshot_free(&snap);
@@ -835,6 +841,14 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
                                           mf_err, sizeof(mf_err)) == DICTATE_MANIFEST_ERR_UNSAFE_PATH,
           "dictate_inspect_bundle_manifest fails closed on on-disk manifest with unsafe traversal path");
 
+    // On-disk corrupt JSON manifest fails loud with DICTATE_MANIFEST_ERR_INVALID.
+    mf_err[0] = '\0';
+    touch_file(lite_bundle / "bundle_manifest.json", "{not valid json");
+    check(dictate_inspect_bundle_manifest((base / "lite_q4").string().c_str(), int(DICTATE_PRECISION_Q4), false, &insp,
+                                          mf_err, sizeof(mf_err)) == DICTATE_MANIFEST_ERR_INVALID &&
+              std::strlen(mf_err) > 0,
+          "dictate_inspect_bundle_manifest rejects corrupt JSON manifest with DICTATE_MANIFEST_ERR_INVALID");
+
     fs::remove_all(base, ec);
 }
 
@@ -910,14 +924,14 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
     };
 
     // 1a. Exact audit-report 1280 + 1 post-Send interleaving:
-    //     Push 1280 pre-Send samples, call dictate_reset_segment(), push 1 post-Send sample, then poll_stream()
+    //     Push 1280 pre-Send samples, call dictate::detail::reset_segment_at_for_test(), push 1 post-Send sample, then poll_stream()
     //     and stop_stream(): the 1 post-Send sample MUST NOT be wiped by audio.reset().
     {
         auto rec = std::make_unique<RecordingSegmentTranscriber>();
         dictate_engine_c *eng = dictate_engine_create();
         dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(rec));
         char err[256]{};
-        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
         check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for 1280+1");
 
         std::vector<float> pre(1280);
@@ -925,12 +939,12 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
             pre[i] = encode_sample(i);
         dictate_engine_push_audio(eng, pre.data(), pre.size(), 0.25f);
 
-        const uint64_t new_ep = dictate_reset_segment(eng);
+        const uint64_t new_ep = dictate_engine_reset_segment(eng);
         const float post1 = encode_sample(1280);
         dictate_engine_push_audio(eng, &post1, 1, 0.25f);
 
         dictate_poll_snapshot_c snap{};
-        dictate_engine_poll_stream(eng, &snap);
+        dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
         check(snap.segment_epoch == new_ep && std::fabs(snap.recorded_audio_sec - 1.0 / 16000.0) < 1e-9,
               "poll_stream preserves exact 1 post-Send sample after reset_segment");
         dictate_poll_snapshot_free(&snap);
@@ -945,7 +959,7 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
 
     // 1b. Concurrent reset during active poll_stream inference + multi-cut sample conservation:
     //     Pre-Send samples [0..5600) are drained in poll 1; while poll 1 is inside Transcriber::words(),
-    //     another thread calls dictate_reset_segment() and pushes post-Send samples [5600..11200).
+    //     another thread calls dictate::detail::reset_segment_at_for_test() and pushes post-Send samples [5600..11200).
     //     Post-Send segment must see ALL [5600..11200) (minus right-edge 400-sample cosine taper) and ZERO pre-Send.
     for (const size_t cut : {size_t(5600), size_t(5601), size_t(6400)}) {
         auto rec_ptr = std::make_unique<RecordingSegmentTranscriber>();
@@ -953,7 +967,7 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
         dictate_engine_c *eng = dictate_engine_create();
         dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(rec_ptr));
         char err[256]{};
-        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
         check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for concurrent cut");
 
         std::vector<float> pre(cut);
@@ -965,7 +979,7 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
         dictate_poll_snapshot_c snap1{};
         std::atomic<bool> poller_done{false};
         std::thread poller([&] {
-            dictate_engine_poll_stream(eng, &snap1);
+            dictate_engine_poll_stream(eng, 0u, nullptr, &snap1);
             poller_done.store(true, std::memory_order_release);
         });
         const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -977,7 +991,7 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
         check(rec->entered_first_pass.load(std::memory_order_acquire),
               "poll_stream entered RecordingSegmentTranscriber::transcribe_words");
 
-        const uint64_t ep_after_cut = dictate_reset_segment(eng);
+        const uint64_t ep_after_cut = dictate_engine_reset_segment(eng);
         constexpr size_t post_len = 5600;
         std::vector<float> post(post_len);
         for (size_t i = 0; i < post_len; ++i)
@@ -1002,7 +1016,7 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
         }
 
         dictate_poll_snapshot_c snap2{};
-        dictate_engine_poll_stream(eng, &snap2);
+        dictate_engine_poll_stream(eng, 0u, nullptr, &snap2);
         check(snap2.segment_epoch == ep_after_cut &&
                   std::fabs(snap2.recorded_audio_sec - double(post_len) / 16000.0) < 1e-9,
               "post-reset poll_stream covers exact post-Send sample count");
@@ -1046,7 +1060,7 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
             dictate_engine_c *eng = dictate_engine_create();
             dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
             char err[256]{};
-            dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+            dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
             check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream throwing test");
 
             std::vector<float> speech(6400);
@@ -1055,7 +1069,7 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
             dictate_engine_push_audio(eng, speech.data(), speech.size(), 0.2f);
 
             dictate_poll_snapshot_c snap{};
-            dictate_engine_poll_stream(eng, &snap);
+            dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
             check(!snap.is_finished && std::strlen(snap.error_message) > 0 && snap.committed_text != nullptr,
                   "poll_stream catches all C++ exceptions across C ABI without leaking");
             dictate_poll_snapshot_free(&snap);
@@ -1076,7 +1090,7 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
         check(dictate_engine_set_vocab(eng, "/tmp/dummy_vocab.txt", err, sizeof(err)) == 0,
               "set_vocab caches path while unloaded");
         dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
-        dictate_loaded_model_c *ret = dictate_engine_exchange_model(eng, model, err, sizeof(err));
+        dictate_loaded_model_c *ret = exchange_raw(eng, model, err, sizeof(err));
         check(ret == model && !dictate_engine_is_model_loaded(eng) && std::strlen(err) > 0,
               "exchange_model rejects vocab-failing model without swapping it in and returns new_model for cleanup");
         dictate_model_destroy(ret);
@@ -1086,7 +1100,7 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
         auto good_tr = std::make_unique<RecordingSegmentTranscriber>();
         dictate_loaded_model_c *good_model = dictate::detail::create_test_loaded_model(std::move(good_tr));
         std::snprintf(err, sizeof(err), "stale error text");
-        check(dictate_engine_exchange_model(eng, good_model, err, sizeof(err)) == nullptr &&
+        check(exchange_raw(eng, good_model, err, sizeof(err)) == nullptr &&
                   dictate_engine_is_model_loaded(eng) && err[0] == '\0',
               "successful exchange_model clears stale err_buf to empty string");
 
@@ -1095,7 +1109,7 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
         auto bad_tr2 = std::make_unique<ThrowingTranscriber>();
         bad_tr2->mode = ThrowingTranscriber::Mode::throw_on_vocab;
         dictate_loaded_model_c *bad_model2 = dictate::detail::create_test_loaded_model(std::move(bad_tr2));
-        dictate_loaded_model_c *ret2 = dictate_engine_exchange_model(eng, bad_model2, err, sizeof(err));
+        dictate_loaded_model_c *ret2 = exchange_raw(eng, bad_model2, err, sizeof(err));
         check(ret2 == bad_model2 && dictate_engine_is_model_loaded(eng) && std::strlen(err) > 0,
               "exchange_model vocab failure preserves previously loaded working model");
         dictate_model_destroy(ret2);
@@ -1105,7 +1119,7 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
         auto bad_tr3 = std::make_unique<ThrowingTranscriber>();
         bad_tr3->mode = ThrowingTranscriber::Mode::throw_on_vocab;
         dictate_loaded_model_c *bad_model3 = dictate::detail::create_test_loaded_model(std::move(bad_tr3));
-        dictate_model_destroy(dictate_engine_exchange_model(eng, bad_model3, err, sizeof(err)));
+        dictate_model_destroy(exchange_raw(eng, bad_model3, err, sizeof(err)));
         err[0] = '\0';
         check(dictate_engine_set_vocab(eng, "/tmp/other_vocab.txt", err, sizeof(err)) == 6 && std::strlen(err) > 0,
               "dictate_engine_set_vocab catches exception and returns 6");
@@ -1186,7 +1200,7 @@ void test_idle_scratch_reclaim_ffi() {
     TrimTrackingTranscriber *tr = tr_ptr.get();
     dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr_ptr));
     char err[256]{};
-    dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+    dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
 
     // 1. Batch WAV transcription grows scratch; concurrent trim_scratch while in flight MUST return false.
     const fs::path wav_path = fs::temp_directory_path() / "dictate_ffi_trim_test.wav";
@@ -1199,7 +1213,7 @@ void test_idle_scratch_reclaim_ffi() {
     dictate_batch_result_c batch1{};
     int batch_rc = -1;
     std::thread batch_worker([&] {
-        batch_rc = dictate_engine_transcribe_wav(eng, wav_path.c_str(), &batch1, err, sizeof(err));
+        batch_rc = dictate_engine_transcribe_wav(eng, wav_path.c_str(), nullptr, true, &batch1, err, sizeof(err));
     });
     const auto deadline1 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!tr->entered_in_flight.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline1)
@@ -1222,7 +1236,7 @@ void test_idle_scratch_reclaim_ffi() {
     // 3. Subsequent batch transcription after trim succeeds and produces identical output.
     tr->hold_in_flight.store(false, std::memory_order_release);
     dictate_batch_result_c batch2{};
-    check(dictate_engine_transcribe_wav(eng, wav_path.c_str(), &batch2, err, sizeof(err)) == 0 && batch2.text &&
+    check(dictate_engine_transcribe_wav(eng, wav_path.c_str(), nullptr, true, &batch2, err, sizeof(err)) == 0 && batch2.text &&
               std::strcmp(batch2.text, batch1.text) == 0,
           "subsequent transcribe_wav after trim_scratch produces identical text");
     dictate_batch_result_free(&batch1);
@@ -1240,7 +1254,7 @@ void test_idle_scratch_reclaim_ffi() {
     tr->release_in_flight.store(false, std::memory_order_release);
     tr->hold_in_flight.store(true, std::memory_order_release);
     dictate_poll_snapshot_c snap{};
-    std::thread poller([&] { dictate_engine_poll_stream(eng, &snap); });
+    std::thread poller([&] { dictate_engine_poll_stream(eng, 0u, nullptr, &snap); });
     const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!tr->entered_in_flight.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline2)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1260,7 +1274,7 @@ void test_idle_scratch_reclaim_ffi() {
     check(dictate_engine_trim_scratch(eng), "trim_scratch succeeds after stop_stream returns to idle");
     check(tr->trim_calls.load(std::memory_order_acquire) == 2 && tr->fake_scratch.capacity() == 0u,
           "post-stop trim_scratch reclaims scratch cleanly");
-    dictate_engine_poll_stream(eng, &snap);
+    dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
     check(snap.committed_text && snap.committed_text[0] == '\0' && snap.committed_confidence_count == 0u,
           "trim_scratch clears and releases session_committed and session_committed_confs");
     dictate_poll_snapshot_free(&snap);
@@ -1308,7 +1322,7 @@ void test_ffi_confidence_attribution_and_future_cursor_reset_guard() {
         dictate_engine_c *eng = dictate_engine_create();
         dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
         char err[256]{};
-        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
         check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for conf test");
 
         // Feed audio incrementally across 40 ticks (80 ms each = 3.2 s) so "the cat" commits before "and the dog".
@@ -1319,7 +1333,7 @@ void test_ffi_confidence_attribution_and_future_cursor_reset_guard() {
                 chunk[i] = voiced ? ((i & 1u) ? 0.2f : -0.2f) : 0.f;
             dictate_engine_push_audio(eng, chunk.data(), chunk.size(), voiced ? 0.2f : 0.f);
             dictate_poll_snapshot_c snap{};
-            dictate_engine_poll_stream(eng, &snap);
+            dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
             dictate_poll_snapshot_free(&snap);
         }
         dictate_poll_snapshot_c fin{};
@@ -1340,22 +1354,22 @@ void test_ffi_confidence_attribution_and_future_cursor_reset_guard() {
         dictate_engine_destroy(eng);
     }
 
-    // 2. Flow 3: Legacy dictate_engine_reset_segment() clamps future cursors against write_cursor() so post-reset
+    // 2. Flow 3: Legacy dictate::detail::reset_segment_at_for_test() clamps future cursors against write_cursor() so post-reset
     //    audio is never discarded permanently.
     {
         auto tr = std::make_unique<RecordingSegmentTranscriber>();
         dictate_engine_c *eng = dictate_engine_create();
         dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
         char err[256]{};
-        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
         check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for future cursor");
 
         std::vector<float> pre(1280, 0.2f);
         dictate_engine_push_audio(eng, pre.data(), pre.size(), 0.2f);
         const size_t cur_w = dictate_engine_write_cursor(eng);
         // Pass a wildly future cursor (cur_w + 1000000) and SIZE_MAX.
-        dictate_engine_reset_segment(eng, cur_w + 1000000u);
-        dictate_engine_reset_segment(eng, SIZE_MAX);
+        dictate::detail::reset_segment_at_for_test(eng, cur_w + 1000000u);
+        dictate::detail::reset_segment_at_for_test(eng, SIZE_MAX);
 
         // Push post-reset audio: MUST survive cleanly (not discarded by a pinned future cursor).
         std::vector<float> post(3200);
@@ -1363,7 +1377,7 @@ void test_ffi_confidence_attribution_and_future_cursor_reset_guard() {
             post[i] = (i & 1u) ? 0.25f : -0.25f;
         dictate_engine_push_audio(eng, post.data(), post.size(), 0.25f);
         dictate_poll_snapshot_c snap{};
-        dictate_engine_poll_stream(eng, &snap);
+        dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
         check(std::fabs(snap.recorded_audio_sec - double(post.size()) / 16000.0) < 1e-9,
               "future cursor clamped in dictate_engine_reset_segment so subsequent audio survives intact");
         dictate_poll_snapshot_free(&snap);
@@ -1372,16 +1386,15 @@ void test_ffi_confidence_attribution_and_future_cursor_reset_guard() {
         dictate_engine_destroy(eng);
     }
 
-    // 3. Wrap-safe 2^64 modular cursor clamping in dictate_engine_reset_segment():
-    //    When write_cursor wraps past 2^64 while target_write_cursor is pre-wrap (~size_t(0) - 20u),
-    //    std::min(req_cursor, now_cursor) falsely picked the wrapped now_cursor and wiped post-cut audio.
+    // 3. Wrap-safe 2^64 modular cursor clamping in dictate::detail::reset_segment_at_for_test():
+    //    When write_cursor wraps past 2^64 while target_write_cursor is pre-wrap (~size_t(0) - 20u), //    std::min(req_cursor, now_cursor) falsely picked the wrapped now_cursor and wiped post-cut audio.
     {
         constexpr size_t kInitCursor = ~size_t(0) - 100u;
         auto tr = std::make_unique<RecordingSegmentTranscriber>();
         dictate_engine_c *eng = dictate::detail::create_test_engine_at_cursor(kInitCursor);
         dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
         char err[256]{};
-        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
         check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream near 2^64 wrap");
 
         std::vector<float> pre(80, 0.2f);
@@ -1396,17 +1409,17 @@ void test_ffi_confidence_attribution_and_future_cursor_reset_guard() {
         const size_t wrapped_w = dictate_engine_write_cursor(eng);
         check(wrapped_w < cut_pre_wrap, "write_cursor wrapped across 2^64");
 
-        dictate_engine_reset_segment(eng, cut_pre_wrap);
+        dictate::detail::reset_segment_at_for_test(eng, cut_pre_wrap);
         dictate_poll_snapshot_c snap{};
-        dictate_engine_poll_stream(eng, &snap);
+        dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
         check(std::fabs(snap.recorded_audio_sec - double(post.size()) / 16000.0) < 1e-9,
               "dictate_engine_reset_segment preserves all 3200 post-cut samples across 2^64 cursor wrap");
         dictate_poll_snapshot_free(&snap);
 
         // Also clamp a future cursor across the wrapped boundary without discarding subsequent audio.
-        dictate_engine_reset_segment(eng, wrapped_w + 500000u);
+        dictate::detail::reset_segment_at_for_test(eng, wrapped_w + 500000u);
         dictate_engine_push_audio(eng, post.data(), 1600u, 0.25f);
-        dictate_engine_poll_stream(eng, &snap);
+        dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
         check(std::fabs(snap.recorded_audio_sec - 1600.0 / 16000.0) < 1e-9,
               "dictate_engine_reset_segment clamps future cursor cleanly after 2^64 wrap");
         dictate_poll_snapshot_free(&snap);
@@ -1420,17 +1433,17 @@ void test_ffi_stream_dropped_samples_propagation() {
     check(dictate_engine_dropped_samples(nullptr) == 0u && dictate_engine_stream_dropped_samples(nullptr) == 0u,
           "null engine reports 0 lifetime and stream dropped samples");
     const float sample4[4] = {0.1f, -0.1f, 0.2f, -0.2f};
-    check(dictate_engine_push_audio_checked(nullptr, sample4, 4u, 0.15f) == 0u,
-          "dictate_engine_push_audio_checked(nullptr) returns 0");
+    check(dictate_engine_push_audio(nullptr, sample4, 4u, 0.15f) == 0u,
+          "dictate_engine_push_audio(nullptr) returns 0");
 
     auto tr = std::make_unique<RecordingSegmentTranscriber>();
     dictate_engine_c *eng = dictate_engine_create();
     dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
     char err[256]{};
-    dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+    dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
 
     // 1. Pushing while not streaming rejects cleanly with 0 accepted and 0 dropped.
-    check(dictate_engine_push_audio_checked(eng, sample4, 4u, 0.15f) == 0u &&
+    check(dictate_engine_push_audio(eng, sample4, 4u, 0.15f) == 0u &&
               dictate_engine_stream_dropped_samples(eng) == 0u && dictate_engine_dropped_samples(eng) == 0u,
           "push_audio_checked while idle returns 0 without incrementing drop counters");
 
@@ -1442,12 +1455,12 @@ void test_ffi_stream_dropped_samples_propagation() {
     bool all_accepted = true;
     bool all_zero_snap_drops = true;
     for (size_t step = 0; step < 80u; ++step) {
-        const size_t kept = dictate_engine_push_audio_checked(eng, chunk.data(), chunk.size(), 0.2f);
+        const size_t kept = dictate_engine_push_audio(eng, chunk.data(), chunk.size(), 0.2f);
         if (kept != chunk.size())
             all_accepted = false;
         if ((step % 4u) == 3u) {
             dictate_poll_snapshot_c snap{};
-            dictate_engine_poll_stream(eng, &snap);
+            dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
             if (snap.dropped_samples != 0u)
                 all_zero_snap_drops = false;
             dictate_poll_snapshot_free(&snap);
@@ -1470,12 +1483,12 @@ void test_ffi_stream_dropped_samples_propagation() {
     std::vector<float> full_void_overflow(2000u, 0.1f);
     std::vector<float> full_checked_overflow(500u, -0.1f);
 
-    check(dictate_engine_push_audio_checked(eng, first_fill.data(), first_fill.size(), 0.2f) == first_fill.size() &&
+    check(dictate_engine_push_audio(eng, first_fill.data(), first_fill.size(), 0.2f) == first_fill.size() &&
               dictate_engine_stream_dropped_samples(eng) == 0u && dictate_engine_dropped_samples(eng) == 0u,
           "fill below ring capacity accepts all samples with 0 drops");
 
     const size_t partial_kept =
-        dictate_engine_push_audio_checked(eng, partial_overflow.data(), partial_overflow.size(), 0.2f);
+        dictate_engine_push_audio(eng, partial_overflow.data(), partial_overflow.size(), 0.2f);
     const uint64_t expected_after_partial = uint64_t(partial_overflow.size() - 5536u); // 4464
     check(partial_kept == 5536u && dictate_engine_stream_dropped_samples(eng) == expected_after_partial &&
               dictate_engine_dropped_samples(eng) == expected_after_partial,
@@ -1490,14 +1503,14 @@ void test_ffi_stream_dropped_samples_propagation() {
 
     // Checked push while completely full returns 0 and increments both counters.
     const size_t full_kept =
-        dictate_engine_push_audio_checked(eng, full_checked_overflow.data(), full_checked_overflow.size(), 0.1f);
+        dictate_engine_push_audio(eng, full_checked_overflow.data(), full_checked_overflow.size(), 0.1f);
     const uint64_t expected_total = expected_after_void + uint64_t(full_checked_overflow.size()); // 6964
     check(full_kept == 0u && dictate_engine_stream_dropped_samples(eng) == expected_total &&
               dictate_engine_dropped_samples(eng) == expected_total,
           "checked push_audio on full ring returns 0 and counts all 6964 dropped samples");
 
     dictate_poll_snapshot_c poll_ov{};
-    dictate_engine_poll_stream(eng, &poll_ov);
+    dictate_engine_poll_stream(eng, 0u, nullptr, &poll_ov);
     check(!poll_ov.is_finished && poll_ov.dropped_samples == expected_total,
           "poll_stream snapshot propagates exact per-stream dropped_samples (6964)");
     dictate_poll_snapshot_free(&poll_ov);
@@ -1513,10 +1526,10 @@ void test_ffi_stream_dropped_samples_propagation() {
     check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start fresh stream after overflow");
     check(dictate_engine_stream_dropped_samples(eng) == 0u && dictate_engine_dropped_samples(eng) == expected_total,
           "start_stream resets stream_dropped_samples to 0 while preserving monotonic lifetime dropped_samples");
-    check(dictate_engine_push_audio_checked(eng, chunk.data(), chunk.size(), 0.2f) == chunk.size(),
+    check(dictate_engine_push_audio(eng, chunk.data(), chunk.size(), 0.2f) == chunk.size(),
           "fresh stream accepts audio cleanly");
     dictate_poll_snapshot_c fresh_poll{};
-    dictate_engine_poll_stream(eng, &fresh_poll);
+    dictate_engine_poll_stream(eng, 0u, nullptr, &fresh_poll);
     check(!fresh_poll.is_finished && fresh_poll.dropped_samples == 0u,
           "fresh stream poll snapshot reports 0 dropped_samples");
     dictate_poll_snapshot_free(&fresh_poll);
@@ -1531,7 +1544,7 @@ void test_ffi_stream_dropped_samples_propagation() {
     // 5. abort_stream resets per-stream drop count to 0 while preserving lifetime counter.
     check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for abort test");
     std::vector<float> over_by_100(kCap + 100u, 0.25f);
-    check(dictate_engine_push_audio_checked(eng, over_by_100.data(), over_by_100.size(), 0.25f) == kCap &&
+    check(dictate_engine_push_audio(eng, over_by_100.data(), over_by_100.size(), 0.25f) == kCap &&
               dictate_engine_stream_dropped_samples(eng) == 100u &&
               dictate_engine_dropped_samples(eng) == expected_total + 100u,
           "single oversized push over kCap+100 accepts kCap and records exactly 100 dropped");
@@ -1557,7 +1570,7 @@ void test_ffi_concurrent_push_boundary_fence_stress() {
     dictate_engine_c *eng = dictate_engine_create();
     dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
     char err[256]{};
-    dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+    dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
 
     constexpr size_t kCap = dictate::SpscSampleRing::capacity;
     std::vector<float> big_chunk(kCap + 2048u);
@@ -1589,7 +1602,7 @@ void test_ffi_concurrent_push_boundary_fence_stress() {
             }
             const float *src = tiny ? tiny_chunk.data() : ((iter & 1u) ? big_chunk.data() : med_chunk.data());
             const size_t len = tiny ? tiny_chunk.size() : ((iter & 1u) ? big_chunk.size() : med_chunk.size());
-            const size_t kept = dictate_engine_push_audio_checked(eng, src, len, 0.2f);
+            const size_t kept = dictate_engine_push_audio(eng, src, len, 0.2f);
             if (tiny && kept > 0u) {
                 uint32_t rem = tiny_push_budget.load(std::memory_order_relaxed);
                 while (rem > 0u &&
@@ -1637,7 +1650,7 @@ void test_ffi_concurrent_push_boundary_fence_stress() {
 
         if ((cycle % 3) == 0) {
             dictate_poll_snapshot_c poll_snap{};
-            dictate_engine_poll_stream(eng, &poll_snap);
+            dictate_engine_poll_stream(eng, 0u, nullptr, &poll_snap);
             dictate_poll_snapshot_free(&poll_snap);
         }
 
@@ -1787,11 +1800,11 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
         void trim_idle_scratch() override {
             if (!engine)
                 return;
-            reset_status_during_trim = dictate_engine_try_reset_inference_cache(engine);
+            reset_status_during_trim = dictate_engine_reset_inference_cache(engine);
             dictate_loaded_model_c *retired = reinterpret_cast<dictate_loaded_model_c *>(0x1);
             char ebuf[128]{};
             exchange_status_during_trim =
-                dictate_engine_exchange_model_v2(engine, &probe_incoming, &retired, ebuf, sizeof(ebuf));
+                dictate_engine_exchange_model(engine, &probe_incoming, &retired, ebuf, sizeof(ebuf));
             if (retired != nullptr)
                 exchange_status_during_trim = DICTATE_FAILED;
         }
@@ -1810,9 +1823,9 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
     // 1. try_reset_inference_cache: invalid, unloaded, ok, busy (streaming/closing/trimming), ok after stop.
     {
         dictate_engine_c *eng = dictate_engine_create();
-        check(dictate_engine_try_reset_inference_cache(nullptr) == DICTATE_INVALID,
+        check(dictate_engine_reset_inference_cache(nullptr) == DICTATE_INVALID,
               "P0.2 try_reset returns DICTATE_INVALID on null engine");
-        check(dictate_engine_try_reset_inference_cache(eng) == DICTATE_NOT_LOADED,
+        check(dictate_engine_reset_inference_cache(eng) == DICTATE_NOT_LOADED,
               "P0.2 try_reset returns DICTATE_NOT_LOADED when unloaded");
 
         auto p_up = std::make_unique<P02ProbeTranscriber>();
@@ -1821,11 +1834,11 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
         dictate_loaded_model_c *m = dictate::detail::create_test_loaded_model(std::move(p_up));
         dictate_loaded_model_c *retired = nullptr;
         char err[256]{};
-        check(dictate_engine_exchange_model_v2(eng, &m, &retired, err, sizeof(err)) == DICTATE_OK &&
+        check(dictate_engine_exchange_model(eng, &m, &retired, err, sizeof(err)) == DICTATE_OK &&
                   m == nullptr && retired == nullptr && dictate_engine_is_model_loaded(eng),
               "P0.2 exchange_model_v2 installs model, nulls incoming, returns null retired");
 
-        check(dictate_engine_try_reset_inference_cache(eng) == DICTATE_OK && p->reset_calls == 1,
+        check(dictate_engine_reset_inference_cache(eng) == DICTATE_OK && p->reset_calls == 1,
               "P0.2 try_reset returns DICTATE_OK when loaded and idle");
 
         auto inc_tr = std::make_unique<P02ProbeTranscriber>();
@@ -1839,10 +1852,10 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
 
         // Alias rejection and null pointer slots.
         dictate_loaded_model_c *alias_slot = nullptr;
-        check(dictate_engine_exchange_model_v2(eng, &alias_slot, &alias_slot, err, sizeof(err)) == DICTATE_INVALID,
+        check(dictate_engine_exchange_model(eng, &alias_slot, &alias_slot, err, sizeof(err)) == DICTATE_INVALID,
               "P0.2 exchange_model_v2 rejects incoming == retired alias");
-        check(dictate_engine_exchange_model_v2(eng, nullptr, &retired, err, sizeof(err)) == DICTATE_INVALID &&
-                  dictate_engine_exchange_model_v2(eng, &alias_slot, nullptr, err, sizeof(err)) == DICTATE_INVALID,
+        check(dictate_engine_exchange_model(eng, nullptr, &retired, err, sizeof(err)) == DICTATE_INVALID &&
+                  dictate_engine_exchange_model(eng, &alias_slot, nullptr, err, sizeof(err)) == DICTATE_INVALID,
               "P0.2 exchange_model_v2 rejects null incoming/retired slots");
 
         // Monotonic nonzero stream_id, paused producer -> close_input DICTATE_BUSY, release -> DICTATE_OK.
@@ -1850,7 +1863,7 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
         check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "P0.2 start stream 1");
         const uint64_t sid1 = dictate_engine_stream_id(eng);
         check(sid1 == 1u, "P0.2 first stream_id is 1");
-        check(dictate_engine_try_reset_inference_cache(eng) == DICTATE_BUSY && p->reset_calls == 1,
+        check(dictate_engine_reset_inference_cache(eng) == DICTATE_BUSY && p->reset_calls == 1,
               "P0.2 try_reset returns DICTATE_BUSY while streaming");
 
         // Stale stream_id rejected on push and close_input.
@@ -1873,7 +1886,7 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
         auto bus_tr = std::make_unique<P02ProbeTranscriber>();
         dictate_loaded_model_c *bus_m = dictate::detail::create_test_loaded_model(std::move(bus_tr));
         dictate_loaded_model_c *bus_ret = reinterpret_cast<dictate_loaded_model_c *>(0x1);
-        check(dictate_engine_exchange_model_v2(eng, &bus_m, &bus_ret, err, sizeof(err)) == DICTATE_BUSY &&
+        check(dictate_engine_exchange_model(eng, &bus_m, &bus_ret, err, sizeof(err)) == DICTATE_BUSY &&
                   bus_m != nullptr && bus_ret == nullptr && dictate_engine_is_streaming(eng),
               "P0.2 exchange_model_v2 returns DICTATE_BUSY when producer is active without sealing stream");
         dictate_model_destroy(bus_m);
@@ -1885,7 +1898,7 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
               "P0.2 close_input clears accepting while preserving closing binding ID");
         check(dictate_engine_push_for_stream(eng, sid1, chunk.data(), chunk.size(), 0.25f) == 0u,
               "P0.2 push_for_stream rejected after close_input");
-        check(dictate_engine_try_reset_inference_cache(eng) == DICTATE_BUSY,
+        check(dictate_engine_reset_inference_cache(eng) == DICTATE_BUSY,
               "P0.2 try_reset stays DICTATE_BUSY while close_requested/active_producer set");
 
         // stop_stream while producer still paused MUST NOT finalize or drop state.
@@ -1909,7 +1922,7 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
         dictate_poll_snapshot_free(&fin);
         check(dictate_engine_close_input(eng, sid1) == DICTATE_STALE,
               "P0.2 close_input returns DICTATE_STALE after stop_stream completes");
-        check(dictate_engine_try_reset_inference_cache(eng) == DICTATE_OK && p->reset_calls == 2,
+        check(dictate_engine_reset_inference_cache(eng) == DICTATE_OK && p->reset_calls == 2,
               "P0.2 try_reset succeeds after stream finishes (gen preserved in upper bits)");
         check(dictate_engine_trim_scratch(eng),
               "P0.2 trim_scratch succeeds after stream finishes (gen preserved in upper bits)");
@@ -1937,7 +1950,7 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
         check(dictate_engine_set_vocab(eng, "/tmp/p02_vocab.txt", err, sizeof(err)) == 0,
               "P0.2 set_vocab sets active vocab path");
         dictate_loaded_model_c *bad_ret = reinterpret_cast<dictate_loaded_model_c *>(0x1);
-        check(dictate_engine_exchange_model_v2(eng, &bad_m, &bad_ret, err, sizeof(err)) == DICTATE_FAILED &&
+        check(dictate_engine_exchange_model(eng, &bad_m, &bad_ret, err, sizeof(err)) == DICTATE_FAILED &&
                   bad_m != nullptr && bad_ret == nullptr && dictate_engine_is_model_loaded(eng),
               "P0.2 exchange_model_v2 failure preserves incoming and active model, nulls retired");
         dictate_model_destroy(bad_m);
@@ -1947,7 +1960,7 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
         auto next_tr = std::make_unique<P02ProbeTranscriber>();
         dictate_loaded_model_c *next_m = dictate::detail::create_test_loaded_model(std::move(next_tr));
         dictate_loaded_model_c *old_ret = nullptr;
-        check(dictate_engine_exchange_model_v2(eng, &next_m, &old_ret, err, sizeof(err)) == DICTATE_OK &&
+        check(dictate_engine_exchange_model(eng, &next_m, &old_ret, err, sizeof(err)) == DICTATE_OK &&
                   next_m == nullptr && old_ret != nullptr && dictate_engine_is_model_loaded(eng),
               "P0.2 exchange_model_v2 swap returns prior model via *retired and nulls *incoming");
         dictate_model_destroy(old_ret);
@@ -1955,7 +1968,7 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
         // exchange_model_v2 null unload.
         dictate_loaded_model_c *null_in = nullptr;
         dictate_loaded_model_c *unloaded_ret = nullptr;
-        check(dictate_engine_exchange_model_v2(eng, &null_in, &unloaded_ret, err, sizeof(err)) == DICTATE_OK &&
+        check(dictate_engine_exchange_model(eng, &null_in, &unloaded_ret, err, sizeof(err)) == DICTATE_OK &&
                   null_in == nullptr && unloaded_ret != nullptr && !dictate_engine_is_model_loaded(eng),
               "P0.2 exchange_model_v2 null unload returns previous model and clears loaded flag");
         dictate_model_destroy(unloaded_ret);
@@ -1971,7 +1984,7 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
         dictate_loaded_model_c *m = dictate::detail::create_test_loaded_model(std::move(p_up));
         dictate_loaded_model_c *retired = nullptr;
         char err[256]{};
-        check(dictate_engine_exchange_model_v2(eng, &m, &retired, err, sizeof(err)) == DICTATE_OK,
+        check(dictate_engine_exchange_model(eng, &m, &retired, err, sizeof(err)) == DICTATE_OK,
               "P0.2 credited poll model install");
         check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0,
               "P0.2 credited poll start stream");
@@ -1993,7 +2006,7 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
               "P0.2 push uncredited c2");
 
         dictate_poll_snapshot_c snap{};
-        check(dictate_engine_poll_credited(eng, sid + 99u, gate, &snap) == DICTATE_STALE,
+        check(dictate_engine_poll_stream(eng, sid + 99u, gate, &snap) == DICTATE_STALE,
               "P0.2 poll_credited rejects stale stream_id without consuming gate credits");
         dictate_poll_snapshot_free(&snap);
 
@@ -2004,14 +2017,14 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
             return m;
         };
 
-        check(dictate_engine_poll_credited(eng, sid, gate, &snap) == DICTATE_OK &&
+        check(dictate_engine_poll_stream(eng, sid, gate, &snap) == DICTATE_OK &&
                   dictate_engine_available_samples(eng) == c2.size() && p->last_seen_samples == c1.size() &&
                   std::fabs(max_abs(p->seen_audio) - 0.25f) < 1e-6f,
               "P0.2 poll_credited drains only credited c1, leaving uncredited c2 in ring");
         dictate_poll_snapshot_free(&snap);
 
         // Now reset while c2 is still uncredited (reset during publish).
-        (void)dictate_reset_segment(eng);
+        (void)dictate_engine_reset_segment(eng);
         dictate_engine_apply_pending_segment_reset(eng);
         check(dictate_engine_available_samples(eng) == 0u, "P0.2 reset discards uncredited c2");
 
@@ -2025,7 +2038,7 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
 
         p->last_seen_samples = 0;
         p->seen_audio.clear();
-        check(dictate_engine_poll_credited(eng, sid, gate, &snap) == DICTATE_OK &&
+        check(dictate_engine_poll_stream(eng, sid, gate, &snap) == DICTATE_OK &&
                   p->last_seen_samples == (c3.size() - c2.size()) &&
                   dictate_engine_available_samples(eng) == c2.size() &&
                   std::fabs(max_abs(p->seen_audio) - 0.50f) < 1e-6f,
@@ -2034,7 +2047,7 @@ void test_p02_stream_binding_close_credited_poll_try_reset_and_exchange_v2() {
 
         // Late credit for discarded c2 finally arrives -> releases remaining 1600 of c3 exactly once.
         (void)dictate_poll_gate_audio_arrived(gate, c2.size());
-        check(dictate_engine_poll_credited(eng, sid, gate, &snap) == DICTATE_OK &&
+        check(dictate_engine_poll_stream(eng, sid, gate, &snap) == DICTATE_OK &&
                   p->last_seen_samples == c3.size() && dictate_engine_available_samples(eng) == 0u &&
                   std::fabs(max_abs(p->seen_audio) - 0.50f) < 1e-6f,
               "P0.2 late credit for discarded c2 reconciles ledger cleanly with zero double-read or pre-reset audio");
@@ -2086,7 +2099,7 @@ int main() {
         dictate_engine_c *eng = dictate_engine_create();
         dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
         char err[256]{};
-        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
         check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for stop reconcile");
         std::vector<float> chunk(1280);
         for (size_t i = 0; i < chunk.size(); ++i)
@@ -2094,7 +2107,7 @@ int main() {
         for (size_t t = 0; t < 15; ++t) {
             dictate_engine_push_audio(eng, chunk.data(), chunk.size(), 0.2f);
             dictate_poll_snapshot_c snap{};
-            dictate_engine_poll_stream(eng, &snap);
+            dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
             dictate_poll_snapshot_free(&snap);
         }
         for (size_t t = 0; t < 5; ++t)
@@ -2139,14 +2152,14 @@ int main() {
         dictate_engine_c *eng = dictate_engine_create();
         dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
         char err[256]{};
-        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
         check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for draft telemetry");
         std::vector<float> speech(6400);
         for (size_t i = 0; i < speech.size(); ++i)
             speech[i] = (i & 1u) ? 0.25f : -0.25f;
         dictate_engine_push_audio(eng, speech.data(), speech.size(), 0.25f);
         dictate_poll_snapshot_c s1{};
-        dictate_engine_poll_stream(eng, &s1);
+        dictate_engine_poll_stream(eng, 0u, nullptr, &s1);
         check(s1.last_draft_offered == 4u && s1.last_draft_accepted == 3u && s1.stream_draft_offered == 4u &&
                   s1.stream_draft_accepted == 3u && s1.last_valid_frames == 40u && s1.last_bucket_frames == 112u &&
                   s1.last_generated_tokens == 5u && s1.last_decoder_steps == 2u &&
@@ -2154,10 +2167,10 @@ int main() {
               "poll_stream propagates per-pass and cumulative draft, frame, token, step, and cache telemetry");
         dictate_poll_snapshot_free(&s1);
 
-        (void)dictate_reset_segment(eng);
+        (void)dictate_engine_reset_segment(eng);
         dictate_engine_apply_pending_segment_reset(eng);
         dictate_poll_snapshot_c s_rst{};
-        dictate_engine_poll_stream(eng, &s_rst);
+        dictate_engine_poll_stream(eng, 0u, nullptr, &s_rst);
         check(s_rst.last_draft_offered == 0u && s_rst.last_draft_accepted == 0u &&
                   s_rst.stream_draft_offered == 0u && s_rst.stream_draft_accepted == 0u &&
                   s_rst.stream_generated_tokens == 0u && s_rst.stream_decoder_steps == 0u &&
@@ -2336,10 +2349,10 @@ int main() {
         probe->engine = eng;
         char err[256]{};
         dictate_loaded_model_c *m = dictate::detail::create_test_loaded_model(std::move(probe_up));
-        dictate_model_destroy(dictate_engine_exchange_model(eng, m, err, sizeof(err)));
+        dictate_model_destroy(exchange_raw(eng, m, err, sizeof(err)));
 
-        dictate_engine_reset_inference_cache(nullptr);
-        dictate_engine_reset_inference_cache(eng);
+        check(dictate_engine_reset_inference_cache(nullptr) == DICTATE_INVALID, "null reset returns INVALID");
+        check(dictate_engine_reset_inference_cache(eng) == DICTATE_OK, "reset returns OK");
         check(probe->reset_calls == 1,
               "dictate_engine_reset_inference_cache forwards to transcriber and ignores null handle");
 
@@ -2354,7 +2367,7 @@ int main() {
             speech[i] = (i & 1u) ? 0.25f : -0.25f;
         write_test_wav_pcm16(wav_path, speech);
         dictate_batch_result_c bres{};
-        check(dictate_engine_transcribe_wav(eng, wav_path.c_str(), &bres, err, sizeof(err)) == 0,
+        check(dictate_engine_transcribe_wav(eng, wav_path.c_str(), nullptr, true, &bres, err, sizeof(err)) == 0,
               "transcribe_wav runs shared BusyOpGuard inspect_plan probe");
         dictate_batch_result_free(&bres);
         std::error_code rm_ec;
@@ -2374,6 +2387,19 @@ int main() {
         const float rms = dictate_hpf_process_block(&hpf, dc.data(), dc.size());
         check(std::isfinite(rms) && std::fabs(dc.back()) < 0.05f,
               "ffi_primitives dictate_hpf_process_block attenuates steady DC below 0.05");
+    }
+
+    {
+        dictate_load_progress_c prog{};
+        check(dictate_engine_load_progress(nullptr, &prog) == DICTATE_INVALID,
+              "load_progress rejects null engine");
+        dictate_engine_c *eng = dictate_engine_create();
+        check(dictate_engine_load_progress(eng, nullptr) == DICTATE_INVALID,
+              "load_progress rejects null output");
+        check(dictate_engine_load_progress(eng, &prog) == DICTATE_OK &&
+                  prog.phase == DICTATE_LOAD_IDLE && prog.completed_stages == 0u && prog.total_stages == 0u,
+              "fresh engine reports IDLE zero-stage load_progress");
+        dictate_engine_destroy(eng);
     }
     if (failures == 0)
         std::puts("ffi_test: all checks passed");

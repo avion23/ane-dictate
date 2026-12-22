@@ -75,24 +75,42 @@ void populate_parsed_manifest(dictate_bundle_manifest_c &out, const BundleManife
 }
 
 
-// Populates full file/SHA-256 metadata when bundle_manifest.json exists; returns DICTATE_MANIFEST_OK or
-// DICTATE_MANIFEST_ERR_UNSAFE_PATH (lightweight pre-v1 manifests without a files table still expose has_bundle_info).
+// Populates full file/SHA-256 metadata when bundle_manifest.json exists; returns DICTATE_MANIFEST_OK when absent
+// or valid, DICTATE_MANIFEST_ERR_UNSAFE_PATH on traversal, and DICTATE_MANIFEST_ERR_INVALID when present but unreadable
+// or malformed.
 int try_populate_manifest_json(const fs::path &bundle_dir, dictate_bundle_manifest_c &out, char *err_buf,
                                size_t err_cap) {
     constexpr uintmax_t kMaxManifestBytes = 4u * 1024u * 1024u;
     std::error_code ec;
     const fs::path manifest_path = bundle_dir / "bundle_manifest.json";
-    if (!fs::is_regular_file(manifest_path, ec))
+    if (!fs::exists(manifest_path, ec)) {
+        if (ec) {
+            write_str(err_buf, err_cap, "cannot stat bundle_manifest.json: " + ec.message());
+            return DICTATE_MANIFEST_ERR_INVALID;
+        }
         return DICTATE_MANIFEST_OK;
+    }
+    if (!fs::is_regular_file(manifest_path, ec) || ec) {
+        write_str(err_buf, err_cap, "bundle_manifest.json is not a regular file");
+        return DICTATE_MANIFEST_ERR_INVALID;
+    }
     const uintmax_t file_size = fs::file_size(manifest_path, ec);
-    if (ec || file_size > kMaxManifestBytes)
-        return DICTATE_MANIFEST_OK;
+    if (ec || file_size > kMaxManifestBytes) {
+        write_str(err_buf, err_cap,
+                  ec ? ("cannot read bundle_manifest.json size: " + ec.message())
+                     : "bundle_manifest.json exceeds 4 MiB limit");
+        return DICTATE_MANIFEST_ERR_INVALID;
+    }
     std::ifstream f(manifest_path, std::ios::binary);
-    if (!f)
-        return DICTATE_MANIFEST_OK;
+    if (!f) {
+        write_str(err_buf, err_cap, "cannot open bundle_manifest.json");
+        return DICTATE_MANIFEST_ERR_INVALID;
+    }
     std::string json_text(static_cast<size_t>(file_size), '\0');
-    if (file_size > 0 && !f.read(json_text.data(), static_cast<std::streamsize>(file_size)))
-        return DICTATE_MANIFEST_OK;
+    if (file_size > 0 && !f.read(json_text.data(), static_cast<std::streamsize>(file_size))) {
+        write_str(err_buf, err_cap, "failed reading bundle_manifest.json");
+        return DICTATE_MANIFEST_ERR_INVALID;
+    }
     try {
         populate_parsed_manifest(out, parse_bundle_manifest(json_text));
     } catch (const std::exception &e) {
@@ -101,7 +119,16 @@ int try_populate_manifest_json(const fs::path &bundle_dir, dictate_bundle_manife
             write_str(err_buf, err_cap, msg);
             return DICTATE_MANIFEST_ERR_UNSAFE_PATH;
         }
+        // Lightweight pre-v1 manifests omit 'precision' or 'files' and still expose has_bundle_info.
+        if (msg.find("missing 'precision'") != std::string_view::npos ||
+            msg.find("missing or empty 'files' table") != std::string_view::npos) {
+            return DICTATE_MANIFEST_OK;
+        }
+        write_str(err_buf, err_cap, msg);
+        return DICTATE_MANIFEST_ERR_INVALID;
     } catch (...) {
+        write_str(err_buf, err_cap, "unknown error parsing bundle_manifest.json");
+        return DICTATE_MANIFEST_ERR_INVALID;
     }
     return DICTATE_MANIFEST_OK;
 }
@@ -213,6 +240,21 @@ int dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter, 
         ManifestGuard guard;
         const auto inspected = inspect_coreml_bundle(dir_path, prec_opt, allow_nested_children);
         if (!inspected.has_value()) {
+            const fs::path root(dir_path);
+            for (const fs::path &candidate : {root, root / "coreml_q4"}) {
+                std::error_code mf_ec;
+                if (fs::exists(candidate / "bundle_manifest.json", mf_ec)) {
+                    const int mf_rc = try_populate_manifest_json(candidate, *guard, err_buf, err_cap);
+                    if (mf_rc != DICTATE_MANIFEST_OK) {
+                        // Retired q8 manifests report NOT_FOUND rather than INVALID for legacy compatibility.
+                        if (err_buf && std::strstr(err_buf, "unknown precision 'q8'") != nullptr) {
+                            err_buf[0] = '\0';
+                            continue;
+                        }
+                        return mf_rc;
+                    }
+                }
+            }
             if (prec_opt.has_value() && dir_contains_uncompiled_mlpackage(dir_path, *prec_opt)) {
                 write_str(err_buf, err_cap,
                           "Found uncompiled .mlpackage; compile .mlmodelc on macOS before deploying to iOS.");

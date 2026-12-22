@@ -11,11 +11,11 @@ namespace dictate {
 // Mono 16 kHz PCM16 or float32 samples of a RIFF/WAVE file, in [-1, 1) for PCM16.
 std::vector<float> read_wav(const std::string &path);
 
-// Sanitizes samples[0..n) in place (NaN becomes 0; +-Inf and out-of-range finite values clamp to [-1, 1]).
+// Sanitizes samples[0..n) in place (NaN and +-Inf become 0; out-of-range finite values clamp to [-1, 1]).
 void sanitize_samples_inplace(float *samples, size_t n) noexcept;
 
-// Appends src[0..n) to `dst` as valid samples: NaN becomes 0 and everything else is clamped to [-1, 1], so audio from
-// a float capture path cannot carry a non-finite value into the detectors or the model.
+// Appends src[0..n) to `dst` as valid samples: NaN and +-Inf become 0 and finite values clamp to [-1, 1], so audio
+// from a float capture path cannot carry a non-finite value into the detectors or the model.
 void append_sanitized(std::vector<float> &dst, const float *src, size_t n);
 
 // Mean square about the cell mean for one 10 ms cell samples[0, sample_rate / 100) (4-wide FP64 NEON).
@@ -73,12 +73,53 @@ bool trailing_silence(const std::vector<float> &samples, size_t tail_samples);
 // What a microphone delivers before it is speech input: a 2nd-order 80 Hz Butterworth high-pass (no DC offset, mains
 // hum or breath puffs) whose first 20 ms fade in linearly (the start pop of an ADC or a Bluetooth link). One sample
 // in, one out, clamped to [-1, 1]; O(1) state.
+namespace detail {
+struct HpfBiquadCoeffs {
+    double b0, b1, b2, a1, a2;
+};
+constexpr double hpf_ct_abs(double x) noexcept DICTATE_NONBLOCKING { return x < 0.0 ? -x : x; }
+constexpr double hpf_ct_cos(double x) noexcept DICTATE_NONBLOCKING {
+    const double x2 = x * x;
+    return 1.0 - x2 * (1.0 / 2.0 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0 - x2 * (1.0 / 40320.0 - x2 / 3628800.0))));
+}
+constexpr double hpf_ct_sin(double x) noexcept DICTATE_NONBLOCKING {
+    const double x2 = x * x;
+    return x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 * (1.0 / 362880.0 - x2 / 39916800.0)))));
+}
+constexpr double hpf_ct_sqrt(double v) noexcept DICTATE_NONBLOCKING {
+    double x = v;
+    for (int i = 0; i < 16; ++i)
+        x = 0.5 * (x + v / x);
+    return x;
+}
+constexpr HpfBiquadCoeffs make_hpf_80hz() noexcept DICTATE_NONBLOCKING {
+    constexpr double pi = 3.14159265358979323846;
+    constexpr double w0 = 2.0 * pi * 80.0 / double(sample_rate);
+    constexpr double cos_w0 = hpf_ct_cos(w0);
+    constexpr double alpha = hpf_ct_sin(w0) / hpf_ct_sqrt(2.0);
+    constexpr double inv_a0 = 1.0 / (1.0 + alpha);
+    constexpr double b0 = 0.5 * (1.0 + cos_w0) * inv_a0;
+    return HpfBiquadCoeffs{b0, -(1.0 + cos_w0) * inv_a0, b0, -2.0 * cos_w0 * inv_a0, (1.0 - alpha) * inv_a0};
+}
+inline constexpr HpfBiquadCoeffs kHpf80HzCoeffs = make_hpf_80hz();
+// Compile-time proof of 80 Hz Butterworth HPF: exact DC rejection, exact bilinear Nyquist unity gain, and Jury IIR stability.
+static_assert(hpf_ct_abs(kHpf80HzCoeffs.b0 + kHpf80HzCoeffs.b1 + kHpf80HzCoeffs.b2) < 1e-15 &&
+              hpf_ct_abs((kHpf80HzCoeffs.b0 - kHpf80HzCoeffs.b1 + kHpf80HzCoeffs.b2) /
+                             (1.0 - kHpf80HzCoeffs.a1 + kHpf80HzCoeffs.a2) -
+                         1.0) < 1e-14 &&
+              hpf_ct_abs(kHpf80HzCoeffs.a2) < 1.0 &&
+              (1.0 + kHpf80HzCoeffs.a1 + kHpf80HzCoeffs.a2) > 0.0 &&
+              (1.0 - kHpf80HzCoeffs.a1 + kHpf80HzCoeffs.a2) > 0.0);
+} // namespace detail
+
 class HighPassFilter {
     double z1_ = 0.0, z2_ = 0.0;
     size_t seen_ = 0; // samples faded in so far, up to fade_in_samples
 
   public:
+    using BiquadCoeffs = detail::HpfBiquadCoeffs;
     static constexpr size_t fade_in_samples = sample_rate / 50;
+    static constexpr BiquadCoeffs coeffs_80hz = detail::kHpf80HzCoeffs;
     constexpr HighPassFilter() noexcept = default;
     constexpr HighPassFilter(double z1, double z2, size_t seen) noexcept DICTATE_NONBLOCKING
         : z1_(z1), z2_(z2), seen_(seen) {}

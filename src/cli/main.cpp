@@ -536,7 +536,7 @@ std::optional<std::string> daemon_transcript(const Args &a, const std::string &i
         return std::nullopt;
     try {
         return unwrap_ipc_reply(*reply);
-    } catch (...) {
+    } catch (const std::runtime_error &) {
         return std::nullopt; // a WAV the daemon refuses (stereo, 44.1 kHz) is decoded here
     }
 }

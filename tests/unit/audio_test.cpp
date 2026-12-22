@@ -450,8 +450,19 @@ int main() {
         for (const float x : clean)
             finite = finite && std::isfinite(x) && std::fabs(x) <= 1.f;
         check(finite, "append_sanitized leaves only finite samples in [-1, 1]");
-        check(clean[101] == 0.f && clean[201] == 1.f && clean[301] == -1.f && clean[401] == 1.f && clean[501] == -1.f,
-              "append_sanitized maps NaN to 0 and clamps the rest");
+        check(clean[101] == 0.f && clean[201] == 0.f && clean[301] == 0.f && clean[401] == 1.f && clean[501] == -1.f,
+              "append_sanitized maps NaN/+-Inf to 0 and clamps finite values");
+        // Verify bit-for-bit parity between NEON sanitize_samples_inplace and scalar detail::sanitize_unit_f32.
+        float batch[6] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                          -std::numeric_limits<float>::infinity(), -2.5f, 0.25f, 3.0f};
+        float scalar[6];
+        for (size_t i = 0; i < 6; ++i)
+            scalar[i] = detail::sanitize_unit_f32(batch[i]);
+        sanitize_samples_inplace(batch, 6);
+        bool parity = true;
+        for (size_t i = 0; i < 6; ++i)
+            parity = parity && (batch[i] == scalar[i]);
+        check(parity, "sanitize_samples_inplace matches sanitize_unit_f32 on NaN/+-Inf/clamps");
         check(clean[51] == raw[50], "append_sanitized keeps valid samples bit-exact");
         check(!is_silent(clean), "sanitized speech is detected again");
         append_sanitized(clean, nullptr, 0);
@@ -573,7 +584,7 @@ int main() {
         const float raw[] = {0.25f, nan, 2.f, -3.f, inf, -inf, -0.5f};
         constexpr size_t raw_n = sizeof raw / sizeof raw[0];
         const auto sanitized = [](const float *p, size_t n) {
-            const float want[] = {0.25f, 0.f, 1.f, -1.f, 1.f, -1.f, -0.5f};
+            const float want[] = {0.25f, 0.f, 1.f, -1.f, 0.f, 0.f, -0.5f};
             return std::equal(p, p + n, want);
         };
         for (const auto mode : {SampleWindow::Mode::unbounded, SampleWindow::Mode::sliding_window}) {

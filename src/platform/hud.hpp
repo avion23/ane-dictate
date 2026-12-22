@@ -26,7 +26,9 @@ enum class HudPresentation : uint8_t {
 
 // Native macOS non-activating floating HUD backed by an accessory NSApplication on the main thread: a fixed
 // 300 x 38 pt capsule with a level/status zone on the left and one text row that never moves (typed and pending words).
-// Must be constructed, run(), and destroyed on the main thread; all setters and stop() are thread-safe.
+// Must be constructed, run(), and destroyed on the main thread.
+// Thread-safety contract: set() is single-producer; set_level()/set_decidedness() are wait-free and MUST NOT run
+// concurrently with ~Hud() (callers must stop/quiesce audio callbacks before destroying Hud). stop() is thread-safe.
 class Hud {
     struct State;
     std::shared_ptr<State> state_;

@@ -93,6 +93,8 @@ struct LoadedCohereCoreML {
 };
 
 LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision precision, CoreMLBuckets buckets,
-                                      const BundleInfo *bundle_info = nullptr);
+                                      const BundleInfo *bundle_info = nullptr,
+                                      CoreMLLoadProgressFn on_progress = nullptr,
+                                      void *progress_ctx = nullptr);
 
 } // namespace dictate::cohere::loader

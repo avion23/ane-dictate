@@ -448,26 +448,33 @@ void test_ax_text_surface_injection_and_fallbacks() {
 
 void test_accessibility_status_report() {
     const std::string bin = "/opt/homebrew/Cellar/ane-dictate/0.10.0/bin/ane-dictate";
-    const auto s1 = format_accessibility_status(true, std::string("OK idle"), bin);
+    auto fmt = [&](bool trusted, const std::optional<std::string> &daemon_status) {
+        DoctorAccessibilityContext ctx{};
+        ctx.process_trusted = trusted;
+        ctx.daemon_status = daemon_status;
+        ctx.cli_binary_path = bin;
+        return format_doctor_accessibility_status(ctx);
+    };
+    const auto s1 = fmt(true, std::string("OK idle"));
     check(s1.find("trusted") != std::string::npos && s1.find("not trusted") == std::string::npos,
           "daemon trusted + shell trusted reports trusted");
 
-    const auto s2 = format_accessibility_status(false, std::string("OK idle"), bin);
+    const auto s2 = fmt(false, std::string("OK idle"));
     check(s2.find("trusted for running daemon") != std::string::npos,
           "daemon trusted + untrusted shell reports running daemon as trusted");
 
-    const auto s3 = format_accessibility_status(true, std::string("OK idle (waiting for Accessibility)"), bin);
+    const auto s3 = fmt(true, std::string("OK idle (waiting for Accessibility)"));
     check(s3.find("daemon not trusted") != std::string::npos && s3.find(bin) != std::string::npos,
           "untrusted daemon + trusted shell clearly flags daemon as not trusted");
 
-    const auto s4 = format_accessibility_status(false, std::string("OK recording (waiting for Accessibility)"), bin);
+    const auto s4 = fmt(false, std::string("OK recording (waiting for Accessibility)"));
     check(s4.find("daemon not trusted") != std::string::npos,
           "untrusted daemon + untrusted shell flags daemon as not trusted");
 
-    const auto s5 = format_accessibility_status(true, std::nullopt, bin);
+    const auto s5 = fmt(true, std::nullopt);
     check(s5.find("daemon not running") != std::string::npos, "offline + trusted shell notes daemon not running");
 
-    const auto s6 = format_accessibility_status(false, std::nullopt, bin);
+    const auto s6 = fmt(false, std::nullopt);
     check(s6.find("not trusted") != std::string::npos && s6.find(bin) != std::string::npos,
           "offline + untrusted shell reports not trusted with binary path");
 
