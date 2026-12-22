@@ -725,6 +725,8 @@ def run_cohere_pipeline(
     decoder_q4: bool = False,
     decoder_q4_policy: DecoderQ4Policy | str | None = None,
     w4_per_tensor_row_scale: bool = False,
+    w3_ops: set[str] | None = None,
+    skip_enc_layers: Sequence[int] | None = None,
     dry_run: bool = False,
     allow_derived_source: bool = False,
     allow_missing_fp8_scales: bool = False,
@@ -920,6 +922,10 @@ def run_cohere_pipeline(
             export_kwargs["multifunction"] = True
         if w4_per_tensor_row_scale:
             export_kwargs["w4_per_tensor_row_scale"] = True
+        if w3_ops:
+            export_kwargs["w3_ops"] = set(w3_ops)
+        if skip_enc_layers:
+            export_kwargs["skip_enc_layers"] = [int(i) for i in skip_enc_layers]
         if eff_dec_policy is not DecoderQ4Policy.NONE:
             export_kwargs["decoder_q4_policy"] = eff_dec_policy.value
         if allow_missing_fp8_scales:
@@ -1112,6 +1118,17 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         "--buckets",
         default="112",
         help="Comma-separated encoder frame capacities (e.g. '112' or '32,112').",
+    )
+    parser.add_argument(
+        "--w3-ops-json",
+        type=Path,
+        default=None,
+        help="Optional JSON file listing encoder op names to quantize to 3-bit ANE LUTs (PrecisionTier.W3_LUT).",
+    )
+    parser.add_argument(
+        "--skip-enc-layers",
+        default="",
+        help="Optional comma-separated encoder layer indices to skip (e.g. '17,19,24,29').",
     )
     parser.add_argument(
         "--multifunction",
@@ -1353,7 +1370,7 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
                 print(
                     f"[cohere-pipeline verify] PASS variant={res['model_variant']} precision={res['precision']} "
                     f"buckets={res['buckets']} stages={res['stages_per_bucket']} "
-                    f"FP16={tc['fp16']} Q8={tc['q8_channel']} W4={tc['w4_lut']} "
+                    f"FP16={tc['fp16']} Q8={tc['q8_channel']} W4={tc['w4_lut']} W3={tc.get('w3_lut', 0)} "
                     f"max_q8_fp8={ml['max_q8_fp8_scale']} vitality_cos={vit.get('max_unused_centroid_cos')} "
                     f"peak_rss={rss_mib:.1f} MiB elapsed={res['elapsed_s']}s"
                 )
@@ -1370,6 +1387,14 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
     buckets = tuple(int(x.strip()) for x in str(args.buckets).split(",") if x.strip())
     if not buckets:
         raise ValueError("--buckets must contain at least one positive integer")
+    w3_ops_arg: set[str] | None = None
+    w3_path = getattr(args, "w3_ops_json", None)
+    if w3_path is not None:
+        raw_w3 = json.loads(Path(w3_path).read_text(encoding="utf-8"))
+        w3_list = raw_w3["w3_ops"] if isinstance(raw_w3, dict) else raw_w3
+        w3_ops_arg = {str(x) for x in w3_list}
+    skip_raw = str(getattr(args, "skip_enc_layers", "") or "")
+    skip_layers_arg = [int(x.strip()) for x in skip_raw.split(",") if x.strip()]
     res = run_cohere_pipeline(
         args.model,
         args.out,
@@ -1379,6 +1404,8 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
         decoder_q4=bool(getattr(args, "decoder_q4", False)),
         decoder_q4_policy=getattr(args, "decoder_q4_policy", None),
         w4_per_tensor_row_scale=bool(getattr(args, "w4_per_tensor_row_scale", False)),
+        w3_ops=w3_ops_arg,
+        skip_enc_layers=skip_layers_arg or None,
         dry_run=bool(args.dry_run),
         allow_derived_source=bool(args.allow_derived_source),
         allow_missing_fp8_scales=bool(args.allow_missing_fp8_scales),

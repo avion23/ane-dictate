@@ -12,6 +12,13 @@
 namespace dictate {
 struct LongAudioPipeline;
 
+// Uncertainty-gated length-normalized micro-beam search settings (width <= 1 disables beam search).
+struct BeamConfig {
+    int width = 1;
+    float margin_tau = 0.5f;
+    double length_alpha = 0.8;
+};
+
 // A speech model loaded once; 16 kHz mono samples in, one line of text out.
 class Transcriber {
     friend struct LongAudioPipeline;
@@ -35,6 +42,9 @@ class Transcriber {
         size_t exact_window_hits = 0;
         size_t cross_kv_reuses = 0;
         size_t l0_prompt_reuses = 0;
+        // Uncertainty-gated micro-beam search counters.
+        size_t beam_triggered = 0;
+        size_t beam_changed = 0;
         // Overlapped wall-clock duration when a heterogeneous backend pipelines ANE and CPU across chunks (0 = serial).
         double elapsed_ms = 0.0;
     };
@@ -86,6 +96,8 @@ class Transcriber {
     virtual void set_active_languages(LanguageMask mask) { (void)mask; }
     // Toggles native decoder disfluency cleanup vs. verbatim mode on models with prompt-controlled modes (Cohere).
     virtual void set_clean_mode(bool clean) { (void)clean; }
+    // Configures optional uncertainty-gated length-normalized micro-beam search (width <= 1 keeps greedy decode).
+    virtual void set_beam_config(BeamConfig cfg) { (void)cfg; }
     // Releases reusable intermediate scratch buffers while keeping loaded model weights/stages warm and resident.
     // Must only be called when no transcription is in flight.
     virtual void trim_idle_scratch() {}

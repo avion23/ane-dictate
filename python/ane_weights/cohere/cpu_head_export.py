@@ -54,6 +54,7 @@ def export_cpu_head_and_vocab(
     *,
     decoder_q4: bool = False,
     decoder_q4_policy: DecoderQ4Policy | str | None = None,
+    skipped_encoder_layers: Sequence[int] | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Writes `cpu_head.safetensors` (v2, v3, or v3_hybrid + Matrix8 lm_head + FP32 special embeds)
     and `cohere_vocab.json`."""
@@ -223,6 +224,8 @@ def export_cpu_head_and_vocab(
         "special_ids": sorted(special_ids),
         "pieces": pieces,
     }
+    if skipped_encoder_layers:
+        vocab_payload["skipped_encoder_layers"] = sorted(int(i) for i in skipped_encoder_layers)
     vocab_path = out_dir / "cohere_vocab.json"
     vocab_path.write_text(json.dumps(vocab_payload, ensure_ascii=False), encoding="utf-8")
     return vocab_payload, vitality

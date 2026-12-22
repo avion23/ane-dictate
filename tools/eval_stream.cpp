@@ -89,6 +89,8 @@ struct EvalResult {
     double wall_ms = 0.0;
     size_t valid_frames = 0;  // encoder frames that held audio
     size_t bucket_frames = 0; // frames of the shape buckets they ran in
+    size_t beam_triggered = 0;
+    size_t beam_changed = 0;
 };
 
 void add_timing(EvalResult &r, const Transcriber::Timing &tm) {
@@ -98,6 +100,8 @@ void add_timing(EvalResult &r, const Transcriber::Timing &tm) {
     r.decoder_ms += tm.decoder_ms;
     r.valid_frames += tm.valid_frames;
     r.bucket_frames += tm.bucket_frames;
+    r.beam_triggered += tm.beam_triggered;
+    r.beam_changed += tm.beam_changed;
     r.total_ms += tm.elapsed_ms > 0.0 ? tm.elapsed_ms : (tm.frontend_ms + tm.encoder_ms + tm.decoder_ms);
 }
 
@@ -279,13 +283,14 @@ void print_row(const std::string &wav, Mode mode, size_t n_samples, const EvalRe
                 "\"frontend_ms\":%.2f,\"encoder_ms\":%.2f,\"decoder_ms\":%.2f,\"total_ms\":%.2f,\"wall_ms\":%.2f,"
                 "\"duty_pct\":%.2f,\"mean_commit_lag_ms\":%s,\"p90_commit_lag_ms\":%s,\"word_confs\":%s],"
                 "\"word_lags_ms\":%s],\"last_word_lag_ms\":%s,\"word_commit_ms\":%s],\"valid_frames\":%zu,"
-                "\"bucket_frames\":%zu,\"padding_waste_pct\":%.2f,\"word_starts_ms\":%s],\"word_ends_ms\":%s],"
-                "\"text\":%s}\n",
+                "\"bucket_frames\":%zu,\"padding_waste_pct\":%.2f,\"beam_triggered\":%zu,\"beam_changed\":%zu,"
+                "\"word_starts_ms\":%s],\"word_ends_ms\":%s],\"text\":%s}\n",
                 json_escape(wav).c_str(), mode_name(mode), audio_ms / 1000.0, r.eval_count, r.tick_count,
                 r.frontend_ms, r.encoder_ms, r.decoder_ms, r.total_ms, r.wall_ms, duty_pct,
                 json_number(lag.mean_ms, "%.1f").c_str(), json_number(lag.p90_ms, "%.1f").c_str(), confs.c_str(),
                 lags.c_str(), json_number(last_lag, "%.1f").c_str(), commits.c_str(), r.valid_frames, r.bucket_frames,
-                padding_waste_pct, starts.c_str(), ends.c_str(), json_escape(r.text).c_str());
+                padding_waste_pct, r.beam_triggered, r.beam_changed, starts.c_str(), ends.c_str(),
+                json_escape(r.text).c_str());
 }
 } // namespace
 
@@ -299,6 +304,7 @@ int main(int argc, char **argv) {
         Language lang = Language::detect;
         LanguageMask lang_mask = LanguageMask::all_supported();
         std::optional<bool> clean_mode;
+        BeamConfig beam_cfg{};
         std::vector<std::string> wavs;
 
         for (int i = 1; i < argc; ++i) {
@@ -330,6 +336,14 @@ int main(int argc, char **argv) {
                 clean_mode = true;
             } else if (arg == "--verbatim") {
                 clean_mode = false;
+            } else if (arg == "--beam") {
+                beam_cfg.width = 4;
+                beam_cfg.margin_tau = 0.5f;
+                beam_cfg.length_alpha = 0.8;
+            } else if (arg == "--beam-width" && i + 1 < argc) {
+                beam_cfg.width = std::stoi(argv[++i]);
+            } else if (arg == "--beam-tau" && i + 1 < argc) {
+                beam_cfg.margin_tau = std::stof(argv[++i]);
             } else if (!arg.empty() && arg[0] != '-') {
                 wavs.push_back(arg);
             } else {
@@ -339,7 +353,7 @@ int main(int argc, char **argv) {
         if (model_dir.empty() || wavs.empty()) {
             std::fprintf(stderr, "usage: eval-stream --model DIR [--backend B] [--precision P] "
                                  "[--mode batch|live|both|batch,live] [--lang L] [--clean|--verbatim] "
-                                 "[--vocab PATH] WAV...\n");
+                                 "[--beam] [--beam-width N] [--beam-tau F] [--vocab PATH] WAV...\n");
             return 2;
         }
 
@@ -348,6 +362,8 @@ int main(int argc, char **argv) {
         transcriber->set_active_languages(lang_mask);
         if (clean_mode)
             transcriber->set_clean_mode(*clean_mode);
+        if (beam_cfg.width > 1)
+            transcriber->set_beam_config(beam_cfg);
         if (!vocab_path.empty())
             transcriber->set_vocab(vocab_path);
         const double load_ms = ms_since(load_start);

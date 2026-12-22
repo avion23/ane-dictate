@@ -143,6 +143,7 @@ class TranscriptMode(StrEnum):
 
 
 class PrecisionTier(StrEnum):
+    W3_LUT = "w3_lut"
     W4_LUT = "w4_lut"
     Q8_CHANNEL = "q8_channel"
     FP16 = "fp16"
@@ -461,15 +462,80 @@ def estimate_bundle_footprint_bytes(
     }
 
 
+class RemappedWeights(Mapping[str, np.ndarray]):
+    """Read-only weight mapping that skips selected encoder layers and re-indexes surviving ones `0..N'-1`."""
+
+    def __init__(self, base: Mapping[str, np.ndarray], kept_layers: Sequence[int]) -> None:
+        self._base = base
+        self._kept = tuple(int(i) for i in kept_layers)
+        self._rev: dict[int, int] = {src: dst for dst, src in enumerate(self._kept)}
+
+    def _map_key(self, key: str) -> str:
+        prefix = "encoder.layers."
+        if key.startswith(prefix):
+            rest = key[len(prefix) :]
+            dot = rest.find(".")
+            if dot > 0 and rest[:dot].isdigit():
+                new_l = int(rest[:dot])
+                if 0 <= new_l < len(self._kept):
+                    return f"{prefix}{self._kept[new_l]}{rest[dot:]}"
+                raise KeyError(f"Remapped encoder layer index {new_l} out of range [0, {len(self._kept)})")
+        return key
+
+    def __getitem__(self, key: str) -> np.ndarray:
+        return self._base[self._map_key(key)]
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        try:
+            mapped = self._map_key(key)
+        except KeyError:
+            return False
+        return mapped in self._base
+
+    def __iter__(self):
+        prefix = "encoder.layers."
+        for k in self._base:
+            if k.startswith(prefix):
+                rest = k[len(prefix) :]
+                dot = rest.find(".")
+                if dot > 0 and rest[:dot].isdigit():
+                    src_l = int(rest[:dot])
+                    if src_l not in self._rev:
+                        continue
+                    yield f"{prefix}{self._rev[src_l]}{rest[dot:]}"
+                    continue
+            yield k
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+
+def remap_fp8_scales(fp8_scales: Mapping[str, float], kept_layers: Sequence[int]) -> dict[str, float]:
+    """Remaps `fp8_scales.safetensors` keys from original encoder layer indices to surviving `0..N'-1` indices."""
+    rev = {int(src): dst for dst, src in enumerate(kept_layers)}
+    out: dict[str, float] = {}
+    for k, v in fp8_scales.items():
+        dot = k.find(".")
+        if dot > 0 and k[:dot].isdigit():
+            src_l = int(k[:dot])
+            if src_l in rev:
+                out[f"{rev[src_l]}{k[dot:]}"] = float(v)
+        else:
+            out[k] = float(v)
+    return out
+
+
 def cohere_ane_residual_scale(cfg: CohereConfig) -> float:
     """Safe power-of-two ANE residual-stream gauge scale.
 
-    2.0B (48L) unscaled sink frames reach |h| ~ 6,740 (and L45.ff1.down_proj adds ~3,715 unscaled),
-    so res_scale = 8.0 pushes Stage 2 (L32..L47) past FP16_MAX (65,504) while res_scale = 2.0 keeps
-    peaks <= ~21,000 (3x margin) and L0 h^2 ~ 0.02 (>300x FP16 min normal). Shallower configs (< 48L) keep
-    `cfg.residual_stream_scale`.
+    2.0B (48L, and 40..48L layer-pruned derivatives) unscaled sink frames reach |h| ~ 6,740 (and
+    L45.ff1.down_proj adds ~3,715 unscaled), so res_scale = 8.0 pushes Stage 2 past FP16_MAX (65,504)
+    while res_scale = 2.0 keeps peaks <= ~21,000 (3x margin) and L0 h^2 ~ 0.02 (>300x FP16 min normal).
+    Shallower configs (< 40L) keep `cfg.residual_stream_scale`.
     """
-    if cfg.enc_layers >= 48:
+    if cfg.enc_layers >= 40:
         return float(min(cfg.residual_stream_scale, COHERE_ANE_RESIDUAL_SCALE))
     return float(cfg.residual_stream_scale)
 
@@ -490,10 +556,10 @@ def qk_subnormal_lift_scale(w_q: np.ndarray, w_k: np.ndarray, *, max_lift: float
 
 
 def plan_runtime_ane_stages(cfg: CohereConfig, *, max_layers_per_stage: int = 24) -> list[tuple[int, int]]:
-    """Single-source-of-truth ANE encoder stage ranges (3x16L for 48L 2.0B; 1-stage when <= max_layers_per_stage)."""
+    """Single-source-of-truth ANE stage ranges (3x<=16L for 40..48L 2.0B; 1-stage when <= max_layers_per_stage)."""
     if cfg.enc_layers <= max_layers_per_stage:
         return [(0, cfg.enc_layers)]
-    step = 16 if cfg.enc_layers >= 48 else max_layers_per_stage
+    step = 16 if cfg.enc_layers >= 40 else max_layers_per_stage
     return [(s, min(cfg.enc_layers, s + step)) for s in range(0, cfg.enc_layers, step)]
 
 
@@ -760,12 +826,19 @@ def validate_encoder_op_precision_tiers(
         tier_counts[tier.value] += 1
 
     violations: list[str] = []
-    if precision == "q8" and tier_counts[PrecisionTier.W4_LUT.value] > 0:
+    if precision == "q8" and (
+        tier_counts[PrecisionTier.W4_LUT.value] > 0 or tier_counts[PrecisionTier.W3_LUT.value] > 0
+    ):
         violations.append(
-            f"q8 bundle unexpectedly contains {tier_counts[PrecisionTier.W4_LUT.value]} W4_LUT ops"
+            f"q8 bundle unexpectedly contains {tier_counts[PrecisionTier.W4_LUT.value]} W4_LUT / "
+            f"{tier_counts[PrecisionTier.W3_LUT.value]} W3_LUT ops"
         )
-    if precision == "q4" and tier_counts[PrecisionTier.W4_LUT.value] == 0:
-        violations.append("q4 bundle contains 0 W4_LUT ops")
+    if (
+        precision == "q4"
+        and tier_counts[PrecisionTier.W4_LUT.value] == 0
+        and tier_counts[PrecisionTier.W3_LUT.value] == 0
+    ):
+        violations.append("q4 bundle contains 0 W4_LUT/W3_LUT ops")
 
     max_q8_fp8 = 0.0
     max_q8_op: str | None = None

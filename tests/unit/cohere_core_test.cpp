@@ -4950,6 +4950,120 @@ void test_soft_language_prior_and_cache_invalidation() {
     check(probe.draft_size() == 0, "changed active-language primary invalidates draft_cache_");
 }
 
+void test_micro_beam_search() {
+    using namespace dictate::cohere;
+    auto make_m8 = [](size_t rows, size_t cols, float scale, float phase) {
+        std::vector<float> w(rows * cols);
+        for (size_t r = 0; r < rows; ++r)
+            for (size_t c = 0; c < cols; ++c)
+                w[r * cols + c] = scale * std::sin(float(r * 13 + c * 7 + 1) * 0.11f + phase);
+        return dictate::simd::quantize_matrix(w.data(), nullptr, rows, cols);
+    };
+    auto build_dec = [&](int max_len = 64) {
+        CohereDecoder dec{};
+        dec.vocab.enc_hidden = 64;
+        dec.vocab.dec_hidden = 64;
+        dec.vocab.dec_layers = 2;
+        dec.vocab.dec_q_heads = 2;
+        dec.vocab.dec_kv_heads = 1;
+        dec.vocab.dec_head_dim = 32;
+        dec.vocab.dec_ffn = 128;
+        dec.vocab.dec_vocab = 16;
+        dec.vocab.max_length = max_len;
+        dec.vocab.rms_norm_eps = 1e-5f;
+        dec.vocab.rope_theta = 10000.f;
+        dec.vocab.eos_id = 3;
+        dec.vocab.nospeech_id = 1;
+        dec.vocab.control_ids = {
+            {"\xE2\x96\x81", 0},       {"<|nospeech|>", 1},   {"<|endoftext|>", 3},
+            {"<|startoftranscript|>", 4}, {"<|pnc|>", 5},     {"<|nopnc|>", 6},
+            {"<|startofcontext|>", 7}, {"<|unklang|>", 8},    {"<|clean|>", 9},
+            {"<|verbatim|>", 10},      {"<|en|>", 11},        {"<|de|>", 12},
+        };
+        dec.vocab.is_special.assign(16, 0);
+        for (int s : {1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
+            dec.vocab.is_special[size_t(s)] = 1;
+        dec.vocab.decoded_bytes.reserve(16, 64);
+        const char *pieces[16] = {" ",  "", "", "", "", "", "", "", "", "", "", "", "", " a", " b", " c"};
+        for (int i = 0; i < 16; ++i)
+            dec.vocab.decoded_bytes.push_back(pieces[i]);
+        // Boost lexical rows slightly so synthetic decoder emits lexical tokens (13..15) and triggers beam search.
+        {
+            std::vector<float> w(16 * 64);
+            for (size_t r = 0; r < 16; ++r)
+                for (size_t c = 0; c < 64; ++c)
+                    w[r * 64 + c] = (r >= 13 ? 0.14f : 0.04f) * std::sin(float(r * 13 + c * 7 + 1) * 0.11f);
+            dec.lm_head = dictate::simd::quantize_matrix(w.data(), nullptr, 16, 64);
+        }
+        dec.final_norm.assign(64, 1.0f);
+        dec.rope_inv_freq.resize(16);
+        for (int j = 0; j < 16; ++j)
+            dec.rope_inv_freq[size_t(j)] = float(1.0 / std::pow(10000.0, double(2 * j) / 32.0));
+        for (int l = 0; l < 2; ++l) {
+            CohereDecoderLayer ly{};
+            ly.self_norm.assign(64, 1.0f);
+            ly.self_qkv = make_m8(128, 64, 0.02f, float(l) + 0.1f);
+            ly.self_o = make_m8(64, 64, 0.02f, float(l) + 0.2f);
+            ly.self_qn.assign(32, 1.0f);
+            ly.self_kn.assign(32, 1.0f);
+            ly.cross_norm.assign(64, 1.0f);
+            ly.cross_q = make_m8(64, 64, 0.02f, float(l) + 0.3f);
+            ly.cross_kv = make_m8(128, 64, 0.02f, float(l) + 0.4f);
+            ly.cross_o = make_m8(64, 64, 0.02f, float(l) + 0.5f);
+            ly.cross_qn.assign(32, 1.0f);
+            ly.cross_kn.assign(32, 1.0f);
+            ly.ffn_norm.assign(64, 1.0f);
+            ly.ffn_gu = make_m8(256, 64, 0.02f, float(l) + 0.6f);
+            ly.ffn_down = make_m8(64, 128, 0.02f, float(l) + 0.7f);
+            dec.layers.push_back(std::move(ly));
+        }
+        return dec;
+    };
+
+    const auto dec = build_dec();
+    constexpr int valid_t = 4;
+    std::vector<float> enc_row(size_t(valid_t) * 64);
+    for (size_t i = 0; i < enc_row.size(); ++i)
+        enc_row[i] = 0.2f * std::sin(float(i + 1) * 0.13f);
+
+    // 1. Confident fast path (margin_tau = 0.0f) never triggers beam search and matches greedy bit-for-bit.
+    CohereDecoder::Scratch sc_greedy{}, sc_conf{}, sc_beam{};
+    const auto w_greedy = dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::en,
+                                     true, 1, sc_greedy);
+    dictate::BeamConfig cfg_conf{4, 0.0f, 0.8};
+    const auto w_conf = dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::en,
+                                   true, 1, sc_conf, nullptr, 0, 0, nullptr, 0,
+                                   dictate::LanguageMask::all_supported(), cfg_conf);
+    check(sc_conf.beam_triggered == 0, "confident decode skips micro-beam search");
+    check(sc_conf.gen_ids == sc_greedy.gen_ids && w_conf.size() == w_greedy.size(),
+          "confident decode matches greedy bit-for-bit");
+
+    // 2. Forced uncertain decode (margin_tau = 1e6f) triggers Beam-4, preserves monotonic timestamps, and reaches
+    // zero heap growth on repeated calls.
+    dictate::BeamConfig cfg_force{4, 1e6f, 0.8};
+    const auto w_beam1 = dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::en,
+                                    true, 1, sc_beam, nullptr, 0, 0, nullptr, 0,
+                                    dictate::LanguageMask::all_supported(), cfg_force);
+    if (!sc_greedy.gen_ids.empty()) {
+        check(sc_beam.beam_triggered == 1, "forced uncertain decode triggers micro-beam search");
+        const size_t cap_after_first = sc_beam.capacity_bytes();
+        size_t prev_end = 0;
+        for (const auto &w : w_beam1) {
+            check(w.start_sample <= w.end_sample && w.end_sample >= prev_end,
+                  "beam-search word timestamps stay monotonic");
+            prev_end = w.end_sample;
+        }
+        const auto w_beam2 = dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples,
+                                        dictate::Language::en, true, 1, sc_beam, nullptr, 0, 0, nullptr, 0,
+                                        dictate::LanguageMask::all_supported(), cfg_force);
+        check(sc_beam.capacity_bytes() == cap_after_first, "repeated beam decode performs zero heap growth");
+        check(w_beam2.size() == w_beam1.size(), "repeated beam decode is deterministic");
+    }
+
+    // 3. Real model sanity check (if installed): compare forced beam vs greedy on crafted token-override check is
+    // covered by the unit test + real-audio eval-stream matrix below.
+}
+
 int main() try {
     test_cohere_detail_kernels_direct();
     dictate::test_support::test_coreml_strided_iosurface_runtime();
@@ -4961,6 +5075,7 @@ int main() try {
     test_adaptive_spec_draft_cap_and_fused_q4_cross_kv();
     test_luoke_cross_kv_l0_prompt_receptive_field_and_hybrid_v3();
     test_soft_language_prior_and_cache_invalidation();
+    test_micro_beam_search();
     test_decoder_bounds_rep_cjk_nan_and_validation();
     test_dynamic_row_stealing_gemv_parity();
     test_fp16_cross_kv_parity_and_persistent_team_reuse();

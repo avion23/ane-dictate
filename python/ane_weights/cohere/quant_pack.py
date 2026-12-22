@@ -71,18 +71,18 @@ def is_pre_palettized_q4(w: np.ndarray, *, group_size: int = 32, n_centroids: in
     return True
 
 
-def exact_q4_lut_fn(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Extracts a zero-loss sorted 16-entry FP16 LUT and uint8 indices from a pre-palettized weight group."""
+def exact_lut_fn(group_weight: np.ndarray, *, n_centroids: int = 16) -> tuple[np.ndarray, np.ndarray]:
+    """Extracts a zero-loss sorted `n_centroids`-entry FP16 LUT and uint8 indices from a pre-palettized group."""
     flat = group_weight.reshape(-1)
     if flat.size == 0:
-        return np.zeros(16, dtype=group_weight.dtype), np.empty(0, dtype=np.uint8)
+        return np.zeros(n_centroids, dtype=group_weight.dtype), np.empty(0, dtype=np.uint8)
     if flat.dtype != np.float16 or np.isnan(flat).any():
         uniq, inv = np.unique(flat, return_inverse=True)
-        if uniq.size > 16:
-            raise ValueError(f"Expected <= 16 unique FP16 values per group, got {uniq.size}")
-        lut = np.empty(16, dtype=group_weight.dtype)
+        if uniq.size > n_centroids:
+            raise ValueError(f"Expected <= {n_centroids} unique FP16 values per group, got {uniq.size}")
+        lut = np.empty(n_centroids, dtype=group_weight.dtype)
         lut[: uniq.size] = uniq
-        if uniq.size < 16:
+        if uniq.size < n_centroids:
             lut[uniq.size :] = uniq[-1] if uniq.size > 0 else group_weight.dtype.type(0)
         return lut, inv.astype(np.uint8)
     # O(N) 64 KB L1-resident direct bitset/table over the finite uint16 FP16 domain (0 sort / 0 argsort).
@@ -94,18 +94,28 @@ def exact_q4_lut_fn(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         seen[0x8000] = False
     raw = np.flatnonzero(seen).astype(np.uint16)
     k = int(raw.size)
-    if k > 16:
-        raise ValueError(f"Expected <= 16 unique FP16 values per group, got {k}")
+    if k > n_centroids:
+        raise ValueError(f"Expected <= {n_centroids} unique FP16 values per group, got {k}")
     f_vals = np.sort(raw.view(np.float16))
     table = np.zeros(65536, dtype=np.uint8)
     table[f_vals.view(np.uint16)] = np.arange(k, dtype=np.uint8)
     table[0x8000] = table[0]
     inv = table[u]
-    lut = np.empty(16, dtype=np.float16)
+    lut = np.empty(n_centroids, dtype=np.float16)
     lut[:k] = f_vals
-    if k < 16:
+    if k < n_centroids:
         lut[k:] = f_vals[-1]
     return lut, inv
+
+
+def exact_q4_lut_fn(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Extracts a zero-loss sorted 16-entry FP16 LUT and uint8 indices from a pre-palettized weight group."""
+    return exact_lut_fn(group_weight, n_centroids=16)
+
+
+def exact_q3_lut_fn(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Extracts a zero-loss sorted 8-entry FP16 LUT and uint8 indices from a pre-palettized weight group."""
+    return exact_lut_fn(group_weight, n_centroids=8)
 
 
 def pack_q4_lut_tensor(
@@ -124,12 +134,13 @@ def pack_q4_lut_tensor(
     n_groups = out_c // group_size
     grp_elems = group_size * in_c
     u_all = np.ascontiguousarray(w_f16).view(np.uint16).reshape(n_groups, grp_elems)
-    lut_f16 = np.empty((n_groups, 16), dtype=np.float16)
+    lut_width = 8 if n_centroids <= 8 else 16
+    lut_f16 = np.empty((n_groups, lut_width), dtype=np.float16)
     idx_u8 = np.empty((n_groups, grp_elems), dtype=np.uint8)
     # Reusable 128 KiB L1-resident uint16 bitset + LUT index map (O(N) 0-sort packing across all groups).
     seen = np.zeros(65536, dtype=np.bool_)
     table = np.zeros(65536, dtype=np.uint8)
-    ar16 = np.arange(16, dtype=np.uint8)
+    ar_k = np.arange(lut_width, dtype=np.uint8)
     for g in range(n_groups):
         u = u_all[g]
         seen[u] = True
@@ -140,17 +151,17 @@ def pack_q4_lut_tensor(
         seen[raw] = False
         k = int(raw.size)
         if k > n_centroids:
-            raise RuntimeError(f"GPTQ-W4 output exceeded {n_centroids} FP16 centroids per {group_size} rows")
+            raise RuntimeError(f"GPTQ LUT output exceeded {n_centroids} FP16 centroids per {group_size} rows")
         if k == 0:
             lut_f16[g] = np.float16(0.0)
             idx_u8[g] = np.uint8(0)
             continue
         uniq = np.sort(raw.view(np.float16))
-        table[uniq.view(np.uint16)] = ar16[:k]
+        table[uniq.view(np.uint16)] = ar_k[:k]
         table[0x8000] = table[0]
         idx_u8[g] = table[u]
         lut_f16[g, :k] = uniq
-        if k < 16:
+        if k < lut_width:
             lut_f16[g, k:] = uniq[-1]
     flat_idx = idx_u8.ravel()
     if flat_idx.size & 1:

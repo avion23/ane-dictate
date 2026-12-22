@@ -41,6 +41,7 @@ from ane_weights.cohere.spec import (
     decoder_q4_policy_for_schema,
     expected_cpu_head_keys_for_policy,
     plan_runtime_ane_stages,
+    remap_fp8_scales,
     resolve_encoder_op_fp8_scales,
     validate_bundle_jetsam_budget,
     validate_encoder_op_precision_tiers,
@@ -751,12 +752,17 @@ def audit_cohere_mlmodelc_stage(
                     tier = PrecisionTier.Q8_CHANNEL
                 elif prod_op == "constexpr_lut_to_dense":
                     blobs = mil_blob_args(prod_args + ", " + prod_attrs)
-                    check_blob(blobs, "indices", f"{op_name}.weight", ("uint4", "int4"))
                     _, lut_shape, lut_off = check_blob(blobs, "lut", f"{op_name}.weight", ("fp16",))
                     lut_arr = decode_milblob_tensor(mm, records, lut_off, lut_shape)
                     if not bool(np.any(lut_arr != 0.0)):
                         raise ValueError(f"{mlmodelc_dir.name}: dead all-zero LUT centroids on {op_name}")
-                    tier = PrecisionTier.W4_LUT
+                    lut_k = int(lut_shape[-2]) if len(lut_shape) >= 2 and lut_shape[-1] == 1 else int(lut_shape[-1])
+                    if lut_k == 8:
+                        check_blob(blobs, "indices", f"{op_name}.weight", ("uint3", "int3"))
+                        tier = PrecisionTier.W3_LUT
+                    else:
+                        check_blob(blobs, "indices", f"{op_name}.weight", ("uint4", "int4"))
+                        tier = PrecisionTier.W4_LUT
                 else:
                     raise ValueError(
                         f"{mlmodelc_dir.name}: {op_name} uses disallowed weight producer {prod_op!r} "
@@ -1314,7 +1320,9 @@ def verify_cohere_bundle(
     if manifest_path.is_file():
         manifest_precision = load_strict_json_object(manifest_path).get("precision")
     inferred_precision = (
-        "q4" if any(t is PrecisionTier.W4_LUT for t in primary_op_tiers.values()) else "q8"
+        "q4"
+        if any(t in (PrecisionTier.W4_LUT, PrecisionTier.W3_LUT) for t in primary_op_tiers.values())
+        else "q8"
     )
     resolved_precision = precision or manifest_precision or inferred_precision
     if precision is not None and manifest_precision is not None and precision != manifest_precision:
@@ -1342,6 +1350,17 @@ def verify_cohere_bundle(
         op_fp8_scales: dict[str, float | None] = {}
     else:
         raw_fp8 = load_fp8_scales_safetensors(resolved_fp8_path)
+        skipped_raw = vocab.get("skipped_encoder_layers")
+        if isinstance(skipped_raw, list) and skipped_raw:
+            skip_set = {int(i) for i in skipped_raw}
+            orig_n = cfg.enc_layers + len(skip_set)
+            kept_layers = [li for li in range(orig_n) if li not in skip_set]
+            if len(kept_layers) != cfg.enc_layers:
+                raise ValueError(
+                    f"{bundle_path}: skipped_encoder_layers={sorted(skip_set)} incompatible with "
+                    f"enc_layers={cfg.enc_layers}"
+                )
+            raw_fp8 = remap_fp8_scales(raw_fp8, kept_layers)
         op_fp8_scales = resolve_encoder_op_fp8_scales(
             cfg,
             raw_fp8,

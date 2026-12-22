@@ -942,16 +942,18 @@ def weighted_kmeans_1d_fp16(
 
 
 def quantize_groups_to_sorted_lut(values_2d: np.ndarray, c_matrix: np.ndarray, group_size: int) -> np.ndarray:
-    """L2-tiled nearest-centroid LUT projection using stride-16 1D branchless binary search for 16-entry LUTs."""
+    """L2-tiled nearest-centroid LUT projection using branchless binary search for 8- or 16-entry LUTs."""
     out_c, in_c = values_2d.shape
     n_groups, n_centroids = c_matrix.shape
-    if n_centroids == 16 and out_c > 0 and in_c > 0:
+    if n_centroids in (8, 16) and out_c > 0 and in_c > 0:
+        k_bits = 4 if n_centroids == 16 else 3
         grp_elems = group_size * in_c
-        mids16 = np.empty((n_groups, 16), dtype=np.result_type(values_2d.dtype, c_matrix.dtype))
-        mids16[:, :15] = 0.5 * (c_matrix[:, :-1] + c_matrix[:, 1:])
-        mids16[:, 15] = np.inf
-        m7 = np.ascontiguousarray(mids16[:, 7:8])
-        m_flat = mids16.ravel()
+        mids = np.empty((n_groups, n_centroids), dtype=np.result_type(values_2d.dtype, c_matrix.dtype))
+        mids[:, : n_centroids - 1] = 0.5 * (c_matrix[:, :-1] + c_matrix[:, 1:])
+        mids[:, n_centroids - 1] = np.inf
+        init_mid = (1 << (k_bits - 1)) - 1
+        m_init = np.ascontiguousarray(mids[:, init_mid : init_mid + 1])
+        m_flat = mids.ravel()
         c_flat = np.ascontiguousarray(c_matrix).ravel()
         out = np.empty((n_groups, grp_elems), dtype=c_matrix.dtype)
         tile_g = max(1, min(n_groups, (2 * 1024 * 1024) // max(1, grp_elems * 4)))
@@ -959,6 +961,7 @@ def quantize_groups_to_sorted_lut(values_2d: np.ndarray, c_matrix: np.ndarray, g
         tmp_i32 = np.empty((tile_g, grp_elems), dtype=np.int32)
         cmp_buf = np.empty((tile_g, grp_elems), dtype=np.bool_)
         grp2d = values_2d.reshape(n_groups, grp_elems)
+        steps = ((2, 3), (1, 1), (0, 0)) if n_centroids == 16 else ((1, 1), (0, 0))
         for g0 in range(0, n_groups, tile_g):
             g1 = min(n_groups, g0 + tile_g)
             tg = g1 - g0
@@ -966,12 +969,12 @@ def quantize_groups_to_sorted_lut(values_2d: np.ndarray, c_matrix: np.ndarray, g
             ib = idx_buf[:tg]
             tb = tmp_i32[:tg]
             cb = cmp_buf[:tg]
-            base = (np.arange(g0, g1, dtype=np.int32) << np.int32(4))[:, None]
-            np.greater(v_t, m7[g0:g1], out=cb)
+            base = (np.arange(g0, g1, dtype=np.int32) << np.int32(k_bits))[:, None]
+            np.greater(v_t, m_init[g0:g1], out=cb)
             np.copyto(ib, cb, casting="unsafe")
-            ib <<= np.int32(3)
+            ib <<= np.int32(k_bits - 1)
             ib += base
-            for shift, add_off in ((2, 3), (1, 1), (0, 0)):
+            for shift, add_off in steps:
                 if add_off:
                     np.add(ib, np.int32(add_off), out=tb)
                     np.greater(v_t, m_flat[tb], out=cb)

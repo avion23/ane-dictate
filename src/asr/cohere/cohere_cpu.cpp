@@ -109,6 +109,10 @@ struct DecodeSession {
     const std::array<int, 6> *prompt_ids = nullptr;
     LanguageMask active_languages = LanguageMask::all_supported();
     int hw_state = 0;
+    // Direct greedy logit-margin tracking (best_logit - second_logit) over lexical tokens for beam gating.
+    float min_word_logit_margin = std::numeric_limits<float>::infinity();
+    int first_uncertain_step = -1;
+    float beam_margin_tau = 0.f;
 
     DecodeSession(const CohereDecoder &d, simd::LaneTeam &t, CohereDecoder::Scratch &s, int vt, int act_f, int plen,
                   int mgen, bool clean, const CohereHotwordTrie *hw = nullptr,
@@ -175,6 +179,10 @@ struct DecodeSession {
         sc.decoder_steps = 0;
         sc.cross_kv_reuses = 0;
         sc.l0_prompt_reuses = 0;
+        sc.beam_triggered = 0;
+        sc.beam_changed = 0;
+        min_word_logit_margin = std::numeric_limits<float>::infinity();
+        first_uncertain_step = -1;
     }
 
     // Selects prefetcher-optimal single-token GEMV or L1D-tiled GEMM for both Matrix8 and Q4_b64 Matrix4 projections.
@@ -576,6 +584,35 @@ struct DecodeSession {
 
     // Applies exact FP32 special-token logit overrides (or consumes fused worker-lane summaries), optional
     // acoustically gated Aho-Corasick hotword shallow fusion, selects greedy argmax, and returns true on terminal stop.
+    bool is_lexical_token(int tid) const noexcept {
+        if (tid < 0 || tid >= n_vocab || dec.vocab.is_special[size_t(tid)])
+            return false;
+        const std::string_view bytes = dec.vocab.decoded_bytes[size_t(tid)];
+        for (size_t bi = 0; bi < bytes.size();) {
+            if (is_word_space_byte(bytes[bi])) {
+                ++bi;
+                continue;
+            }
+            size_t bj = bi + 1;
+            while (bj < bytes.size() && !is_word_space_byte(bytes[bj]))
+                ++bj;
+            if (!is_punct_only_slice(std::string_view(bytes.data() + bi, bj - bi)))
+                return true;
+            bi = bj;
+        }
+        return false;
+    }
+
+    void apply_special_overrides_row(float *logits_row, const float *norm_row) const noexcept {
+        for (size_t i = 0; i < dec.special_embeds.ids.size(); ++i) {
+            const int tid = int(dec.special_embeds.ids[i]);
+            if (tid < n_vocab && std::isfinite(logits_row[size_t(tid)])) {
+                logits_row[size_t(tid)] =
+                    dot_neon(norm_row, dec.special_embeds.vecs.data() + i * size_t(d_dec), d_dec);
+            }
+        }
+    }
+
     bool commit_step(float *logits_row, const float *norm_row, const LogitSummary *precomputed = nullptr) {
         LogitSummary ls{};
         if (precomputed) {
@@ -585,13 +622,7 @@ struct DecodeSession {
             if (ls.best_id < 0 || !(ls.z_sum >= 1.0))
                 throw std::runtime_error("cohere: invalid logit summary");
         } else {
-            for (size_t i = 0; i < dec.special_embeds.ids.size(); ++i) {
-                const int tid = int(dec.special_embeds.ids[i]);
-                if (tid < n_vocab && std::isfinite(logits_row[size_t(tid)])) {
-                    logits_row[size_t(tid)] =
-                        dot_neon(norm_row, dec.special_embeds.vecs.data() + i * size_t(d_dec), d_dec);
-                }
-            }
+            apply_special_overrides_row(logits_row, norm_row);
             ls = summarize_logits_chunked(logits_row, n_vocab, int(simd::hook_row_tile));
             if (!std::isfinite(ls.best_logit))
                 throw std::runtime_error("cohere: non-finite decoder logits");
@@ -630,6 +661,14 @@ struct DecodeSession {
                 p2 = ls.z_sum > 0.0 ? float(double(std::exp(ls.second_logit - ls.best_logit)) / ls.z_sum) : 0.f;
             }
             hw_state = hotwords->advance(hw_state, ls.best_id);
+        }
+
+        if (is_lexical_token(ls.best_id)) {
+            const float logit_margin = ls.best_logit - ls.second_logit;
+            if (logit_margin < min_word_logit_margin)
+                min_word_logit_margin = logit_margin;
+            if (first_uncertain_step < 0 && logit_margin < beam_margin_tau)
+                first_uncertain_step = int(sc.gen_ids.size());
         }
 
         sc.gen_ids.push_back(ls.best_id);
@@ -911,6 +950,573 @@ struct DecodeSession {
         return false;
     }
 
+    static bool has_beam_repetition_loop(const int *ids, size_t g_sz, bool clean_mode) noexcept {
+        for (size_t p = 1; p <= 8; ++p) {
+            const size_t reps = clean_mode ? (p <= 4 ? 4u : 3u) : 6u;
+            if (g_sz < reps * p)
+                continue;
+            const size_t cmp = (reps - 1) * p;
+            bool match = true;
+            for (size_t off = 0; off < cmp; ++off) {
+                if (ids[g_sz - 1 - off] != ids[g_sz - 1 - p - off]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match)
+                return true;
+        }
+        return false;
+    }
+
+    // Batched uncertainty-gated length-normalized micro-beam search over already-computed cross_k/cross_v.
+    // Reuses greedy self-KV prefix up to `branch_step`, then batches all active beams (<= 4) through a single
+    // forward pass per token so Q4_b64 / lm_head weights are streamed once per step across beams.
+    bool run_micro_beam_search(int beam_width, double length_alpha) {
+        constexpr int kMaxBeamWidth = 4;
+        const int B = std::clamp(beam_width, 2, kMaxBeamWidth);
+        const int branch_step = (first_uncertain_step > 0) ? (first_uncertain_step - 1) : 0;
+        const int max_beam_steps = std::min(max_gen, std::max(32, int(sc.gen_ids.size()) + 24));
+        if (branch_step >= max_beam_steps)
+            return false;
+
+        const size_t kv_layer_elems = size_t(kv_heads) * size_t(max_pos) * size_t(hd);
+        const size_t kv_beam_elems = size_t(n_layers) * kv_layer_elems;
+        const size_t attn_beam_elems = size_t(max_gen) * size_t(valid_t);
+        const size_t gen_beam_elems = size_t(max_gen);
+        const size_t work_stride = size_t(std::max({2 * d_ffn, qkv_dim, cq_dim, d_dec}));
+        const size_t sa_score_slots = (gqa_group >= 2 && q_heads == kv_heads * gqa_group) ? 2u : 1u;
+
+        // Grow-only lazy beam buffers (0 allocations on subsequent triggered calls with non-increasing bounds).
+        dsp::reset_buf(sc.beam_self_k, size_t(kMaxBeamWidth) * kv_beam_elems);
+        dsp::reset_buf(sc.beam_self_v, size_t(kMaxBeamWidth) * kv_beam_elems);
+        dsp::reset_buf(sc.beam_token_attn, size_t(kMaxBeamWidth) * attn_beam_elems);
+        dsp::reset_buf(sc.beam_logits, size_t(kMaxBeamWidth) * size_t(n_vocab));
+        if (sc.beam_gen_ids.size() < size_t(kMaxBeamWidth) * gen_beam_elems)
+            sc.beam_gen_ids.resize(size_t(kMaxBeamWidth) * gen_beam_elems);
+        if (sc.beam_gen_probs.size() < size_t(kMaxBeamWidth) * gen_beam_elems)
+            sc.beam_gen_probs.resize(size_t(kMaxBeamWidth) * gen_beam_elems);
+        if (sc.beam_gen_margins.size() < size_t(kMaxBeamWidth) * gen_beam_elems)
+            sc.beam_gen_margins.resize(size_t(kMaxBeamWidth) * gen_beam_elems);
+        if (sc.beam_greedy_ids.size() < gen_beam_elems)
+            sc.beam_greedy_ids.resize(gen_beam_elems);
+        if (sc.beam_fin_ids.size() < size_t(kMaxBeamWidth) * gen_beam_elems)
+            sc.beam_fin_ids.resize(size_t(kMaxBeamWidth) * gen_beam_elems);
+        if (sc.beam_fin_probs.size() < size_t(kMaxBeamWidth) * gen_beam_elems)
+            sc.beam_fin_probs.resize(size_t(kMaxBeamWidth) * gen_beam_elems);
+        if (sc.beam_fin_margins.size() < size_t(kMaxBeamWidth) * gen_beam_elems)
+            sc.beam_fin_margins.resize(size_t(kMaxBeamWidth) * gen_beam_elems);
+        if (sc.beam_fin_attn.size() < size_t(kMaxBeamWidth) * attn_beam_elems)
+            sc.beam_fin_attn.resize(size_t(kMaxBeamWidth) * attn_beam_elems);
+        dsp::reserve_buf(sc.pos5_embed, size_t(d_dec));
+        // Ensure shared forward buffers accommodate batch = B (max 4).
+        if (sc.pf_x.size() < size_t(B) * size_t(d_dec))
+            dsp::reset_buf(sc.pf_x, size_t(B) * size_t(d_dec));
+        if (sc.attn_cat.size() < size_t(B) * size_t(std::max(d_dec, cq_dim)))
+            dsp::reset_buf(sc.attn_cat, size_t(B) * size_t(std::max(d_dec, cq_dim)));
+        if (sc.pf_gu.size() < size_t(B) * work_stride)
+            dsp::reset_buf(sc.pf_gu, size_t(B) * work_stride);
+        if (sc.q_buf.size() < size_t(B) * size_t(std::max({d_dec, cq_dim, d_ffn})))
+            dsp::reset_buf(sc.q_buf, size_t(B) * size_t(std::max({d_dec, cq_dim, d_ffn})));
+        if (sc.xp_buf.size() < size_t(B) * size_t(std::max({d_dec, cq_dim, d_ffn})) + 128u)
+            dsp::reset_buf(sc.xp_buf, size_t(B) * size_t(std::max({d_dec, cq_dim, d_ffn})) + 128u);
+        if (sc.pf_s.size() < size_t(B) * max_pf_blocks)
+            dsp::reset_buf(sc.pf_s, size_t(B) * max_pf_blocks);
+        if (sc.pf_b8.size() < size_t(B) * max_pf_blocks)
+            dsp::reset_buf(sc.pf_b8, size_t(B) * max_pf_blocks);
+
+        // Save greedy token IDs for beam_changed detection and seed prefix KV/history into beam slot 0.
+        const size_t greedy_len = sc.gen_ids.size();
+        if (greedy_len > 0)
+            std::copy_n(sc.gen_ids.data(), greedy_len, sc.beam_greedy_ids.data());
+        const int prefix_len = prompt_len + branch_step;
+        for (int l = 0; l < n_layers; ++l) {
+            for (int kh = 0; kh < kv_heads; ++kh) {
+                const size_t off = (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
+                std::copy_n(sc.self_k.data() + off, size_t(prefix_len) * size_t(hd),
+                            sc.beam_self_k.data() + off);
+                std::copy_n(sc.self_v.data() + off, size_t(prefix_len) * size_t(hd),
+                            sc.beam_self_v.data() + off);
+            }
+        }
+        if (branch_step > 0) {
+            std::copy_n(sc.gen_ids.data(), size_t(branch_step), sc.beam_gen_ids.data());
+            std::copy_n(sc.gen_probs.data(), size_t(branch_step), sc.beam_gen_probs.data());
+            std::copy_n(sc.gen_margins.data(), size_t(branch_step), sc.beam_gen_margins.data());
+            std::copy_n(sc.token_attn.data(), size_t(branch_step) * size_t(valid_t), sc.beam_token_attn.data());
+        }
+
+        // Track hotword trie state at branch_step.
+        int prefix_hw_state = 0;
+        if (hotwords && hotwords->has_trie()) {
+            for (int s = 0; s < branch_step; ++s)
+                prefix_hw_state = hotwords->advance(prefix_hw_state, sc.gen_ids[size_t(s)]);
+        }
+
+        // Alternate beam KV/history pools via indirection (copy only the surviving parent KV slices on fork).
+        struct BeamSlot {
+            int kv_slot = 0;
+            int len = 0; // generated tokens so far
+            double raw_logp = 0.0;
+            double norm_score = 0.0;
+            bool finished = false;
+            int hw_state = 0;
+            int last_token = 0;
+        };
+        std::array<BeamSlot, kMaxBeamWidth> active{};
+        active[0].kv_slot = 0;
+        active[0].len = branch_step;
+        active[0].hw_state = prefix_hw_state;
+        active[0].last_token = (branch_step > 0) ? sc.gen_ids[size_t(branch_step - 1)] : (*prompt_ids)[size_t(prompt_len - 1)];
+        double prefix_logp = 0.0;
+        for (int s = 0; s < branch_step; ++s)
+            prefix_logp += std::log(double(std::max(sc.gen_probs[size_t(s)], 1e-6f)));
+        active[0].raw_logp = prefix_logp;
+        int n_active = 1;
+
+        auto wu_norm = [length_alpha](double raw_lp, int tok_len) noexcept -> double {
+            const double denom = std::pow((5.0 + double(std::max(tok_len, 1))) / 6.0, length_alpha);
+            return raw_lp / denom;
+        };
+
+        auto forward_beams = [&](int step_pos, int n_beams, const int *in_tokens, const int *kv_slots,
+                                 int out_step_idx) {
+            ++sc.decoder_steps;
+            float *work = sc.pf_gu.data();
+            for (int b = 0; b < n_beams; ++b) {
+                float *dst = sc.pf_x.data() + size_t(b) * size_t(d_dec);
+                if (step_pos == prompt_len - 1 && sc.pos5_embed.size() >= size_t(d_dec))
+                    std::copy_n(sc.pos5_embed.data(), size_t(d_dec), dst);
+                else
+                    dec.lookup_embedding(in_tokens[b], dst);
+            }
+
+            const float *c_tab = nullptr, *s_tab = nullptr;
+            rope_for(step_pos, c_tab, s_tab);
+
+            bool self_norm_ready = false;
+            bool final_norm_ready = false;
+            for (int l = 0; l < n_layers; ++l) {
+                const auto &ly = dec.layers[size_t(l)];
+                if (!self_norm_ready)
+                    quantize_norm_rows_b64(sc.pf_x.data(), ly.self_norm.data(), n_beams);
+                self_norm_ready = false;
+                linear_b64(ly.self_qkv, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), n_beams, work);
+
+                // Per-beam Q/K norm + RoPE + write into each beam's own KV cache slot, then self-attn over 0..step_pos.
+                const size_t pair_stride = align_up_32(size_t(step_pos + 1));
+                for (int b = 0; b < n_beams; ++b) {
+                    const int slot = kv_slots[b];
+                    float16_t *bk_base = sc.beam_self_k.data() + size_t(slot) * kv_beam_elems;
+                    float16_t *bv_base = sc.beam_self_v.data() + size_t(slot) * kv_beam_elems;
+                    float *q_ptr = work + size_t(b) * size_t(qkv_dim);
+                    float *k_ptr = q_ptr + size_t(q_heads * hd);
+                    const float *v_ptr = k_ptr + size_t(kv_heads * hd);
+                    apply_q_rope(l, q_ptr, c_tab, s_tab);
+                    for (int kh = 0; kh < kv_heads; ++kh) {
+                        const size_t cache_off =
+                            ((size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) + size_t(step_pos)) *
+                            size_t(hd);
+                        if (!rmsnorm_and_rope_to_f16(k_ptr + size_t(kh * hd), bk_base + cache_off,
+                                                     ly.self_kn.data(), c_tab, s_tab, hd, eps)) {
+                            throw std::runtime_error("cohere: non-finite self-attention K (beam)");
+                        }
+                        if (!ane_io::to_f16(v_ptr + size_t(kh * hd), bv_base + cache_off, size_t(hd)))
+                            throw std::runtime_error("cohere: non-finite self-attention V (beam)");
+                    }
+                    float *attn_out = sc.attn_cat.data() + size_t(b) * size_t(d_dec);
+                    float *s0 = sc.scores.data();
+                    if (gqa_group >= 2 && q_heads == kv_heads * gqa_group &&
+                        sa_score_slots * pair_stride <= sc.scores.size()) {
+                        float *s1 = s0 + pair_stride;
+                        for (int kh = 0; kh < kv_heads; ++kh) {
+                            const size_t kv_off =
+                                (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
+                            const float16_t *k_cache = bk_base + kv_off;
+                            const float16_t *v_cache = bv_base + kv_off;
+                            const int qh_base = kh * gqa_group;
+                            int g = 0;
+                            for (; g + 2 <= gqa_group; g += 2) {
+                                const int qh = qh_base + g;
+                                attn_scores_gqa2_neon(q_ptr + size_t(qh * hd), q_ptr + size_t((qh + 1) * hd), k_cache,
+                                                      step_pos + 1, hd, inv_sqrt_hd, s0, s1);
+                                if (!softmax_inplace(s0, step_pos + 1) || !softmax_inplace(s1, step_pos + 1))
+                                    throw std::runtime_error("cohere: non-finite self-attention scores (beam)");
+                                weighted_sum_gqa2_neon(s0, s1, v_cache, step_pos + 1, hd,
+                                                       attn_out + size_t(qh * hd), attn_out + size_t((qh + 1) * hd));
+                            }
+                            if (g < gqa_group) {
+                                const int qh = qh_base + g;
+                                attn_scores_neon(q_ptr + size_t(qh * hd), k_cache, step_pos + 1, hd, inv_sqrt_hd, s0);
+                                if (!softmax_inplace(s0, step_pos + 1))
+                                    throw std::runtime_error("cohere: non-finite self-attention scores (beam)");
+                                weighted_sum_rows_neon(s0, v_cache, step_pos + 1, hd, attn_out + size_t(qh * hd));
+                            }
+                        }
+                    } else {
+                        for (int qh = 0; qh < q_heads; ++qh) {
+                            const int kh = qh / gqa_group;
+                            const size_t kv_off =
+                                (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
+                            attn_scores_neon(q_ptr + size_t(qh * hd), bk_base + kv_off, step_pos + 1, hd, inv_sqrt_hd,
+                                             s0);
+                            if (!softmax_inplace(s0, step_pos + 1))
+                                throw std::runtime_error("cohere: non-finite self-attention scores (beam)");
+                            weighted_sum_rows_neon(s0, bv_base + kv_off, step_pos + 1, hd, attn_out + size_t(qh * hd));
+                        }
+                    }
+                    (void)simd::quantize_vec_b64(attn_out, sc.q_buf.data() + size_t(b) * size_t(d_dec),
+                                                 sc.pf_s.data() + size_t(b) * dec_blocks,
+                                                 sc.pf_b8.data() + size_t(b) * dec_blocks, size_t(d_dec));
+                }
+                linear_b64(ly.self_o, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), n_beams, work);
+                add_quantize_norm_rows_b64(sc.pf_x.data(), work, ly.cross_norm.data(), n_beams);
+
+                // Cross-attention reads the already-cached sc.cross_k / sc.cross_v.
+                linear_b64(ly.cross_q, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), n_beams, work);
+                for (int b = 0; b < n_beams; ++b) {
+                    float *attn_out = sc.attn_cat.data() + size_t(b) * size_t(d_dec);
+                    float *align_dst = nullptr;
+                    if (l == align_layer && out_step_idx >= 0 && out_step_idx < max_gen) {
+                        align_dst = sc.beam_token_attn.data() + size_t(kv_slots[b]) * attn_beam_elems +
+                                    size_t(out_step_idx) * size_t(valid_t);
+                        std::fill_n(align_dst, size_t(valid_t), 0.f);
+                    }
+                    run_cross_attn_with_buf(l, align_dst, work + size_t(b) * size_t(cq_dim), ly.cross_qn.data(),
+                                            attn_out, sc.cross_scores.data(), cross_score_stride,
+                                            team.lanes() > 1 && valid_t >= 32 && q_heads > 1);
+                    (void)simd::quantize_vec_b64(attn_out, sc.q_buf.data() + size_t(b) * size_t(cq_dim),
+                                                 sc.pf_s.data() + size_t(b) * cq_blocks,
+                                                 sc.pf_b8.data() + size_t(b) * cq_blocks, size_t(cq_dim));
+                }
+                linear_b64(ly.cross_o, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), n_beams, work);
+                add_quantize_norm_rows_b64(sc.pf_x.data(), work, ly.ffn_norm.data(), n_beams);
+                linear_b64(ly.ffn_gu, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), n_beams, work);
+                for (int b = 0; b < n_beams; ++b) {
+                    swiglu_and_quantize_b64(work + size_t(b) * size_t(2 * d_ffn), size_t(d_ffn),
+                                            sc.q_buf.data() + size_t(b) * size_t(d_ffn),
+                                            sc.pf_s.data() + size_t(b) * ffn_blocks,
+                                            sc.pf_b8.data() + size_t(b) * ffn_blocks);
+                }
+                linear_b64(ly.ffn_down, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), n_beams, work);
+                if (l + 1 < n_layers) {
+                    add_quantize_norm_rows_b64(sc.pf_x.data(), work, dec.layers[size_t(l + 1)].self_norm.data(),
+                                               n_beams);
+                    self_norm_ready = true;
+                } else {
+                    add_quantize_norm_rows_b64(sc.pf_x.data(), work, dec.final_norm.data(), n_beams,
+                                               /*keep_norm=*/true, /*emit_bias8=*/false);
+                    final_norm_ready = true;
+                }
+            }
+            if (!final_norm_ready) {
+                quantize_norm_rows_b64(sc.pf_x.data(), dec.final_norm.data(), n_beams, /*keep_norm=*/true,
+                                       /*emit_bias8=*/false);
+            }
+            if (n_beams == 1)
+                team.gemv8_b64(dec.lm_head.view(), sc.q_buf.data(), sc.pf_s.data(), sc.beam_logits.data());
+            else
+                team.gemm8_b64(dec.lm_head.view(), sc.q_buf.data(), sc.pf_s.data(), size_t(n_beams),
+                               sc.beam_logits.data());
+            for (int b = 0; b < n_beams; ++b) {
+                apply_special_overrides_row(sc.beam_logits.data() + size_t(b) * size_t(n_vocab),
+                                            work + size_t(b) * size_t(d_dec));
+            }
+        };
+
+        struct Cand {
+            int parent_idx = 0;
+            int token = 0;
+            double raw_logp = -1e30;
+            double norm_score = -1e30;
+            float p1 = 0.f;
+            float margin = 0.f;
+            bool finished = false;
+            int next_hw_state = 0;
+        };
+        std::array<Cand, kMaxBeamWidth * kMaxBeamWidth + kMaxBeamWidth> cands{};
+        std::array<BeamSlot, kMaxBeamWidth> next_active{};
+        std::array<int, kMaxBeamWidth> in_tokens{};
+        std::array<int, kMaxBeamWidth> kv_slots{};
+        std::array<int, kMaxBeamWidth> tmp_ids{};
+        std::array<float, kMaxBeamWidth> tmp_probs{};
+        std::array<float, kMaxBeamWidth> tmp_margins{};
+
+        // Staging buffers for copying forked beam KV/attn cleanly without clobbering sibling parents.
+        auto copy_kv_and_hist = [&](int dst_slot, int src_slot, int step_len, int copy_kv_len) {
+            if (dst_slot == src_slot)
+                return;
+            for (int l = 0; l < n_layers; ++l) {
+                for (int kh = 0; kh < kv_heads; ++kh) {
+                    const size_t off = (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
+                    std::copy_n(sc.beam_self_k.data() + size_t(src_slot) * kv_beam_elems + off,
+                                size_t(copy_kv_len) * size_t(hd),
+                                sc.beam_self_k.data() + size_t(dst_slot) * kv_beam_elems + off);
+                    std::copy_n(sc.beam_self_v.data() + size_t(src_slot) * kv_beam_elems + off,
+                                size_t(copy_kv_len) * size_t(hd),
+                                sc.beam_self_v.data() + size_t(dst_slot) * kv_beam_elems + off);
+                }
+            }
+            if (step_len > 0) {
+                std::copy_n(sc.beam_token_attn.data() + size_t(src_slot) * attn_beam_elems,
+                            size_t(step_len) * size_t(valid_t),
+                            sc.beam_token_attn.data() + size_t(dst_slot) * attn_beam_elems);
+                std::copy_n(sc.beam_gen_ids.data() + size_t(src_slot) * gen_beam_elems, size_t(step_len),
+                            sc.beam_gen_ids.data() + size_t(dst_slot) * gen_beam_elems);
+                std::copy_n(sc.beam_gen_probs.data() + size_t(src_slot) * gen_beam_elems, size_t(step_len),
+                            sc.beam_gen_probs.data() + size_t(dst_slot) * gen_beam_elems);
+                std::copy_n(sc.beam_gen_margins.data() + size_t(src_slot) * gen_beam_elems, size_t(step_len),
+                            sc.beam_gen_margins.data() + size_t(dst_slot) * gen_beam_elems);
+            }
+        };
+
+        // Track finished beam histories in reusable scratch pool so KV slots stay free for active beams.
+        struct FinishedMeta {
+            int len = 0;
+            double norm_score = -1e30;
+        };
+        std::array<FinishedMeta, kMaxBeamWidth> finished_meta{};
+        size_t finished_count = 0;
+
+        for (int step = branch_step; step < max_beam_steps; ++step) {
+            const int step_pos = prompt_len + step - 1;
+            int n_run = 0;
+            for (int i = 0; i < n_active; ++i) {
+                if (!active[size_t(i)].finished) {
+                    in_tokens[size_t(n_run)] = active[size_t(i)].last_token;
+                    kv_slots[size_t(n_run)] = active[size_t(i)].kv_slot;
+                    ++n_run;
+                }
+            }
+            if (n_run == 0)
+                break;
+            forward_beams(step_pos, n_run, in_tokens.data(), kv_slots.data(), step);
+
+            int n_cand = 0;
+            int run_idx = 0;
+            for (int i = 0; i < n_active; ++i) {
+                const auto &bm = active[size_t(i)];
+                if (bm.finished)
+                    continue;
+                float *logits_row = sc.beam_logits.data() + size_t(run_idx) * size_t(n_vocab);
+                ++run_idx;
+                LogitSummary ls = summarize_logits_chunked(logits_row, n_vocab, int(simd::hook_row_tile));
+                if (!std::isfinite(ls.best_logit))
+                    throw std::runtime_error("cohere: non-finite decoder logits (beam)");
+
+                if (hotwords && hotwords->has_trie()) {
+                    std::array<CohereHotwordTrie::Boost, 64> boosts{};
+                    const size_t nb = hotwords->collect_boosts(bm.hw_state, boosts.data(), boosts.size());
+                    const float gate_margin = bm.hw_state == 0 ? 5.0f : 8.0f;
+                    const float floor_logit = ls.best_logit - gate_margin;
+                    bool modified = false;
+                    for (size_t bi = 0; bi < nb; ++bi) {
+                        const int tid = boosts[bi].token_id;
+                        if (tid >= 0 && tid < n_vocab && !dec.vocab.is_special[size_t(tid)] &&
+                            logits_row[size_t(tid)] >= floor_logit) {
+                            logits_row[size_t(tid)] += boosts[bi].delta;
+                            modified = true;
+                        }
+                    }
+                    if (modified) {
+                        ls = summarize_logits_chunked(logits_row, n_vocab, int(simd::hook_row_tile));
+                        if (!std::isfinite(ls.best_logit))
+                            throw std::runtime_error("cohere: non-finite decoder logits (beam)");
+                    }
+                }
+
+                const double log_z = double(ls.best_logit) + std::log(std::max(ls.z_sum, 1.0));
+                const float p1 = float(1.0 / std::max(ls.z_sum, 1.0));
+                const float p2 = float(double(std::exp(ls.second_logit - ls.best_logit)) / std::max(ls.z_sum, 1.0));
+                const float margin = std::clamp(p1 - p2, 0.f, 1.f);
+
+                // Select top-B token ids from logits_row.
+                std::array<int, kMaxBeamWidth> top_ids{};
+                std::array<float, kMaxBeamWidth> top_vals{};
+                top_vals.fill(-std::numeric_limits<float>::infinity());
+                top_ids.fill(-1);
+                for (int tid = 0; tid < n_vocab; ++tid) {
+                    const float v = logits_row[size_t(tid)];
+                    if (!(v > top_vals[size_t(B - 1)]))
+                        continue;
+                    int pos = B - 1;
+                    while (pos > 0 && v > top_vals[size_t(pos - 1)]) {
+                        top_vals[size_t(pos)] = top_vals[size_t(pos - 1)];
+                        top_ids[size_t(pos)] = top_ids[size_t(pos - 1)];
+                        --pos;
+                    }
+                    top_vals[size_t(pos)] = v;
+                    top_ids[size_t(pos)] = tid;
+                }
+                for (int k = 0; k < B; ++k) {
+                    const int tid = top_ids[size_t(k)];
+                    if (tid < 0)
+                        break;
+                    const bool is_end = (tid == dec.vocab.eos_id || tid == dec.vocab.nospeech_id);
+                    const double tok_lp = double(top_vals[size_t(k)]) - log_z;
+                    const double raw_lp = bm.raw_logp + tok_lp;
+                    // Count EOS in length normalization so short premature stops aren't artificially boosted.
+                    const int next_len = bm.len + 1;
+                    if (!is_end) {
+                        const int *prev_ids = sc.beam_gen_ids.data() + size_t(bm.kv_slot) * gen_beam_elems;
+                        // Avoid copying full array for quick loop check on last few tokens.
+                        if (bm.len >= 3) {
+                            std::array<int, 48> tail{};
+                            const int take = std::min(bm.len, 47);
+                            std::copy_n(prev_ids + size_t(bm.len - take), size_t(take), tail.data());
+                            tail[size_t(take)] = tid;
+                            if (has_beam_repetition_loop(tail.data(), size_t(take + 1), clean_mode))
+                                continue;
+                        }
+                    }
+                    const int nhw = (hotwords && hotwords->has_trie() && !is_end) ? hotwords->advance(bm.hw_state, tid)
+                                                                                  : bm.hw_state;
+                    const float tp = float(std::clamp(std::exp(tok_lp), 0.0, 1.0));
+                    cands[size_t(n_cand++)] =
+                        Cand{i, tid, raw_lp, wu_norm(raw_lp, next_len), tp, (k == 0 ? margin : tp), is_end, nhw};
+                }
+            }
+            if (n_cand == 0)
+                break;
+
+            std::sort(cands.begin(), cands.begin() + n_cand,
+                      [](const Cand &a, const Cand &b) { return a.norm_score > b.norm_score; });
+
+            // Assign surviving active beams; store finished ones into reusable scratch pool.
+            // Snapshot parent histories first so overwriting slots in-place never corrupts siblings.
+            std::array<int, kMaxBeamWidth> chosen_parent_slot{};
+            std::array<bool, kMaxBeamWidth> slot_kept{};
+            int n_next = 0;
+            for (int c_i = 0; c_i < n_cand && (n_next < B || finished_count < size_t(B)); ++c_i) {
+                const auto &cd = cands[size_t(c_i)];
+                const auto &par = active[size_t(cd.parent_idx)];
+                if (cd.finished) {
+                    if (finished_count < size_t(B)) {
+                        const size_t fi = finished_count++;
+                        finished_meta[fi] = FinishedMeta{par.len, cd.norm_score};
+                        if (par.len > 0) {
+                            std::copy_n(sc.beam_gen_ids.data() + size_t(par.kv_slot) * gen_beam_elems, size_t(par.len),
+                                        sc.beam_fin_ids.data() + fi * gen_beam_elems);
+                            std::copy_n(sc.beam_gen_probs.data() + size_t(par.kv_slot) * gen_beam_elems,
+                                        size_t(par.len), sc.beam_fin_probs.data() + fi * gen_beam_elems);
+                            std::copy_n(sc.beam_gen_margins.data() + size_t(par.kv_slot) * gen_beam_elems,
+                                        size_t(par.len), sc.beam_fin_margins.data() + fi * gen_beam_elems);
+                            std::copy_n(sc.beam_token_attn.data() + size_t(par.kv_slot) * attn_beam_elems,
+                                        size_t(par.len) * size_t(valid_t),
+                                        sc.beam_fin_attn.data() + fi * attn_beam_elems);
+                        }
+                    }
+                    continue;
+                }
+                if (n_next >= B)
+                    continue;
+                chosen_parent_slot[size_t(n_next)] = par.kv_slot;
+                next_active[size_t(n_next)] =
+                    BeamSlot{-1, par.len + 1, cd.raw_logp, cd.norm_score, false, cd.next_hw_state, cd.token};
+                tmp_ids[size_t(n_next)] = cd.token;
+                tmp_probs[size_t(n_next)] = cd.p1;
+                tmp_margins[size_t(n_next)] = cd.margin;
+                ++n_next;
+            }
+            if (n_next == 0)
+                break;
+
+            // Keep parent slot when unique; copy only duplicates to free slots (0..B-1).
+            std::array<bool, kMaxBeamWidth> used_dst{};
+            for (int j = 0; j < n_next; ++j) {
+                const int ps = chosen_parent_slot[size_t(j)];
+                if (!used_dst[size_t(ps)]) {
+                    next_active[size_t(j)].kv_slot = ps;
+                    used_dst[size_t(ps)] = true;
+                    slot_kept[size_t(j)] = true;
+                }
+            }
+            for (int j = 0; j < n_next; ++j) {
+                if (slot_kept[size_t(j)])
+                    continue;
+                int free_slot = 0;
+                while (free_slot < B && used_dst[size_t(free_slot)])
+                    ++free_slot;
+                used_dst[size_t(free_slot)] = true;
+                next_active[size_t(j)].kv_slot = free_slot;
+                copy_kv_and_hist(free_slot, chosen_parent_slot[size_t(j)], step, step_pos + 1);
+            }
+            // Append newly emitted token metadata + copy attention for step into slot.
+            for (int j = 0; j < n_next; ++j) {
+                const int slot = next_active[size_t(j)].kv_slot;
+                const int ps = chosen_parent_slot[size_t(j)];
+                if (slot != ps && step < max_gen) {
+                    std::copy_n(sc.beam_token_attn.data() + size_t(ps) * attn_beam_elems +
+                                    size_t(step) * size_t(valid_t),
+                                size_t(valid_t),
+                                sc.beam_token_attn.data() + size_t(slot) * attn_beam_elems +
+                                    size_t(step) * size_t(valid_t));
+                }
+                sc.beam_gen_ids[size_t(slot) * gen_beam_elems + size_t(step)] = tmp_ids[size_t(j)];
+                sc.beam_gen_probs[size_t(slot) * gen_beam_elems + size_t(step)] = tmp_probs[size_t(j)];
+                sc.beam_gen_margins[size_t(slot) * gen_beam_elems + size_t(step)] = tmp_margins[size_t(j)];
+            }
+            active = next_active;
+            n_active = n_next;
+            // Early stop only when top finished beam beats the true Wu upper bound across active partial beams
+            // (raw_logp <= 0 and alpha > 0 means wu_norm strictly increases with length up to max_beam_steps).
+            if (finished_count >= size_t(B)) {
+                double best_fin = finished_meta[0].norm_score;
+                for (size_t i = 1; i < finished_count; ++i)
+                    best_fin = std::max(best_fin, finished_meta[i].norm_score);
+                double max_raw = active[0].raw_logp;
+                for (int j = 1; j < n_active; ++j)
+                    max_raw = std::max(max_raw, active[size_t(j)].raw_logp);
+                if (best_fin >= wu_norm(max_raw, max_beam_steps))
+                    break;
+            }
+        }
+
+        // Prefer a finished beam that reached EOS/nospeech over an unfinished beam.
+        if (finished_count > 0) {
+            size_t best_idx = 0;
+            for (size_t i = 1; i < finished_count; ++i) {
+                if (finished_meta[i].norm_score > finished_meta[best_idx].norm_score)
+                    best_idx = i;
+            }
+            const int win_len = finished_meta[best_idx].len;
+            sc.gen_ids.assign(sc.beam_fin_ids.data() + best_idx * gen_beam_elems,
+                              sc.beam_fin_ids.data() + best_idx * gen_beam_elems + size_t(win_len));
+            sc.gen_probs.assign(sc.beam_fin_probs.data() + best_idx * gen_beam_elems,
+                                sc.beam_fin_probs.data() + best_idx * gen_beam_elems + size_t(win_len));
+            sc.gen_margins.assign(sc.beam_fin_margins.data() + best_idx * gen_beam_elems,
+                                  sc.beam_fin_margins.data() + best_idx * gen_beam_elems + size_t(win_len));
+            if (win_len > 0) {
+                std::copy_n(sc.beam_fin_attn.data() + best_idx * attn_beam_elems,
+                            size_t(win_len) * size_t(valid_t), sc.token_attn.data());
+            }
+        } else if (n_active > 0) {
+            int best_j = 0;
+            for (int j = 1; j < n_active; ++j) {
+                if (active[size_t(j)].norm_score > active[size_t(best_j)].norm_score)
+                    best_j = j;
+            }
+            const auto &win = active[size_t(best_j)];
+            sc.gen_ids.assign(sc.beam_gen_ids.data() + size_t(win.kv_slot) * gen_beam_elems,
+                              sc.beam_gen_ids.data() + size_t(win.kv_slot) * gen_beam_elems + size_t(win.len));
+            sc.gen_probs.assign(sc.beam_gen_probs.data() + size_t(win.kv_slot) * gen_beam_elems,
+                                sc.beam_gen_probs.data() + size_t(win.kv_slot) * gen_beam_elems + size_t(win.len));
+            sc.gen_margins.assign(sc.beam_gen_margins.data() + size_t(win.kv_slot) * gen_beam_elems,
+                                  sc.beam_gen_margins.data() + size_t(win.kv_slot) * gen_beam_elems +
+                                      size_t(win.len));
+            if (win.len > 0) {
+                std::copy_n(sc.beam_token_attn.data() + size_t(win.kv_slot) * attn_beam_elems,
+                            size_t(win.len) * size_t(valid_t), sc.token_attn.data());
+            }
+        }
+        sc.beam_triggered = 1u;
+        const bool same_as_greedy =
+            sc.gen_ids.size() == greedy_len &&
+            (greedy_len == 0 || std::equal(sc.gen_ids.begin(), sc.gen_ids.end(), sc.beam_greedy_ids.data()));
+        sc.beam_changed = same_as_greedy ? 0u : 1u;
+        return sc.beam_changed != 0u;
+    }
+
     std::vector<Word> group_and_align_words(size_t n_samples) {
         const AlignVocabView vocab_view{dec.vocab.is_special.data(), dec.vocab.decoded_bytes.bytes_data(),
                                         dec.vocab.decoded_bytes.offsets_data(), n_vocab};
@@ -949,6 +1555,8 @@ void CohereDecoder::Scratch::trim() noexcept {
     decoder_steps = 0;
     cross_kv_reuses = 0;
     l0_prompt_reuses = 0;
+    beam_triggered = 0;
+    beam_changed = 0;
 }
 
 void CohereDecoder::lookup_embedding(int tok_id, float *dst) const {
@@ -980,7 +1588,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                                         bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids,
                                         size_t draft_count, size_t active_samples,
                                         const CohereHotwordTrie *hotwords, uint64_t enc_epoch,
-                                        LanguageMask active_languages) const {
+                                        LanguageMask active_languages, BeamConfig beam_cfg) const {
     if (!enc_row || valid_t <= 0)
         return {};
     if (layers.empty() || int(layers.size()) != vocab.dec_layers)
@@ -1045,6 +1653,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                         : valid_t;
     DecodeSession session(*this, *team_, sc, valid_t, active_frames, prompt_len, max_gen, clean_mode, hotwords,
                           &prompt, active_languages);
+    session.beam_margin_tau = beam_cfg.margin_tau;
     session.reserve_scratch(pf_cap, verif_cap, reuse_cross_kv);
     sc.draft_offered = size_t(draft_len);
     sc.cross_kv_reuses = reuse_cross_kv ? 1u : 0u;
@@ -1069,64 +1678,69 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
          sc.l0_prompt_v.size() >= size_t(session.kv_heads) * size_t(prompt_len) * size_t(session.hd));
     const bool use_soft_lang = (language == Language::detect && !active_languages.is_unconstrained());
     float *pf_dst = sc.pf_x.data();
+    if (sc.pos5_embed.size() < size_t(session.d_dec))
+        sc.pos5_embed.resize(size_t(session.d_dec));
     for (int pi = 0; pi < prompt_len; ++pi) {
         const int tok = prompt[size_t(pi)];
         sc.history.push_back(tok);
         if (!will_hit_l0_prompt) {
             lookup_embedding(tok, pf_dst);
-            if (pi == 5 && use_soft_lang) {
-                const size_t d_dec = size_t(session.d_dec);
-                const auto l2_norm_d = [](const float *v, size_t len) noexcept -> double {
-                    double ss = 0.0;
-                    for (size_t j = 0; j < len; ++j)
-                        ss += double(v[j]) * double(v[j]);
-                    return std::sqrt(ss);
-                };
-                const double r_unk = l2_norm_d(pf_dst, d_dec);
-                if (r_unk > 0.0) {
-                    // Reuse unused sc.pf_gu (>= 6 * d_dec floats) for zero-alloc unit-sphere accumulation.
-                    float *accum = sc.pf_gu.data();
-                    float *tmp = sc.pf_gu.data() + d_dec;
-                    std::fill_n(accum, d_dec, 0.f);
-                    size_t matched = 0;
-                    std::string tok_key;
-                    for (size_t li = 0; li < language_codes.size(); ++li) {
-                        const Language lang = Language(li);
-                        if (!active_languages.contains(lang))
-                            continue;
-                        tok_key.assign("<|");
-                        tok_key.append(language_codes[li]);
-                        tok_key.append("|>");
-                        const auto it = vocab.control_ids.find(tok_key);
-                        if (it == vocab.control_ids.end())
-                            continue;
-                        lookup_embedding(it->second, tmp);
-                        const double r_l = l2_norm_d(tmp, d_dec);
-                        if (!(r_l > 0.0))
-                            continue;
-                        const float w = (lang == active_languages.primary) ? 1.6f : 1.0f;
-                        const float inv = static_cast<float>(double(w) / r_l);
-                        for (size_t j = 0; j < d_dec; ++j)
-                            accum[j] += inv * tmp[j];
-                        ++matched;
-                    }
-                    if (matched > 0) {
-                        const double r_c = l2_norm_d(accum, d_dec);
-                        if (r_c > 0.0) {
-                            const float alpha = (matched == 1) ? 0.30f : 0.45f;
-                            const float w_unk = static_cast<float>(double(1.f - alpha) / r_unk);
-                            const float w_c = static_cast<float>(double(alpha) / r_c);
+            if (pi == 5) {
+                if (use_soft_lang) {
+                    const size_t d_dec = size_t(session.d_dec);
+                    const auto l2_norm_d = [](const float *v, size_t len) noexcept -> double {
+                        double ss = 0.0;
+                        for (size_t j = 0; j < len; ++j)
+                            ss += double(v[j]) * double(v[j]);
+                        return std::sqrt(ss);
+                    };
+                    const double r_unk = l2_norm_d(pf_dst, d_dec);
+                    if (r_unk > 0.0) {
+                        // Reuse unused sc.pf_gu (>= 6 * d_dec floats) for zero-alloc unit-sphere accumulation.
+                        float *accum = sc.pf_gu.data();
+                        float *tmp = sc.pf_gu.data() + d_dec;
+                        std::fill_n(accum, d_dec, 0.f);
+                        size_t matched = 0;
+                        std::string tok_key;
+                        for (size_t li = 0; li < language_codes.size(); ++li) {
+                            const Language lang = Language(li);
+                            if (!active_languages.contains(lang))
+                                continue;
+                            tok_key.assign("<|");
+                            tok_key.append(language_codes[li]);
+                            tok_key.append("|>");
+                            const auto it = vocab.control_ids.find(tok_key);
+                            if (it == vocab.control_ids.end())
+                                continue;
+                            lookup_embedding(it->second, tmp);
+                            const double r_l = l2_norm_d(tmp, d_dec);
+                            if (!(r_l > 0.0))
+                                continue;
+                            const float w = (lang == active_languages.primary) ? 1.6f : 1.0f;
+                            const float inv = static_cast<float>(double(w) / r_l);
                             for (size_t j = 0; j < d_dec; ++j)
-                                pf_dst[j] = w_unk * pf_dst[j] + w_c * accum[j];
-                            const double r_b = l2_norm_d(pf_dst, d_dec);
-                            if (r_b > 0.0) {
-                                const float scale = static_cast<float>(r_unk / r_b);
+                                accum[j] += inv * tmp[j];
+                            ++matched;
+                        }
+                        if (matched > 0) {
+                            const double r_c = l2_norm_d(accum, d_dec);
+                            if (r_c > 0.0) {
+                                const float alpha = (matched == 1) ? 0.30f : 0.45f;
+                                const float w_unk = static_cast<float>(double(1.f - alpha) / r_unk);
+                                const float w_c = static_cast<float>(double(alpha) / r_c);
                                 for (size_t j = 0; j < d_dec; ++j)
-                                    pf_dst[j] *= scale;
+                                    pf_dst[j] = w_unk * pf_dst[j] + w_c * accum[j];
+                                const double r_b = l2_norm_d(pf_dst, d_dec);
+                                if (r_b > 0.0) {
+                                    const float scale = static_cast<float>(r_unk / r_b);
+                                    for (size_t j = 0; j < d_dec; ++j)
+                                        pf_dst[j] *= scale;
+                                }
                             }
                         }
                     }
                 }
+            std::copy_n(pf_dst, size_t(session.d_dec), sc.pos5_embed.data());
             }
         }
         pf_dst += session.d_dec;
@@ -1165,10 +1779,16 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     } else {
         sc.draft_accept_ema = 1.0f;
     }
+    // 4. Optional uncertainty-gated length-normalized micro-beam search over cached cross_k/cross_v.
+    if (beam_cfg.width > 1 && draft_len == 0 && !sc.gen_ids.empty() &&
+        session.min_word_logit_margin < beam_cfg.margin_tau) {
+        (void)session.run_micro_beam_search(beam_cfg.width, beam_cfg.length_alpha);
+    }
+
     sc.hotword_hits =
         (hotwords && hotwords->has_trie()) ? hotwords->count_matches(sc.gen_ids.data(), sc.gen_ids.size()) : 0;
 
-    // 4. Subword-to-word grouping & monotonic Viterbi onset alignment.
+    // 5. Subword-to-word grouping & monotonic Viterbi onset alignment.
     return session.group_and_align_words(n_samples);
 }
 
@@ -1231,7 +1851,7 @@ std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int 
     std::vector<Word> words =
         decoder_.decode(enc_out, valid_t, n_samples, eff_lang, clean_mode_, lanes_, dec_scratch_, draft_ids,
                         draft_count, active_samples, hotwords_.empty() ? nullptr : &hotwords_, enc_epoch,
-                        active_languages_);
+                        active_languages_, beam_cfg_);
     const size_t rep_hits = hotwords_.apply_replacements(words);
     timing_.hotword_hits += dec_scratch_.hotword_hits + rep_hits;
     timing_.draft_offered += dec_scratch_.draft_offered;
@@ -1240,6 +1860,8 @@ std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int 
     timing_.decoder_steps += dec_scratch_.decoder_steps;
     timing_.cross_kv_reuses += dec_scratch_.cross_kv_reuses;
     timing_.l0_prompt_reuses += dec_scratch_.l0_prompt_reuses;
+    timing_.beam_triggered += dec_scratch_.beam_triggered;
+    timing_.beam_changed += dec_scratch_.beam_changed;
     timing_.decoder_ms += ms_since(t_dec0);
     return words;
 }

@@ -1527,3 +1527,331 @@ def test_w4_per_tensor_row_scale_gptq_and_compiled_parity(tmp_path: Path) -> Non
         assert float(diff.mean()) < 1e-2 and float(diff.max()) < 0.08, (
             f"g1rs drift: mean={diff.mean()} max={diff.max()}"
         )
+
+
+def test_quantize_groups_to_sorted_lut_8_matches_bruteforce() -> None:
+    from ane_weights.gptq import quantize_groups_to_sorted_lut
+
+    rng = np.random.default_rng(42)
+    values = rng.normal(0.0, 0.5, (64, 48)).astype(np.float32)
+    c_mat = np.sort(rng.normal(0.0, 0.5, (2, 8)).astype(np.float32), axis=1)
+
+    got = quantize_groups_to_sorted_lut(values, c_mat, group_size=32)
+    grp = values.reshape(2, 32, 48)
+    idx_ref = np.argmin(np.abs(grp[:, :, :, None] - c_mat[:, None, None, :]), axis=3)
+    ref = np.take_along_axis(c_mat[:, None, None, :], idx_ref[..., None], axis=3).reshape(64, 48)
+    assert np.array_equal(got, ref)
+
+    # Verify exact midpoint values pick the left centroid (strict `>` comparison, matching n_centroids=16).
+    mid_vals = np.empty_like(values)
+    mid_vals[:] = values
+    mid_vals[0, :7] = 0.5 * (c_mat[0, :-1] + c_mat[0, 1:])
+    mid_vals[32, :7] = 0.5 * (c_mat[1, :-1] + c_mat[1, 1:])
+    got_mid = quantize_groups_to_sorted_lut(mid_vals, c_mat, group_size=32)
+    assert np.array_equal(got_mid[0, :7], c_mat[0, :7])
+    assert np.array_equal(got_mid[32, :7], c_mat[1, :7])
+
+
+def test_exact_q3_lut_fn_and_pack_q4_lut_tensor_8_centroids() -> None:
+    from ane_weights.cohere.kl_sensitivity import fast_rtn_lut_quant
+    from ane_weights.cohere.quant_pack import exact_q3_lut_fn, pack_q4_lut_tensor
+
+    rng = np.random.default_rng(7)
+    w = rng.normal(0.0, 0.2, (64, 32)).astype(np.float32)
+    w_q3 = fast_rtn_lut_quant(w, group_rows=32, n_centroids=8)
+    assert w_q3.shape == w.shape and np.all(np.isfinite(w_q3))
+
+    for g in range(2):
+        lut, idx = exact_q3_lut_fn(w_q3[g * 32 : (g + 1) * 32].astype(np.float16))
+        assert lut.shape == (8,) and lut.dtype == np.float16
+        assert np.all(lut[:-1] <= lut[1:])
+        assert idx.shape == (32 * 32,) and int(idx.min()) >= 0 and int(idx.max()) <= 7
+
+    packed_lut, packed_idx, shape, gs = pack_q4_lut_tensor(
+        w_q3.astype(np.float16), group_size=32, n_centroids=8
+    )
+    assert packed_lut.shape == (2, 8) and packed_lut.dtype == np.float16
+    assert packed_idx.dtype == np.uint8 and shape == (64, 32) and gs == 32
+    assert int((packed_idx & 0x0F).max()) <= 7 and int((packed_idx >> 4).max()) <= 7
+
+
+def test_remapped_weights_stages_and_residual_scale_42_44() -> None:
+    from ane_weights.cohere.spec import (
+        RemappedWeights,
+        plan_runtime_ane_stages,
+        remap_fp8_scales,
+    )
+
+    kept = [0, 2, 3]
+    base = {
+        "encoder.layers.0.x": np.array([1.0], dtype=np.float32),
+        "encoder.layers.2.x": np.array([2.0], dtype=np.float32),
+        "encoder.layers.3.x": np.array([3.0], dtype=np.float32),
+        "encoder.final_norm.weight": np.array([4.0], dtype=np.float32),
+    }
+    view = RemappedWeights(base, kept)
+    assert len(view) == 4
+    assert float(view["encoder.layers.0.x"][0]) == 1.0
+    assert float(view["encoder.layers.1.x"][0]) == 2.0
+    assert float(view["encoder.layers.2.x"][0]) == 3.0
+    assert "encoder.layers.3.x" not in view
+    assert float(view["encoder.final_norm.weight"][0]) == 4.0
+
+    fp8 = {
+        "0.self_attn.o_proj": 1.0,
+        "1.self_attn.o_proj": 99.0,
+        "2.self_attn.o_proj": 2.0,
+        "3.self_attn.o_proj": 3.0,
+    }
+    remapped_fp8 = remap_fp8_scales(fp8, kept)
+    assert remapped_fp8 == {
+        "0.self_attn.o_proj": 1.0,
+        "1.self_attn.o_proj": 2.0,
+        "2.self_attn.o_proj": 3.0,
+    }
+
+    for n_layers in (42, 44):
+        cfg = CohereConfig(
+            enc_hidden=1280,
+            enc_layers=n_layers,
+            enc_heads=16,
+            enc_ffn=5120,
+            conv_kernel=9,
+            subsampling_channels=256,
+            mel_bins=128,
+            dec_vocab=16384,
+            dec_hidden=1024,
+            dec_layers=8,
+            dec_q_heads=16,
+            dec_kv_heads=4,
+            dec_head_dim=64,
+            dec_ffn=4096,
+            ctc_layer=1,
+            ctc_vocab=1024,
+            wb_layer=1,
+            wb_hidden=64,
+            wb_kernel=3,
+        )
+        stages = plan_runtime_ane_stages(cfg)
+        assert len(stages) == 3
+        assert all((end - start) <= 16 for start, end in stages)
+        assert stages[0][0] == 0 and stages[-1][1] == n_layers
+        assert cohere_ane_residual_scale(cfg) == 2.0
+
+
+def test_encoder_layer_vjp_finite_difference() -> None:
+    from ane_weights.cohere.kl_sensitivity import encoder_layer_forward_cached, encoder_layer_vjp
+
+    cfg, weights = _make_synthetic_cohere_encoder(enc_hidden=16, enc_layers=1, enc_heads=2, enc_ffn=32, seed=99)
+    rng = np.random.default_rng(123)
+    lp = "encoder.layers.0."
+    h = cfg.enc_hidden
+    mats = {
+        "n1_w": weights[lp + "norm_feed_forward1.weight"].astype(np.float64),
+        "ff1_gu": np.concatenate(
+            [
+                weights[lp + "feed_forward1.gate_proj.weight"].astype(np.float64),
+                weights[lp + "feed_forward1.up_proj.weight"].astype(np.float64),
+            ],
+            axis=0,
+        ),
+        "ff1_gu_b": np.concatenate(
+            [
+                weights[lp + "feed_forward1.gate_proj.bias"].astype(np.float64),
+                weights[lp + "feed_forward1.up_proj.bias"].astype(np.float64),
+            ],
+            axis=0,
+        ),
+        "ff1_down": weights[lp + "feed_forward1.down_proj.weight"].astype(np.float64),
+        "ff1_down_b": weights[lp + "feed_forward1.down_proj.bias"].astype(np.float64),
+        "na_w": weights[lp + "norm_self_att.weight"].astype(np.float64),
+        "qkv": np.concatenate(
+            [
+                weights[lp + "self_attn.linear_q.weight"].astype(np.float64),
+                weights[lp + "self_attn.linear_k.weight"].astype(np.float64),
+                weights[lp + "self_attn.linear_v.weight"].astype(np.float64),
+            ],
+            axis=0,
+        ),
+        "q_norm": weights[lp + "self_attn.q_norm.weight"].astype(np.float64),
+        "k_norm": weights[lp + "self_attn.k_norm.weight"].astype(np.float64),
+        "att_out": weights[lp + "self_attn.linear_out.weight"].astype(np.float64),
+        "att_out_b": weights[lp + "self_attn.linear_out.bias"].astype(np.float64),
+        "nc_w": weights[lp + "norm_conv.weight"].astype(np.float64),
+        "pw1": weights[lp + "conv.pointwise_conv1.weight"].astype(np.float64).reshape(2 * h, h),
+        "pw1_b": weights[lp + "conv.pointwise_conv1.bias"].astype(np.float64),
+        "dw_w": weights[lp + "conv.depthwise_conv.weight"].astype(np.float64),
+        "dw_b": weights[lp + "conv.depthwise_conv.bias"].astype(np.float64),
+        "pw2": weights[lp + "conv.pointwise_conv2.weight"].astype(np.float64).reshape(h, h),
+        "pw2_b": weights[lp + "conv.pointwise_conv2.bias"].astype(np.float64),
+        "n2_w": weights[lp + "norm_feed_forward2.weight"].astype(np.float64),
+        "ff2_gu": np.concatenate(
+            [
+                weights[lp + "feed_forward2.gate_proj.weight"].astype(np.float64),
+                weights[lp + "feed_forward2.up_proj.weight"].astype(np.float64),
+            ],
+            axis=0,
+        ),
+        "ff2_gu_b": np.concatenate(
+            [
+                weights[lp + "feed_forward2.gate_proj.bias"].astype(np.float64),
+                weights[lp + "feed_forward2.up_proj.bias"].astype(np.float64),
+            ],
+            axis=0,
+        ),
+        "ff2_down": weights[lp + "feed_forward2.down_proj.weight"].astype(np.float64),
+        "ff2_down_b": weights[lp + "feed_forward2.down_proj.bias"].astype(np.float64),
+    }
+    h_in = rng.normal(0.0, 0.5, (5, h)).astype(np.float64)
+    g_out = rng.normal(0.0, 0.5, (5, h)).astype(np.float64)
+    _, cache = encoder_layer_forward_cached(h_in, mats, cfg, work_dtype=np.float64)
+    g_h, wg = encoder_layer_vjp(g_out, cache, mats, cfg, want_weight_grads=True)
+    eps = 1e-6
+
+    def loss_fn(hi: np.ndarray, m: dict[str, np.ndarray]) -> float:
+        out, _ = encoder_layer_forward_cached(hi, m, cfg, work_dtype=np.float64)
+        return float(np.sum(out * g_out))
+
+    dh = rng.normal(0.0, 1.0, h_in.shape)
+    fd_h = (loss_fn(h_in + eps * dh, mats) - loss_fn(h_in - eps * dh, mats)) / (2.0 * eps)
+    an_h = float(np.sum(g_h * dh))
+    assert abs(fd_h - an_h) / max(1e-12, abs(fd_h), abs(an_h)) < 1e-5
+
+    assert set(wg.keys()) == set(COHERE_ENCODER_MIL_LINEAR_SUFFIXES)
+    for k in COHERE_ENCODER_MIL_LINEAR_SUFFIXES:
+        dw = rng.normal(0.0, 1.0, mats[k].shape)
+        m_p = dict(mats)
+        m_m = dict(mats)
+        m_p[k] = mats[k] + eps * dw
+        m_m[k] = mats[k] - eps * dw
+        fd = (loss_fn(h_in, m_p) - loss_fn(h_in, m_m)) / (2.0 * eps)
+        an = float(np.sum(wg[k] * dw))
+        assert abs(fd - an) / max(1e-12, abs(fd), abs(an)) < 1e-5, f"VJP mismatch on {k}: fd={fd} an={an}"
+
+
+def test_audit_recognizes_w3_lut_uint3_stage(tmp_path: Path) -> None:
+    import struct
+
+    from ane_weights.cohere.audit import audit_cohere_mlmodelc_stage
+
+    def build_blob(entries: list[tuple[int, bytes, int]]) -> tuple[bytes, list[int]]:
+        buf = bytearray(64)
+        struct.pack_into("<II", buf, 0, len(entries), 2)
+        offs: list[int] = []
+        for dtype, payload, pad_bits in entries:
+            off = len(buf)
+            offs.append(off)
+            hdr = bytearray(64)
+            struct.pack_into("<IIQQQ", hdr, 0, 0xDEADBEEF, dtype, len(payload), off + 64, pad_bits)
+            buf.extend(hdr)
+            buf.extend(payload)
+            if len(buf) % 64:
+                buf.extend(b"\x00" * (64 - len(buf) % 64))
+        return bytes(buf), offs
+
+    cfg, _ = _make_synthetic_cohere_encoder(enc_hidden=16, enc_layers=1, enc_heads=2, enc_ffn=32)
+    cap = 16
+    enc_dir = tmp_path / "encoder_t16.mlmodelc"
+    (enc_dir / "weights").mkdir(parents=True)
+    gamma_f16 = np.ones((1, 16, 1, 1), dtype=np.float16)
+    dw_f16 = np.ones((16, 1, 1, 5), dtype=np.float16)
+    idx_u3 = np.zeros((16 * 16 * 3 // 8,), dtype=np.uint8)
+    lut8_f16 = np.linspace(-0.5, 0.5, 8, dtype=np.float16).reshape(1, 1, 1, 1, 8, 1)
+    blob_bytes, offs = build_blob(
+        [
+            (1, gamma_f16.tobytes(), 0),
+            (1, dw_f16.tobytes(), 0),
+            (12, idx_u3.tobytes(), 0),
+            (1, lut8_f16.tobytes(), 0),
+        ]
+    )
+    (enc_dir / "weights" / "weight.bin").write_bytes(blob_bytes)
+
+    res_scale = cohere_ane_residual_scale(cfg)
+    _, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, res_scale)
+    eps_hex = float(np.float16(max(lifted_eps, 9.536743e-7))).hex()
+    bf = "@model_path/weights/weight.bin"
+    lines = [
+        "program(1.3)",
+        "{",
+        f"    func main<ios18>(tensor<fp16, [1, 1, 1, {cap}]> attn_mask, "
+        f"tensor<fp16, [1, 1, 1, {cap}]> valid_mask, tensor<fp16, [1, 16, 1, {cap}]> x) {{",
+    ]
+    for prefix in ("l0_n1", "l0_na", "l0_nc", "l0_n2"):
+        lines += [
+            f"        tensor<fp16, [1, 16, 1, {cap}]> {prefix}_x2 = "
+            f'mul(x = x, y = x)[name = string("{prefix}_x2")];',
+            f'        fp16 {prefix}_eps_y = const()[name = string("{prefix}_eps_y"), val = fp16({eps_hex})];',
+            f"        tensor<fp16, [1, 1, 1, {cap}]> {prefix}_eps = "
+            f'add(x = {prefix}_x2, y = {prefix}_eps_y)[name = string("{prefix}_eps")];',
+            f'        tensor<fp16, [1, 16, 1, 1]> {prefix}_g = const()[name = string("{prefix}_g"), '
+            f'val = tensor<fp16, [1, 16, 1, 1]>(BLOBFILE(path = string("{bf}"), offset = uint64({offs[0]})))];',
+            f"        tensor<fp16, [1, 16, 1, {cap}]> {prefix}_out = "
+            f'mul(x = x, y = {prefix}_g)[name = string("{prefix}_out")];',
+        ]
+    lines += [
+        '        tensor<fp16, [16, 1, 1, 5]> l0_dw_w = const()[name = string("l0_dw_w"), '
+        f'val = tensor<fp16, [16, 1, 1, 5]>(BLOBFILE(path = string("{bf}"), offset = uint64({offs[1]})))];',
+        f"        tensor<fp16, [1, 16, 1, {cap}]> l0_dw = "
+        'conv(weight = l0_dw_w, x = x)[name = string("l0_dw")];',
+    ]
+    for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES:
+        op_name = f"l0_{suffix}"
+        lines.append(
+            f"        tensor<fp16, [16, 16, 1, 1]> {op_name}_w = constexpr_lut_to_dense("
+            f'indices = tensor<uint3, [16, 16, 1, 1]>(BLOBFILE(path = string("{bf}"), offset = uint64({offs[2]}))), '
+            f'lut = tensor<fp16, [1, 1, 1, 1, 8, 1]>(BLOBFILE(path = string("{bf}"), offset = uint64({offs[3]}))))'
+            f'[name = string("{op_name}_w")];'
+        )
+        if suffix in ("ff1_down", "ff2_down"):
+            ff_tag = "ff1" if suffix == "ff1_down" else "ff2"
+            lines += [
+                f'        fp16 l0_{ff_tag}_u_gauge_y = const()[name = string("l0_{ff_tag}_u_gauge_y"), '
+                "val = fp16(0.0625)];",
+                f"        tensor<fp16, [1, 16, 1, {cap}]> l0_{ff_tag}_u_gauge = "
+                f'mul(x = x, y = l0_{ff_tag}_u_gauge_y)[name = string("l0_{ff_tag}_u_gauge")];',
+                f"        tensor<fp16, [1, 16, 1, {cap}]> l0_{ff_tag}_mid = "
+                f'mul(x = x, y = l0_{ff_tag}_u_gauge)[name = string("l0_{ff_tag}_mid")];',
+            ]
+            in_var = f"l0_{ff_tag}_mid"
+        elif suffix == "pw2":
+            lines += [
+                f"        tensor<fp16, [1, 16, 1, {cap}]> l0_pw2_silu = "
+                'silu(x = l0_dw)[name = string("l0_pw2_silu")];',
+                '        fp16 l0_pw2_gauge_y = const()[name = string("l0_pw2_gauge_y"), val = fp16(0.25)];',
+                f"        tensor<fp16, [1, 16, 1, {cap}]> l0_pw2_gauge = "
+                'mul(x = l0_pw2_silu, y = l0_pw2_gauge_y)[name = string("l0_pw2_gauge")];',
+            ]
+            in_var = "l0_pw2_gauge"
+        else:
+            in_var = "x"
+        lines.append(
+            f"        tensor<fp16, [1, 16, 1, {cap}]> {op_name} = "
+            f'conv(weight = {op_name}_w, x = {in_var})[name = string("{op_name}")];'
+        )
+    lines += [
+        f"        tensor<fp16, [1, 2, {cap}, {cap}]> l0_scores = "
+        'add(x = x, y = attn_mask)[name = string("l0_scores")];',
+        f"        tensor<fp16, [1, 2, {cap}, {cap}]> l0_probs = "
+        'softmax(x = l0_scores)[name = string("l0_probs")];',
+        f"        tensor<fp16, [1, 16, 1, {cap}]> enc_final_norm_x2 = "
+        'mul(x = x, y = x)[name = string("enc_final_norm_x2")];',
+        f'        fp16 enc_final_norm_eps_y = const()[name = string("enc_final_norm_eps_y"), val = fp16({eps_hex})];',
+        f"        tensor<fp16, [1, 1, 1, {cap}]> enc_final_norm_eps = "
+        'add(x = enc_final_norm_x2, y = enc_final_norm_eps_y)[name = string("enc_final_norm_eps")];',
+        '        tensor<fp16, [1, 16, 1, 1]> enc_final_norm_g = const()[name = string("enc_final_norm_g"), '
+        f'val = tensor<fp16, [1, 16, 1, 1]>(BLOBFILE(path = string("{bf}"), offset = uint64({offs[0]})))];',
+        f"        tensor<fp16, [1, 16, 1, {cap}]> enc_final_norm_out = "
+        'mul(x = x, y = enc_final_norm_g)[name = string("enc_final_norm_out")];',
+        f"        tensor<fp16, [1, 16, 1, {cap}]> enc_final_masked = "
+        'mul(x = enc_final_norm_out, y = valid_mask)[name = string("enc_final_masked")];',
+        f"        tensor<fp16, [1, 16, 1, {cap}]> enc_final = "
+        'identity(x = enc_final_masked)[name = string("enc_final")];',
+        "    } -> (enc_final);",
+        "}",
+    ]
+    (enc_dir / "model.mil").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    rep = audit_cohere_mlmodelc_stage(enc_dir, cfg, layer_start=0, layer_end=1, t_cap=cap, is_last_stage=True)
+    assert rep["tier_counts"]["w3_lut"] == len(COHERE_ENCODER_MIL_LINEAR_SUFFIXES)
+    assert all(tier == PrecisionTier.W3_LUT for tier in rep["op_tiers"].values())

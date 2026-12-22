@@ -581,6 +581,20 @@ class CohereDecoder {
         std::vector<float16_t> l0_prompt_k; // [kv_heads][6][head_dim] cached post-RoPE L0 prompt self-attn K (FP16)
         std::vector<float16_t> l0_prompt_v; // [kv_heads][6][head_dim] cached L0 prompt self-attn V (FP16)
         std::vector<LogitSummary> logit_tiles; // [n_logit_tiles * verif_cap] canonical 128-row tile summaries
+        // Lazy reusable micro-beam search scratch (allocated only when beam search actually triggers).
+        ScratchVec<float16_t> beam_self_k; // [kMaxBeamWidth][layers][kv_heads][max_pos][head_dim]
+        ScratchVec<float16_t> beam_self_v; // [kMaxBeamWidth][layers][kv_heads][max_pos][head_dim]
+        ScratchVec<float> beam_token_attn; // [kMaxBeamWidth][max_gen][valid_t]
+        ScratchVec<float> beam_logits;     // [kMaxBeamWidth][dec_vocab]
+        std::vector<int> beam_gen_ids;     // [kMaxBeamWidth * max_gen]
+        std::vector<float> beam_gen_probs; // [kMaxBeamWidth * max_gen]
+        std::vector<float> beam_gen_margins; // [kMaxBeamWidth * max_gen]
+        std::vector<float> pos5_embed;     // [dec_hidden] cached position-5 embedding (incl. soft language blend)
+        std::vector<int> beam_greedy_ids;  // [max_gen] snapshot of greedy ids for beam_changed detection
+        std::vector<int> beam_fin_ids;     // [kMaxBeamWidth * max_gen] finished beam ids
+        std::vector<float> beam_fin_probs; // [kMaxBeamWidth * max_gen] finished beam probs
+        std::vector<float> beam_fin_margins; // [kMaxBeamWidth * max_gen] finished beam margins
+        std::vector<float> beam_fin_attn;  // [kMaxBeamWidth * max_gen * valid_t] finished beam alignment attn
         const CohereDecoder *cached_cross_kv_owner = nullptr;
         uint64_t cached_cross_kv_epoch = 0;
         int cached_cross_kv_valid_t = 0;
@@ -595,6 +609,8 @@ class CohereDecoder {
         size_t decoder_steps = 0;        // forward step_span invocations (1 prefill/verify + autoregressive steps)
         size_t cross_kv_reuses = 0;      // 1 when precomputed cross_k/cross_v matched enc_epoch
         size_t l0_prompt_reuses = 0;     // 1 when L0 fixed-prompt self-attention K/V cache hit
+        size_t beam_triggered = 0;       // 1 when uncertainty-gated micro-beam search executed
+        size_t beam_changed = 0;         // 1 when micro-beam search replaced the greedy token sequence
 
         size_t capacity_bytes() const noexcept;
         void trim() noexcept;
@@ -626,7 +642,8 @@ class CohereDecoder {
                              bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids = nullptr,
                              size_t draft_count = 0, size_t active_samples = 0,
                              const CohereHotwordTrie *hotwords = nullptr, uint64_t enc_epoch = 0,
-                             LanguageMask active_languages = LanguageMask::all_supported()) const;
+                             LanguageMask active_languages = LanguageMask::all_supported(),
+                             BeamConfig beam_cfg = {}) const;
 
     // Read-only introspection for verifying RAII worker-team reuse across repeated decodes.
     const simd::LaneTeam *persistent_team() const { return team_.get(); }
@@ -655,6 +672,7 @@ class CohereBackend : public Transcriber {
     void set_vocab(const std::string &vocab_path) override;
     void set_active_languages(LanguageMask mask) final;
     void set_clean_mode(bool clean) final { clean_mode_ = clean; }
+    void set_beam_config(BeamConfig cfg) final { beam_cfg_ = cfg; }
     void trim_idle_scratch() override;
     size_t scratch_capacity_bytes() const noexcept;
 
@@ -721,6 +739,7 @@ class CohereBackend : public Transcriber {
     PrefixDraftCache draft_cache_{};
     CohereHotwordTrie hotwords_{};
     LanguageMask active_languages_ = LanguageMask::all_supported();
+    BeamConfig beam_cfg_{};
     bool clean_mode_ = true;
     size_t lanes_ = 1;
     uint64_t enc_epoch_ = 0;

@@ -32,12 +32,13 @@ constexpr size_t expected_stage_count_or_zero(int enc_layers) noexcept {
     constexpr int max_layers_per_stage = 24;
     if (enc_layers <= max_layers_per_stage)
         return 1;
-    const int step = enc_layers >= 48 ? 16 : max_layers_per_stage;
+    const int step = enc_layers >= 40 ? 16 : max_layers_per_stage;
     return size_t((enc_layers + step - 1) / step);
 }
 
 static_assert(expected_stage_count_or_zero(0) == 0 && expected_stage_count_or_zero(24) == 1 &&
-              expected_stage_count_or_zero(36) == 2 && expected_stage_count_or_zero(48) == 3);
+              expected_stage_count_or_zero(36) == 2 && expected_stage_count_or_zero(42) == 3 &&
+              expected_stage_count_or_zero(44) == 3 && expected_stage_count_or_zero(48) == 3);
 
 size_t expected_stage_count(int enc_layers);
 std::vector<std::filesystem::path> find_stage_dirs(const std::filesystem::path &dir, int cap);

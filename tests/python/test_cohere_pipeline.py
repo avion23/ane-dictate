@@ -540,7 +540,7 @@ def test_verify_cohere_bundle_pass_cli_and_rss_hwm(tmp_path: Path, capsys: pytes
     assert rep["passed"] is True
     assert rep["precision"] == "q4"
     assert rep["buckets"] == [16, 32]
-    assert rep["mac_law"]["tier_counts"] == {"w4_lut": 14, "q8_channel": 1, "fp16": 1}
+    assert rep["mac_law"]["tier_counts"] == {"w3_lut": 0, "w4_lut": 14, "q8_channel": 1, "fp16": 1}
     assert rep["mac_law"]["max_q8_fp8_scale"] == pytest.approx(12.0)
     assert rep["manifest"]["sha256_verified"] == rep["manifest"]["file_count"]
     assert [s["stage"] for s in rep["rss_hwm"]["stages"]] == [
@@ -560,7 +560,12 @@ def test_verify_cohere_bundle_pass_cli_and_rss_hwm(tmp_path: Path, capsys: pytes
         op_tier_overrides={"l0_ff1_down": PrecisionTier.FP16, "l1_ff2_down": PrecisionTier.FP16},
     )
     rep_q8 = verify_cohere_bundle(b_q8, verify_sha256=True)
-    assert rep_q8["passed"] is True and rep_q8["mac_law"]["tier_counts"] == {"w4_lut": 0, "q8_channel": 14, "fp16": 2}
+    assert rep_q8["passed"] is True and rep_q8["mac_law"]["tier_counts"] == {
+        "w3_lut": 0,
+        "w4_lut": 0,
+        "q8_channel": 14,
+        "fp16": 2,
+    }
 
 
 def test_verify_cohere_bundle_catches_every_eternal_law_violation(tmp_path: Path) -> None:

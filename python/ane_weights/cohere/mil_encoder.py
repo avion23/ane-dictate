@@ -11,6 +11,7 @@ import numpy as np
 from ane_weights.cohere.model import fold_depthwise_bn
 from ane_weights.cohere.quant_pack import (
     checked_f16,
+    exact_q3_lut_fn,
     exact_q4_lut_fn,
     expected_encoder_linear_ops,
     rope_cos_sin_tables,
@@ -528,7 +529,7 @@ def audit_compressed_encoder_mil(
 
 
 def extract_compressed_q4_luts(mlmodel) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """Extracts exact `(lut_mat [G, 16], idx_mat [G, R*C])` pairs from compressed Q4 ops for reuse across buckets."""
+    """Extracts exact `(lut_mat [G, K], idx_mat [G, R*C])` pairs (K=8 for W3, K=16 for W4) for reuse across buckets."""
     luts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for op in mlmodel._mil_program.functions["main"].operations:
         if op.op_type == "conv" and op.name:
@@ -537,8 +538,9 @@ def extract_compressed_q4_luts(mlmodel) -> dict[str, tuple[np.ndarray, np.ndarra
                 lut = wp.inputs["lut"].val
                 idx = wp.inputs["indices"].val
                 n_g = int(lut.shape[0])
+                n_c = int(lut.size // n_g)
                 luts[str(op.name)] = (
-                    np.ascontiguousarray(lut.reshape(n_g, 16)),
+                    np.ascontiguousarray(lut.reshape(n_g, n_c)),
                     np.ascontiguousarray(idx.reshape(n_g, -1).astype(np.uint8)),
                 )
     return luts
@@ -620,6 +622,7 @@ def compress_cohere_encoder(
     layer_end: int | None = None,
     q8_protected_ops: set[str] | None = None,
     fp16_protected_ops: set[str] | None = None,
+    w3_ops: set[str] | None = None,
     pre_palettized_ops: set[str] | None = None,
     cached_q4_luts: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
     w4_row_scales: Mapping[str, np.ndarray] | None = None,
@@ -650,6 +653,7 @@ def compress_cohere_encoder(
     valid_all_linear_ops = expected_encoder_linear_ops(cfg)
     fp16_ops = set(fp16_protected_ops) if fp16_protected_ops is not None else set()
     q8_ops_raw = set(q8_protected_ops) if q8_protected_ops is not None else set()
+    w3_op_set = set(w3_ops) if w3_ops is not None else set()
     pre_pal_ops = set(pre_palettized_ops) if pre_palettized_ops is not None else set()
 
     if precision == "q8":
@@ -686,7 +690,7 @@ def compress_cohere_encoder(
                 raise ValueError(
                     f"pre_palettized_ops collides with protected/dw ops: {collision[:5]}"
                 )
-        unknown_ops = sorted((fp16_ops | q8_ops_raw | pre_pal_ops) - valid_all_linear_ops)
+        unknown_ops = sorted((fp16_ops | q8_ops_raw | w3_op_set | pre_pal_ops) - valid_all_linear_ops)
         if unknown_ops:
             raise ValueError(f"Protected/pre-palettized ops contain unknown Cohere linear op(s): {unknown_ops[:5]}")
         kmeans_cfg = ct.optimize.coreml.OpPalettizerConfig(
@@ -698,9 +702,26 @@ def compress_cohere_encoder(
             num_kmeans_workers=min(os.cpu_count() or 4, 8),
             weight_threshold=2048,
         )
+        kmeans_w3_cfg = ct.optimize.coreml.OpPalettizerConfig(
+            nbits=3,
+            mode="kmeans",
+            granularity="per_grouped_channel",
+            group_size=32,
+            enable_per_channel_scale=False,
+            num_kmeans_workers=min(os.cpu_count() or 4, 8),
+            weight_threshold=2048,
+        )
         custom_cfg = ct.optimize.coreml.OpPalettizerConfig(
             mode="custom",
             lut_function=exact_q4_lut_fn,
+            granularity="per_grouped_channel",
+            group_size=32,
+            enable_per_channel_scale=False,
+            weight_threshold=2048,
+        )
+        custom_w3_cfg = ct.optimize.coreml.OpPalettizerConfig(
+            mode="custom",
+            lut_function=exact_q3_lut_fn,
             granularity="per_grouped_channel",
             group_size=32,
             enable_per_channel_scale=False,
@@ -721,11 +742,19 @@ def compress_cohere_encoder(
             enable_per_channel_scale=False,
             weight_threshold=2048,
         )
+        custom_w3_pt_cfg = ct.optimize.coreml.OpPalettizerConfig(
+            mode="custom",
+            lut_function=exact_q3_lut_fn,
+            granularity="per_tensor",
+            enable_per_channel_scale=False,
+            weight_threshold=2048,
+        )
         stage_row_scales: dict[str, np.ndarray] = {}
         pal_configs: dict[str, object] = {}
         for op_name in stage_linear_ops:
             if op_name in fp16_ops or op_name in q8_ops:
                 continue
+            is_w3 = op_name in w3_op_set
             use_pt = w4_row_scales is not None and op_name in w4_row_scales
             if use_pt:
                 stage_row_scales[op_name] = w4_row_scales[op_name]
@@ -740,9 +769,14 @@ def compress_cohere_encoder(
                     weight_threshold=2048,
                 )
             elif use_pt:
-                pal_configs[op_name] = custom_pt_cfg if op_name in pre_pal_ops else kmeans_pt_cfg
+                if op_name in pre_pal_ops:
+                    pal_configs[op_name] = custom_w3_pt_cfg if is_w3 else custom_pt_cfg
+                else:
+                    pal_configs[op_name] = kmeans_pt_cfg
+            elif op_name in pre_pal_ops:
+                pal_configs[op_name] = custom_w3_cfg if is_w3 else custom_cfg
             else:
-                pal_configs[op_name] = custom_cfg if op_name in pre_pal_ops else kmeans_cfg
+                pal_configs[op_name] = kmeans_w3_cfg if is_w3 else kmeans_cfg
         if pal_configs:
             pal_cfg = ct.optimize.coreml.OptimizationConfig(
                 global_config=None,

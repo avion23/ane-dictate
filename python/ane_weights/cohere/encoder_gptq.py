@@ -225,11 +225,13 @@ def _solve_w4_matrix(
 
     eff_rw = row_weights if (ctx.jlens_weighting or force_row_weights) else None
     eff_group_rows = ctx.group_rows if group_rows_override is None else int(group_rows_override)
+    base_op = op_label.split(".", 1)[0]
+    eff_centroids = 8 if ctx.op_tiers.get(base_op) is PrecisionTier.W3_LUT else ctx.n_centroids
     w_q, mse_gptq, mse_rtn = solve_moment_gptq_w4(
         w_f32,
         moment,
         group_rows=eff_group_rows,
-        n_centroids=ctx.n_centroids,
+        n_centroids=eff_centroids,
         damp_rel=ctx.damp_rel,
         block_cols=ctx.block_cols,
         actorder=ctx.actorder,
@@ -312,11 +314,12 @@ def _solve_op(
         precomputed_moments=precomputed_moments,
     )
     w_q_f16 = np.ascontiguousarray(checked_f16(w_q, f"{op_name}.weight"))
+    eff_centroids = 8 if tier is PrecisionTier.W3_LUT else ctx.n_centroids
     ctx.override_linear_ops.set_packed(
         op_name,
         w_q_f16,
         group_size=eff_group_rows,
-        n_centroids=ctx.n_centroids,
+        n_centroids=eff_centroids,
         row_scale=r_f16,
     )
     if r_f16 is not None:
@@ -456,7 +459,11 @@ def _run_swiglu_subblock(
     fw_clips = _frame_weights_for_clips(ctx)
     fw_all = np.concatenate(fw_clips, axis=0)
 
-    hess_gu = StreamingHessian(cfg.enc_hidden) if ctx.op_tiers[op_gu] is PrecisionTier.W4_LUT else None
+    hess_gu = (
+        StreamingHessian(cfg.enc_hidden)
+        if ctx.op_tiers[op_gu] in (PrecisionTier.W4_LUT, PrecisionTier.W3_LUT)
+        else None
+    )
     rw_gu: np.ndarray | None = None
     if hess_gu is not None:
         down_col_e = np.sum((ctx.res_chan_w[:, None] ** 2) * (down_w.astype(np.float64) ** 2), axis=0)
@@ -485,7 +492,11 @@ def _run_swiglu_subblock(
     del gu_all, ug_all
     mid_clips = _slice_clips(mid_all, ctx.clip_bounds)
 
-    hess_down = StreamingHessian(cfg.enc_ffn) if ctx.op_tiers[op_down] is PrecisionTier.W4_LUT else None
+    hess_down = (
+        StreamingHessian(cfg.enc_ffn)
+        if ctx.op_tiers[op_down] in (PrecisionTier.W4_LUT, PrecisionTier.W3_LUT)
+        else None
+    )
     cross_rx: np.ndarray | None = None
     cross_w_tot = 0.0
     if ctx.use_gptaq:
@@ -564,7 +575,7 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
     fw_att_clips = _frame_weights_for_clips(ctx)
 
     if (
-        ctx.op_tiers[op_qkv] is PrecisionTier.W4_LUT
+        ctx.op_tiers[op_qkv] in (PrecisionTier.W4_LUT, PrecisionTier.W3_LUT)
         and ctx.jlens_weighting
         and ctx.split_qkv_fisher
         and not ctx.per_tensor_row_scale
@@ -652,6 +663,7 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
             np.sqrt(np.sum((ctx.res_chan_w[:, None] ** 2) * (ao_w.astype(np.float64) ** 2), axis=0))
         )
 
+        eff_qkv_centroids = 8 if ctx.op_tiers[op_qkv] is PrecisionTier.W3_LUT else ctx.n_centroids
         wq_q, mse_gq, mse_rq, _ = _solve_w4_matrix(
             ctx, f"{op_qkv}.q", wq_lifted, hess_q, has_bias=False, row_weights=rw_q
         )
@@ -684,7 +696,7 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
                 wk64_mat.reshape(n_grp_k, ctx.group_rows, cfg.enc_hidden),
                 cw_k,
                 row_weights=rw_k_2d,
-                n_centroids=ctx.n_centroids,
+                n_centroids=eff_qkv_centroids,
             )
             wk_q64 = quantize_groups_to_sorted_lut(wk64_mat, c_wk, ctx.group_rows)
             wk_q = wk_q64.astype(np.float16).astype(np.float32)
@@ -699,7 +711,7 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
                 c_rk = batched_greedy_d2_kmeans_1d_fp16(
                     wk64_mat.reshape(n_grp_k, ctx.group_rows, cfg.enc_hidden),
                     np.ones(cfg.enc_hidden, dtype=np.float64),
-                    n_centroids=ctx.n_centroids,
+                    n_centroids=eff_qkv_centroids,
                 )
                 diff_rk = wk64_mat - quantize_groups_to_sorted_lut(wk64_mat, c_rk, ctx.group_rows)
                 mse_rk = float(max(0.0, np.sum((diff_rk @ sm_k) * diff_rk) / float(cfg.enc_hidden)))
@@ -710,7 +722,9 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
         )
         w_qkv_raw = np.concatenate([wq_q, wk_q, wv_q], axis=0)
         w_qkv_f16 = np.ascontiguousarray(checked_f16(w_qkv_raw, f"{op_qkv}.weight"))
-        ctx.override_linear_ops.set_packed(op_qkv, w_qkv_f16, group_size=ctx.group_rows, n_centroids=ctx.n_centroids)
+        ctx.override_linear_ops.set_packed(
+            op_qkv, w_qkv_f16, group_size=ctx.group_rows, n_centroids=eff_qkv_centroids
+        )
         w_qkv_q = w_qkv_f16.astype(np.float32)
         if hess_k is not None:
             mse_gptq_avg = float((mse_gq + mse_gk + mse_gv) / 3.0)
@@ -732,7 +746,11 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
         ctx.op_reports[op_qkv] = op_rep_qkv
         del hess_q, hess_k, hess_v
     else:
-        hess_qkv = StreamingHessian(cfg.enc_hidden) if ctx.op_tiers[op_qkv] is PrecisionTier.W4_LUT else None
+        hess_qkv = (
+            StreamingHessian(cfg.enc_hidden)
+            if ctx.op_tiers[op_qkv] in (PrecisionTier.W4_LUT, PrecisionTier.W3_LUT)
+            else None
+        )
         rw_qkv: np.ndarray | None = None
         if hess_qkv is not None:
             hess_qkv.update_batch(na_clips, fw_att_clips)
@@ -763,7 +781,11 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
 
     ctx_clips = [_attn_forward_ctx(ctx, na, w_qkv_q, q_norm_w, k_norm_w, f"l{l_idx}") for na in na_clips]
     ctx_all = np.concatenate(ctx_clips, axis=0)
-    hess_ao = StreamingHessian(cfg.enc_hidden) if ctx.op_tiers[op_ao] is PrecisionTier.W4_LUT else None
+    hess_ao = (
+        StreamingHessian(cfg.enc_hidden)
+        if ctx.op_tiers[op_ao] in (PrecisionTier.W4_LUT, PrecisionTier.W3_LUT)
+        else None
+    )
     cross_ao: np.ndarray | None = None
     cross_ao_wtot = 0.0
     if ctx.use_gptaq:
@@ -852,7 +874,11 @@ def _run_conv_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
     fw_conv_clips = _frame_weights_for_clips(ctx)
     fw_conv_all = np.concatenate(fw_conv_clips, axis=0)
 
-    hess_pw1 = StreamingHessian(cfg.enc_hidden) if ctx.op_tiers[op_pw1] is PrecisionTier.W4_LUT else None
+    hess_pw1 = (
+        StreamingHessian(cfg.enc_hidden)
+        if ctx.op_tiers[op_pw1] in (PrecisionTier.W4_LUT, PrecisionTier.W3_LUT)
+        else None
+    )
     rw_pw1: np.ndarray | None = None
     if hess_pw1 is not None:
         dw_energy = np.sum(dw_w64[:, 0, :] ** 2, axis=-1)
@@ -887,7 +913,11 @@ def _run_conv_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
     del glu_all
     z_clips = _slice_clips(z_all, ctx.clip_bounds)
 
-    hess_pw2 = StreamingHessian(cfg.enc_hidden) if ctx.op_tiers[op_pw2] is PrecisionTier.W4_LUT else None
+    hess_pw2 = (
+        StreamingHessian(cfg.enc_hidden)
+        if ctx.op_tiers[op_pw2] in (PrecisionTier.W4_LUT, PrecisionTier.W3_LUT)
+        else None
+    )
     cross_pw2: np.ndarray | None = None
     cross_pw2_wtot = 0.0
     if ctx.use_gptaq:
@@ -957,7 +987,7 @@ def _run_conv_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
     del h_conv_all, dy_q_all, z_all, z_clips
     for idx, (s, e) in enumerate(ctx.clip_bounds):
         ctx.h_clips[idx] = h_conv_next[s:e]
-    if ctx.op_tiers[op_pw2] is PrecisionTier.W4_LUT:
+    if ctx.op_tiers[op_pw2] in (PrecisionTier.W4_LUT, PrecisionTier.W3_LUT):
         ctx.pw2_w4_rel_act_errors[op_pw2] = pw2_rel_err
     ctx.pw2_profile_ops[op_pw2] = {
         "tier": ctx.op_tiers[op_pw2].value,

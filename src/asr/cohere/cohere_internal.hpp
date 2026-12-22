@@ -73,6 +73,19 @@ template <typename ScratchT, typename Fn> inline void visit_decoder_scratch(Scra
     fn(sc.l0_prompt_k);
     fn(sc.l0_prompt_v);
     fn(sc.logit_tiles);
+    fn(sc.beam_self_k);
+    fn(sc.beam_self_v);
+    fn(sc.beam_token_attn);
+    fn(sc.beam_logits);
+    fn(sc.beam_gen_ids);
+    fn(sc.beam_gen_probs);
+    fn(sc.beam_gen_margins);
+    fn(sc.pos5_embed);
+    fn(sc.beam_greedy_ids);
+    fn(sc.beam_fin_ids);
+    fn(sc.beam_fin_probs);
+    fn(sc.beam_fin_margins);
+    fn(sc.beam_fin_attn);
 }
 
 template <typename Fn> void parallel_for_heads(simd::LaneTeam &team, int n_heads, bool enable_parallel, Fn &&fn) {
