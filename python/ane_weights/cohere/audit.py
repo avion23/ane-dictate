@@ -414,15 +414,21 @@ def audit_cohere_cpu_head_v2(
             if dtype == "F32":
                 arr = np.frombuffer(mm, dtype="<f4", count=(e - s) // 4, offset=data_offset + s)
                 ok = bool(np.all(np.isfinite(arr)))
+                nonzero = True if (key.endswith(".b") or key.endswith(".scale")) else bool(np.any(arr != 0.0))
                 del arr
                 if not ok:
                     raise ValueError(f"{head_path}: non-finite F32 values in {key}")
+                if not nonzero:
+                    raise ValueError(f"{head_path}: dead all-zero F32 weight/norm tensor {key}")
             elif dtype == "F16":
                 arr = np.frombuffer(mm, dtype="<f2", count=(e - s) // 2, offset=data_offset + s)
                 ok = bool(np.all(np.isfinite(arr)))
+                nonzero = True if (key.endswith(".b") or key.endswith(".s4")) else bool(np.any(arr != 0.0))
                 del arr
                 if not ok:
                     raise ValueError(f"{head_path}: non-finite F16 values in {key}")
+                if not nonzero:
+                    raise ValueError(f"{head_path}: dead all-zero F16 weight tensor {key}")
 
         def read_tensor_view(name: str, np_dtype: str) -> np.ndarray:
             info = header[name]
@@ -461,6 +467,8 @@ def audit_cohere_cpu_head_v2(
                     err_msg = f"{head_path}: Matrix8 {base}.scale contains negative scale ({float(np.min(ms)):.6g})"
                 elif np.any(mq == -128):
                     err_msg = f"{head_path}: Matrix8 {base}.q contains forbidden int8 code -128"
+                elif not bool(np.any(ms > 0.0)) or not bool(np.any(mq != 0)):
+                    err_msg = f"{head_path}: dead all-zero Matrix8 projection {base}"
                 else:
                     zero_rows = ms == 0.0
                     if np.any(zero_rows) and np.any(mq[zero_rows] != 0):
@@ -485,6 +493,8 @@ def audit_cohere_cpu_head_v2(
                     err_msg4 = f"{head_path}: Matrix4 {base}.s4 contains negative scale ({float(np.min(ms4)):.6g})"
                 elif np.any((mq4 & np.uint8(0x0F)) == 0) or np.any((mq4 >> np.uint8(4)) == 0):
                     err_msg4 = f"{head_path}: Matrix4 {base}.q4 contains forbidden nibble 0 (signed -8)"
+                elif not bool(np.any(ms4 > 0.0)) or bool(np.all(mq4 == np.uint8(0x88))):
+                    err_msg4 = f"{head_path}: dead all-zero Matrix4 projection {base}"
                 else:
                     zero_blks = ms4 == 0.0
                     if np.any(zero_blks) and np.any(mq4[zero_blks] != np.uint8(0x88)):
@@ -686,9 +696,14 @@ def audit_cohere_mlmodelc_stage(
             gamma_var = out_args.get("y")
             if gamma_var not in vars_by_name or vars_by_name[gamma_var][0] != "const":
                 raise ValueError(f"{mlmodelc_dir.name}: {out_name} missing const gamma weight")
-            _, g_shape, _ = check_blob(mil_blob_args(vars_by_name[gamma_var][3]), "val", f"{prefix}.gamma", ("fp16",))
+            _, g_shape, g_off = check_blob(
+                mil_blob_args(vars_by_name[gamma_var][3]), "val", f"{prefix}.gamma", ("fp16",)
+            )
             if g_shape != (1, cfg.enc_hidden, 1, 1):
                 raise ValueError(f"{mlmodelc_dir.name}: {prefix}.gamma shape {g_shape} != (1, {cfg.enc_hidden}, 1, 1)")
+            g_arr = decode_milblob_tensor(mm, records, g_off, g_shape)
+            if not bool(np.any(g_arr != 0.0)):
+                raise ValueError(f"{mlmodelc_dir.name}: dead all-zero RMSNorm gamma {prefix}.gamma")
 
         for l_idx in range(layer_start, layer_end):
             for site in _COHERE_MIL_RMSNORM_SITES:
@@ -704,7 +719,12 @@ def audit_cohere_mlmodelc_stage(
                     raise ValueError(f"{mlmodelc_dir.name}: {op_name} references unknown weight var {w_var!r}")
                 prod_op, _, prod_args, prod_attrs = vars_by_name[w_var]
                 if prod_op == "const":
-                    check_blob(mil_blob_args(prod_attrs), "val", f"{op_name}.weight", ("fp16",))
+                    _, fp16_shape, fp16_off = check_blob(
+                        mil_blob_args(prod_attrs), "val", f"{op_name}.weight", ("fp16",)
+                    )
+                    fp16_w = decode_milblob_tensor(mm, records, fp16_off, fp16_shape)
+                    if not bool(np.any(fp16_w != 0.0)):
+                        raise ValueError(f"{mlmodelc_dir.name}: dead all-zero FP16 linear weight {op_name}")
                     tier = PrecisionTier.FP16
                 elif prod_op == "constexpr_blockwise_shift_scale":
                     blobs = mil_blob_args(prod_args + ", " + prod_attrs)
@@ -721,15 +741,21 @@ def audit_cohere_mlmodelc_stage(
                     q8_scales = decode_milblob_tensor(mm, records, s_off, s_shape).reshape(-1)
                     if not np.all(np.isfinite(q8_scales)) or np.any(q8_scales < 0.0):
                         raise ValueError(f"{mlmodelc_dir.name}: {op_name} has negative or non-finite Q8 scale")
-                    if np.any(q8_scales == 0.0):
-                        q8_data = decode_milblob_tensor(mm, records, d_off, d_shape).reshape(d_shape[0], -1)
-                        if np.any(q8_data[q8_scales == 0.0] != 0):
-                            raise ValueError(f"{mlmodelc_dir.name}: {op_name} has non-zero Q8 codes under zero scale")
+                    if not bool(np.any(q8_scales > 0.0)):
+                        raise ValueError(f"{mlmodelc_dir.name}: dead all-zero Q8 scale vector on {op_name}")
+                    q8_data = decode_milblob_tensor(mm, records, d_off, d_shape).reshape(d_shape[0], -1)
+                    if not bool(np.any(q8_data != 0)):
+                        raise ValueError(f"{mlmodelc_dir.name}: dead all-zero Q8 int8 weights on {op_name}")
+                    if np.any(q8_scales == 0.0) and np.any(q8_data[q8_scales == 0.0] != 0):
+                        raise ValueError(f"{mlmodelc_dir.name}: {op_name} has non-zero Q8 codes under zero scale")
                     tier = PrecisionTier.Q8_CHANNEL
                 elif prod_op == "constexpr_lut_to_dense":
                     blobs = mil_blob_args(prod_args + ", " + prod_attrs)
                     check_blob(blobs, "indices", f"{op_name}.weight", ("uint4", "int4"))
-                    check_blob(blobs, "lut", f"{op_name}.weight", ("fp16",))
+                    _, lut_shape, lut_off = check_blob(blobs, "lut", f"{op_name}.weight", ("fp16",))
+                    lut_arr = decode_milblob_tensor(mm, records, lut_off, lut_shape)
+                    if not bool(np.any(lut_arr != 0.0)):
+                        raise ValueError(f"{mlmodelc_dir.name}: dead all-zero LUT centroids on {op_name}")
                     tier = PrecisionTier.W4_LUT
                 else:
                     raise ValueError(

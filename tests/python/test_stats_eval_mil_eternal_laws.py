@@ -805,3 +805,113 @@ def test_mil_cannot_skip_corrupt_bindings(tmp_path: Path, corruption: str) -> No
         audit_coreml_bundle_mil(bundle)
     with pytest.raises(ValueError):
         verify_cohere_bundle(bundle, verify_sha256=False)
+
+
+def test_asr_weight_and_stat_gates_reject_nonfinite_dead_zero_collinear_and_negative_sentinels(
+    tmp_path: Path,
+) -> None:
+    from ane_weights.cohere.spec import (
+        _excess_kurtosis,
+        build_encoder_q4_protection_plan,
+        validate_control_token_vitality,
+    )
+
+    # 1. _excess_kurtosis & top1_singular_energy_ratio fail loudly on NaN/Inf (even for tiny <16 arrays).
+    for bad_arr in (
+        np.array([1.0, np.nan], dtype=np.float32),
+        np.full((8, 8), np.nan, dtype=np.float32),
+        np.full((8, 8), np.inf, dtype=np.float32),
+    ):
+        with pytest.raises(ValueError, match="Non-finite"):
+            _excess_kurtosis(bad_arr)
+        with pytest.raises(ValueError, match="Non-finite"):
+            top1_singular_energy_ratio(bad_arr)
+
+    # 2. build_encoder_q4_protection_plan rejects dead all-zero weights and partially supplied fused siblings.
+    cfg = CohereConfig(enc_hidden=16, enc_layers=3, enc_heads=2, enc_ffn=32)
+    with pytest.raises(ValueError, match="Dead all-zero encoder weight"):
+        build_encoder_q4_protection_plan(
+            cfg,
+            {"encoder.layers.1.conv.pointwise_conv2.weight": np.zeros((16, 16, 1), dtype=np.float32)},
+            precision="q4",
+        )
+    with pytest.raises(ValueError, match="partially supplied fused encoder weight"):
+        build_encoder_q4_protection_plan(
+            cfg,
+            {"encoder.layers.1.feed_forward1.gate_proj.weight": np.ones((32, 16), dtype=np.float32)},
+            precision="q4",
+            require_complete_weights=True,
+        )
+
+    # 3. validate_control_token_vitality rejects pairwise collinear language/control tokens even at healthy norm.
+    rng = np.random.default_rng(20261222)
+    emb = rng.normal(0.0, 0.1, size=(64, 32)).astype(np.float32)
+    ctrl_ids = {"<|en|>": 0, "<|de|>": 1, "<|pnc|>": 2, "<|nopnc|>": 3}
+    for tid in ctrl_ids.values():
+        v = rng.normal(0.0, 0.1, size=(32,)).astype(np.float32)
+        emb[tid] = v / np.linalg.norm(v) * 0.8
+    assert validate_control_token_vitality(
+        emb, ctrl_ids, required_tokens=tuple(ctrl_ids)
+    )["max_pairwise_control_cos"] < 0.985
+    emb[1] = emb[0] * 1.02  # <|de|> collapses onto <|en|> direction while keeping high norm
+    with pytest.raises(ValueError, match="Collinear/collapsed Cohere control token"):
+        validate_control_token_vitality(emb, ctrl_ids, required_tokens=tuple(ctrl_ids))
+
+    # 4. verify_cohere_bundle rejects dead all-zero Matrix8 projections, dead F32 norms, and dead MILBlob LUT/gammas.
+    pt = _load_pipeline_test_module()
+    b_dead = pt._make_synthetic_cohere_bundle(tmp_path / "dead_bundle", precision="q4", buckets=(16,))
+    head_p = b_dead / "cpu_head.safetensors"
+    with open(head_p, "rb") as f:
+        hdr_len = struct.unpack("<Q", f.read(8))[0]
+        meta = json.loads(f.read(hdr_len).decode("utf-8")).get("__metadata__")
+    orig_t = load_file(str(head_p))
+
+    dead_m8 = dict(orig_t)
+    dead_m8["dec.0.self.qkv.scale"] = np.zeros_like(orig_t["dec.0.self.qkv.scale"])
+    dead_m8["dec.0.self.qkv.q"] = np.zeros_like(orig_t["dec.0.self.qkv.q"])
+    save_file(dead_m8, str(head_p), metadata=meta)
+    with pytest.raises(ValueError, match="dead all-zero Matrix8"):
+        verify_cohere_bundle(b_dead, verify_sha256=False)
+
+    dead_norm = dict(orig_t)
+    dead_norm["dec.final_norm"] = np.zeros_like(orig_t["dec.final_norm"])
+    save_file(dead_norm, str(head_p), metadata=meta)
+    with pytest.raises(ValueError, match="dead all-zero F32"):
+        verify_cohere_bundle(b_dead, verify_sha256=False)
+    save_file(orig_t, str(head_p), metadata=meta)
+
+    # 5. paired_wer_bootstrap rejects negative/bool counts and is strictly cluster-order permutation invariant.
+    base_c, cand_c = [], []
+    for idx in range(8):
+        spk = f"spk_{3 - (idx // 2)}"
+        item = {"category": "speech", "name": f"c{idx}", "ref": "one two three four", "speaker_id": spk}
+        base_c.append({**item, **am.wer_counts(item["ref"], "one two zero zero")})
+        hyp_c = "one two three four" if idx % 3 else "zero zero zero zero"
+        cand_c.append({**item, **am.wer_counts(item["ref"], hyp_c)})
+    b_fwd = am.paired_wer_bootstrap(base_c, cand_c, n_boot=500, seed=42)
+    b_rev = am.paired_wer_bootstrap(list(reversed(base_c)), list(reversed(cand_c)), n_boot=500, seed=42)
+    assert b_fwd == b_rev
+    bad_row = dict(base_c[0], norm_sub=-1)
+    with pytest.raises(ValueError, match="non-negative"):
+        am.paired_wer_bootstrap([bad_row, *base_c[1:]], cand_c, n_boot=100)
+
+    # 6. evaluate_gate_metrics rejects negative (-1) or bool (False) sentinel counts on Gates 2-5.
+    base_kw = dict(
+        clean_wer_by_lang={"en": 2.0},
+        cafe_live_wer_pct=8.0,
+        cafe_blank_blackouts=0,
+        multipiece_missing_clauses=0,
+        nonspeech_words=0,
+        batch_rtf=0.010,
+        sticky_inf_events=0,
+    )
+    assert hg_mod.evaluate_gate_metrics(**base_kw)["passed"] is True
+    for field, bad_v in (
+        ("cafe_blank_blackouts", -1),
+        ("cafe_blank_blackouts", False),
+        ("multipiece_missing_clauses", -1),
+        ("nonspeech_words", -1),
+        ("nonspeech_words", False),
+        ("sticky_inf_events", -1),
+    ):
+        assert hg_mod.evaluate_gate_metrics(**{**base_kw, field: bad_v})["passed"] is False

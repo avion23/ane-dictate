@@ -499,9 +499,11 @@ def plan_runtime_ane_stages(cfg: CohereConfig, *, max_layers_per_stage: int = 24
 
 def _excess_kurtosis(arr: np.ndarray) -> float:
     raw = np.asarray(arr)
-    if raw.size < 16:
-        return 0.0
     sq = np.array(raw, dtype=np.float64, copy=True).ravel()
+    if not bool(np.all(np.isfinite(sq))):
+        raise ValueError("Non-finite weight values encountered in _excess_kurtosis")
+    if sq.size < 16:
+        return 0.0
     sq -= float(np.mean(sq))
     sq *= sq
     var = float(np.mean(sq))
@@ -513,17 +515,22 @@ def _excess_kurtosis(arr: np.ndarray) -> float:
 
 def top1_singular_energy_ratio(arr: np.ndarray, *, n_iters: int = 16) -> float:
     """Fast deterministic subspace power-iteration estimate of top-1 singular energy `s_0^2 / ||W||_F^2`."""
-    mat = np.asarray(arr, dtype=np.float32)
-    if mat.ndim < 2:
+    raw64 = np.asarray(arr, dtype=np.float64)
+    if not bool(np.all(np.isfinite(raw64))):
+        raise ValueError("Non-finite weight values encountered in top1_singular_energy_ratio")
+    if raw64.ndim < 2:
         return 0.0
-    mat2 = mat.reshape(mat.shape[0], -1)
-    n_rows, n_cols = mat2.shape
+    mat64 = raw64.reshape(raw64.shape[0], -1)
+    n_rows, n_cols = mat64.shape
     if min(n_rows, n_cols) < 2:
         return 0.0
-    row_sq = np.sum(mat2 * mat2, axis=1, dtype=np.float64)
+    row_sq = np.sum(mat64 * mat64, axis=1, dtype=np.float64)
     frob2 = float(np.sum(row_sq))
-    if not math.isfinite(frob2) or frob2 <= 1e-24:
+    if frob2 <= 1e-24:
         return 0.0
+    scale = math.sqrt(frob2)
+    mat2 = (mat64 / scale).astype(np.float32)
+    frob2 = 1.0
     k = min(4, n_rows, n_cols)
     v = np.empty((n_cols, k), dtype=np.float32)
     v[:, 0] = mat2[int(np.argmax(row_sq))]
@@ -830,6 +837,7 @@ def build_encoder_q4_protection_plan(
     w4_rel_act_errors: Mapping[str, float] | None = None,
     w4_rel_act_err_threshold: float = COHERE_W4_REL_ACT_ERR_THRESHOLD,
     require_complete_fp8: bool = False,
+    require_complete_weights: bool = False,
 ) -> dict[str, tuple[PrecisionTier, str]]:
     """Data-driven protection table (`W4 -> Q8 | FP16` for `q4`; `Q8 -> FP16` for `q8`) for fused MIL encoder ops.
 
@@ -901,8 +909,21 @@ def build_encoder_q4_protection_plan(
                     reasons.append(f"fp8_q8_unsafe={max_fp8:.0f}")
             if precision == "q4":
                 eff_kurt_threshold = kurtosis_threshold * pw2_down_gauge if suffix == "pw2" else kurtosis_threshold
-                present_w = [weights[k] for k in w_keys if k in weights]
+                present_keys = [k for k in w_keys if k in weights]
+                if require_complete_weights and len(present_keys) < len(w_keys):
+                    missing_k = [k for k in w_keys if k not in weights]
+                    raise ValueError(
+                        f"Missing or partially supplied fused encoder weight(s) for {op_name}: "
+                        f"present={present_keys}, missing={missing_k}"
+                    )
+                present_w = [weights[k] for k in present_keys]
                 if present_w:
+                    for wk, w_arr in zip(present_keys, present_w, strict=True):
+                        w64 = np.asarray(w_arr, dtype=np.float64)
+                        if not bool(np.all(np.isfinite(w64))):
+                            raise ValueError(f"Non-finite encoder weight in {wk} ({op_name})")
+                        if float(np.sum(w64 * w64)) <= 1e-24:
+                            raise ValueError(f"Dead all-zero encoder weight in {wk} ({op_name})")
                     max_kurt = max(_excess_kurtosis(w) for w in present_w)
                     if max_kurt >= eff_kurt_threshold:
                         reasons.append(f"kurt={max_kurt:.1f}")
@@ -965,7 +986,10 @@ def _finish_control_token_vitality(
     *,
     min_norm_ratio: float,
     max_unused_centroid_cos: float,
+    max_pairwise_control_cos: float = 0.985,
 ) -> dict[str, object]:
+    if not bool(np.all(np.isfinite(row_norms))):
+        raise ValueError("Non-finite embedding row norm(s) in control-token vitality audit")
     median_norm = float(np.median(row_norms))
     if not (math.isfinite(median_norm) and median_norm > 0.0):
         raise ValueError(f"Non-finite or zero median embedding norm: {median_norm}")
@@ -1003,6 +1027,30 @@ def _finish_control_token_vitality(
             f"Untrained Cohere control token(s) aligned with unused <|spltoken*|> centroid "
             f"(cos > {max_unused_centroid_cos:.2f}): {collapsed_cos}"
         )
+
+    max_pair_cos: float | None = None
+    if req_rows_f64 is not None and len(req_list) >= 2:
+        if not bool(np.all(np.isfinite(req_rows_f64))):
+            raise ValueError("Non-finite control-token embedding vector(s)")
+        r_norms = np.linalg.norm(req_rows_f64, axis=1, keepdims=True)
+        unit_req = req_rows_f64 / np.maximum(r_norms, 1e-12)
+        gram = unit_req @ unit_req.T
+        collinear_pairs: dict[str, float] = {}
+        peak_pair = -1.0
+        for i in range(len(req_list)):
+            for j in range(i + 1, len(req_list)):
+                c_ij = float(gram[i, j])
+                if c_ij > peak_pair:
+                    peak_pair = c_ij
+                if not math.isfinite(c_ij) or c_ij > max_pairwise_control_cos:
+                    collinear_pairs[f"{req_list[i]}~{req_list[j]}"] = round(c_ij, 4)
+        if collinear_pairs:
+            raise ValueError(
+                f"Collinear/collapsed Cohere control token pair(s) "
+                f"(cos > {max_pairwise_control_cos:.3f}): {collinear_pairs}"
+            )
+        max_pair_cos = round(peak_pair, 4)
+
     return {
         "median_vocab_norm": round(median_norm, 6),
         "floor_norm": round(floor, 6),
@@ -1010,6 +1058,7 @@ def _finish_control_token_vitality(
         "min_checked_norm": min(checked.values()) if checked else 0.0,
         "unused_spltoken_count": len(unused_ids),
         "max_unused_centroid_cos": round(max_cos_seen, 4) if unused_centroid is not None else None,
+        "max_pairwise_control_cos": max_pair_cos,
     }
 
 
@@ -1021,9 +1070,10 @@ def validate_control_token_vitality(
     required_tokens: Sequence[str] = COHERE_TRAINED_CONTROL_TOKENS,
     min_norm_ratio: float = 0.50,
     max_unused_centroid_cos: float = 0.50,
+    max_pairwise_control_cos: float = 0.985,
 ) -> dict[str, object]:
-    """Eternal Law: verifies every trained prompt/language control token sits above the untrained embedding floor
-    AND stays geometrically separated from the unused `<|spltoken*|>` init centroid.
+    """Eternal Law: verifies every trained prompt/language control token sits above the untrained embedding floor,
+    stays geometrically separated from the unused `<|spltoken*|>` init centroid, and remains pairwise distinct.
 
     `<|unklang|>` is intentionally omitted from `required_tokens` because Cohere's official auto-LID works via
     `dec.0.self_norm` RMSNorm direction even though its raw embedding norm is near the init floor.
@@ -1039,7 +1089,7 @@ def validate_control_token_vitality(
         row_norms[r0:r1] = np.sqrt(np.einsum("ij,ij->i", blk, blk))
     unused_ids, req_list, req_ids = _resolve_vitality_subset_ids(n_vocab, control_ids, pieces, required_tokens)
     unused_rows = np.array(raw[unused_ids], dtype=np.float64, copy=True) if len(unused_ids) >= 4 else None
-    req_rows = np.array(raw[req_ids], dtype=np.float64, copy=True) if (unused_rows is not None and req_ids) else None
+    req_rows = np.array(raw[req_ids], dtype=np.float64, copy=True) if req_ids else None
     del raw, embed_weight
     return _finish_control_token_vitality(
         row_norms,
@@ -1050,6 +1100,7 @@ def validate_control_token_vitality(
         req_rows,
         min_norm_ratio=min_norm_ratio,
         max_unused_centroid_cos=max_unused_centroid_cos,
+        max_pairwise_control_cos=max_pairwise_control_cos,
     )
 
 
@@ -1064,6 +1115,7 @@ def validate_matrix8_control_token_vitality(
     required_tokens: Sequence[str] = COHERE_TRAINED_CONTROL_TOKENS,
     min_norm_ratio: float = 0.50,
     max_unused_centroid_cos: float = 0.50,
+    max_pairwise_control_cos: float = 0.985,
 ) -> dict[str, object]:
     """Zero-materialization Matrix8 `dec.lm_head` + FP32 `dec.embed_special` vitality check (~20 MiB vs 1.3 GiB)."""
     if lm_q.ndim != 2 or lm_q.shape[0] < 16 or lm_scale.shape != (lm_q.shape[0],):
@@ -1093,7 +1145,7 @@ def validate_matrix8_control_token_vitality(
         return rows
 
     unused_rows = _copy_rows(unused_ids, lm_q, lm_scale, special_vecs) if len(unused_ids) >= 4 else None
-    req_rows = _copy_rows(req_ids, lm_q, lm_scale, special_vecs) if (unused_rows is not None and req_ids) else None
+    req_rows = _copy_rows(req_ids, lm_q, lm_scale, special_vecs) if req_ids else None
     # Release all caller mmap views before raising any validation error so exception tracebacks never pin mmap buffers.
     del lm_q, lm_scale, special_ids, special_vecs
     return _finish_control_token_vitality(
@@ -1105,6 +1157,7 @@ def validate_matrix8_control_token_vitality(
         req_rows,
         min_norm_ratio=min_norm_ratio,
         max_unused_centroid_cos=max_unused_centroid_cos,
+        max_pairwise_control_cos=max_pairwise_control_cos,
     )
 
 

@@ -148,20 +148,33 @@ def paired_wer_bootstrap(
     refs: list[int] = []
     excluded = 0
     clusters: dict[str, list[int]] = {}
+    def _nonneg_int(row_d: dict[str, Any], field: str, clip_k: str) -> int:
+        val = row_d[field]
+        if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+            raise ValueError(f"{clip_k!r}: {field} must be a non-boolean integer, got {val!r}")
+        iv = int(val)
+        if iv < 0:
+            raise ValueError(f"{clip_k!r}: {field} must be non-negative, got {iv}")
+        return iv
+
     for key, b in base.items():
         c = cand[key]
-        if b[ref_key] != c[ref_key]:
-            raise ValueError(f"{key!r}: {b[ref_key]} reference words in the baseline, {c[ref_key]} in the candidate")
+        b_ref = _nonneg_int(b, ref_key, key)
+        c_ref = _nonneg_int(c, ref_key, key)
+        if b_ref != c_ref:
+            raise ValueError(f"{key!r}: {b_ref} reference words in the baseline, {c_ref} in the candidate")
         if b.get("ref") != c.get("ref") or resolve_item_language(b) != resolve_item_language(c):
             raise ValueError(f"{key!r}: reference text or language mismatch")
+        b_e = _nonneg_int(b, sub_key, key) + _nonneg_int(b, del_key, key) + _nonneg_int(b, ins_key, key)
+        c_e = _nonneg_int(c, sub_key, key) + _nonneg_int(c, del_key, key) + _nonneg_int(c, ins_key, key)
         cluster = paired_cluster_id(b, c, key)
-        if b[ref_key] == 0:
+        if b_ref == 0:
             excluded += 1
             continue
         clusters.setdefault(cluster, []).append(len(refs))
-        refs.append(int(b[ref_key]))
-        base_err.append(int(b[sub_key] + b[del_key] + b[ins_key]))
-        cand_err.append(int(c[sub_key] + c[del_key] + c[ins_key]))
+        refs.append(b_ref)
+        base_err.append(b_e)
+        cand_err.append(c_e)
     if not refs:
         raise ValueError("no paired utterance has reference words: the WER is undefined")
     ref_arr = np.asarray(refs, dtype=np.int64)
@@ -173,8 +186,9 @@ def paired_wer_bootstrap(
     utt_wins = int(np.sum(diff_arr < 0))
     utt_losses = int(np.sum(diff_arr > 0))
     if n < len(refs):
-        ref_arr = np.array([ref_arr[pos].sum() for pos in clusters.values()])
-        diff_arr = np.array([diff_arr[pos].sum() for pos in clusters.values()])
+        ordered_clusters = sorted(clusters)
+        ref_arr = np.array([ref_arr[clusters[ck]].sum() for ck in ordered_clusters])
+        diff_arr = np.array([diff_arr[clusters[ck]].sum() for ck in ordered_clusters])
     cluster_wins = int(np.sum(diff_arr < 0))
     cluster_losses = int(np.sum(diff_arr > 0))
     boot_chunk = min(_BOOTSTRAP_CHUNK, 64)

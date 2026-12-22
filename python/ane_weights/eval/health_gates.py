@@ -149,8 +149,13 @@ def evaluate_gate_metrics(
             if cafe_live_wer_pct is None
             else f"cafe_live_wer={cafe_live_wer_pct:.2f}% > {thresholds.max_cafe_5db_live_wer_pct:.2f}%"
         )
-    if cafe_blank_blackouts > thresholds.max_blank_blackouts:
-        g2_failures.append(f"blank_blackouts={cafe_blank_blackouts} > {thresholds.max_blank_blackouts}")
+    if (
+        isinstance(cafe_blank_blackouts, bool)
+        or not isinstance(cafe_blank_blackouts, (int, np.integer))
+        or cafe_blank_blackouts < 0
+        or cafe_blank_blackouts > thresholds.max_blank_blackouts
+    ):
+        g2_failures.append(f"blank_blackouts={cafe_blank_blackouts} invalid or > {thresholds.max_blank_blackouts}")
     gates.append(
         GateVerdict(
             name="2_cafe_babble_5db_live",
@@ -164,23 +169,27 @@ def evaluate_gate_metrics(
     )
 
     # Gate 3: Shifted multi-piece tight-boundary sweep
-    g3_ok = multipiece_missing_clauses <= thresholds.max_multipiece_missing_clauses
+    g3_valid = not isinstance(multipiece_missing_clauses, bool) and isinstance(
+        multipiece_missing_clauses, (int, np.integer)
+    )
+    g3_ok = bool(g3_valid and 0 <= multipiece_missing_clauses <= thresholds.max_multipiece_missing_clauses)
     gates.append(
         GateVerdict(
             name="3_multipiece_boundary_sweep",
             passed=g3_ok,
-            metrics={"missing_clauses": int(multipiece_missing_clauses)},
+            metrics={"missing_clauses": int(multipiece_missing_clauses) if g3_valid else multipiece_missing_clauses},
             reason="" if g3_ok else f"missing_clauses={multipiece_missing_clauses}",
         )
     )
 
     # Gate 4: Non-speech hallucination guard
-    g4_ok = nonspeech_words <= thresholds.max_nonspeech_words
+    g4_valid = not isinstance(nonspeech_words, bool) and isinstance(nonspeech_words, (int, np.integer))
+    g4_ok = bool(g4_valid and 0 <= nonspeech_words <= thresholds.max_nonspeech_words)
     gates.append(
         GateVerdict(
             name="4_nonspeech_silence_guard",
             passed=g4_ok,
-            metrics={"hallucinated_words": int(nonspeech_words)},
+            metrics={"hallucinated_words": int(nonspeech_words) if g4_valid else nonspeech_words},
             reason="" if g4_ok else f"hallucinated_words={nonspeech_words}",
         )
     )
@@ -189,11 +198,18 @@ def evaluate_gate_metrics(
     g5_failures: list[str] = []
     if not (np.isfinite(batch_rtf) and 0.0 < batch_rtf <= thresholds.max_batch_rtf):
         g5_failures.append(f"batch_rtf={batch_rtf:.5f} > {thresholds.max_batch_rtf:.5f}")
-    if sticky_inf_events is not None and sticky_inf_events > thresholds.max_sticky_inf_events:
-        g5_failures.append(f"sticky_inf_events={sticky_inf_events} > {thresholds.max_sticky_inf_events}")
+    sticky_valid = sticky_inf_events is None or (
+        not isinstance(sticky_inf_events, bool) and isinstance(sticky_inf_events, (int, np.integer))
+    )
+    if sticky_inf_events is not None and (
+        not sticky_valid or sticky_inf_events < 0 or sticky_inf_events > thresholds.max_sticky_inf_events
+    ):
+        g5_failures.append(f"sticky_inf_events={sticky_inf_events} invalid or > {thresholds.max_sticky_inf_events}")
     g5_metrics: dict[str, Any] = {
         "batch_rtf": float(batch_rtf),
-        "sticky_inf_events": None if sticky_inf_events is None else int(sticky_inf_events),
+        "sticky_inf_events": (
+            None if sticky_inf_events is None else (int(sticky_inf_events) if sticky_valid else sticky_inf_events)
+        ),
     }
     if mil_audit is not None:
         models_audited = mil_audit.get("models_audited")
