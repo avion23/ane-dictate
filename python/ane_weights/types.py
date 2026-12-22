@@ -194,7 +194,62 @@ class VerificationReport:
         return dataclasses.asdict(self)
 
 
+DICTATION_CLAUSES: list[tuple[str, str]] = [
+    (
+        "Samantha",
+        "I have been using local dictation for a while, and the quality should be much cleaner across pauses.",
+    ),
+    (
+        "Daniel",
+        "When we inspect the audio pipeline from first principles, every buffer boundary matters for accuracy.",
+    ),
+    (
+        "Samantha",
+        "Maybe this floating indicator can stay completely steady while words appear smoothly at the cursor.",
+    ),
+    (
+        "Daniel",
+        "Let us check whether streaming inference works cleanly with background fan noise and quiet trailing words.",
+    ),
+]
+
+PAUSE_SENTENCES: list[tuple[str, list[str], str]] = [
+    (
+        "Samantha",
+        [
+            "I have been using this dictation tool for a while",
+            "and I think the streaming buffer resets too early",
+            "whenever someone pauses to breathe mid sentence.",
+        ],
+        "I have been using this dictation tool for a while and I think the streaming buffer resets too early "
+        "whenever someone pauses to breathe mid sentence.",
+    ),
+    (
+        "Daniel",
+        [
+            "We need to inspect the whole audio pipeline carefully",
+            "check the normalization math on short buffers",
+            "and evaluate real speech with realistic room disturbances.",
+        ],
+        "We need to inspect the whole audio pipeline carefully check the normalization math on short buffers "
+        "and evaluate real speech with realistic room disturbances.",
+    ),
+    (
+        "Samantha",
+        [
+            "The floating status pill on the screen",
+            "should never jump horizontally from left to right",
+            "while waiting for the next spoken phrase.",
+        ],
+        "The floating status pill on the screen should never jump horizontally from left to right "
+        "while waiting for the next spoken phrase.",
+    ),
+]
+
+
 __all__ = [
+    "DICTATION_CLAUSES",
+    "PAUSE_SENTENCES",
     "ANE_M2_ACC_LIMIT",
     "ANE_M2_LIMIT_TICKS",
     "ANE_M2_TICK_SCALE",

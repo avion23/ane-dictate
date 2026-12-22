@@ -33,9 +33,8 @@ from scipy.signal import fftconvolve, resample_poly
 from ane_weights import asr_metrics
 from ane_weights.acoustics import make_breath, make_click, trim_edges
 from ane_weights.audio import installed_say_voices, pink_noise, read_wav_pcm16, synthesize_say, write_wav_f32
-from ane_weights.eval.quality import DICTATION_CLAUSES, PAUSE_SENTENCES
 from ane_weights.policy import default_cache_dir
-from ane_weights.types import RATE
+from ane_weights.types import DICTATION_CLAUSES, PAUSE_SENTENCES, RATE
 
 CLI_DESCRIPTION = "Synthesize the multi-voice Neural-TTS (Kokoro-82M) distillation corpus and its manifest.json"
 DEFAULT_CACHE_DIR = str(default_cache_dir() / "kokoro_cache")

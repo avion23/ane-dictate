@@ -46,7 +46,7 @@ from ane_weights.acoustics import make_breath, make_click, make_nasal_murmur, tr
 from ane_weights.audio import pink_noise, read_wav_f32, synthesize_say, write_wav_f32
 from ane_weights.eval.runner import invoke_eval_stream
 from ane_weights.policy import default_cache_dir, default_model_dir
-from ane_weights.types import RATE
+from ane_weights.types import DICTATION_CLAUSES, PAUSE_SENTENCES, RATE  # noqa: F401
 
 CLI_DESCRIPTION = "Disturbed & live-streaming speech quality suite (batch vs live WER, CER, lag, ECE) via eval-stream"
 CACHE_VERSION = "eval_quality_v1"
@@ -65,57 +65,7 @@ SNR_PAD_S = 0.35
 COMPARE_METRICS: tuple[str, ...] = ("raw", "norm", "open_asr")
 COMPARE_KEY = "compare"
 
-DICTATION_CLAUSES = [
-    (
-        "Samantha",
-        "I have been using local dictation for a while, and the quality should be much cleaner across pauses.",
-    ),
-    (
-        "Daniel",
-        "When we inspect the audio pipeline from first principles, every buffer boundary matters for accuracy.",
-    ),
-    (
-        "Samantha",
-        "Maybe this floating indicator can stay completely steady while words appear smoothly at the cursor.",
-    ),
-    (
-        "Daniel",
-        "Let us check whether streaming inference works cleanly with background fan noise and quiet trailing words.",
-    ),
-]
-
-PAUSE_SENTENCES = [
-    (
-        "Samantha",
-        [
-            "I have been using this dictation tool for a while",
-            "and I think the streaming buffer resets too early",
-            "whenever someone pauses to breathe mid sentence.",
-        ],
-        "I have been using this dictation tool for a while and I think the streaming buffer resets too early "
-        "whenever someone pauses to breathe mid sentence.",
-    ),
-    (
-        "Daniel",
-        [
-            "We need to inspect the whole audio pipeline carefully",
-            "check the normalization math on short buffers",
-            "and evaluate real speech with realistic room disturbances.",
-        ],
-        "We need to inspect the whole audio pipeline carefully check the normalization math on short buffers "
-        "and evaluate real speech with realistic room disturbances.",
-    ),
-    (
-        "Samantha",
-        [
-            "The floating status pill on the screen",
-            "should never jump horizontally from left to right",
-            "while waiting for the next spoken phrase.",
-        ],
-        "The floating status pill on the screen should never jump horizontally from left to right "
-        "while waiting for the next spoken phrase.",
-    ),
-]
+# DICTATION_CLAUSES and PAUSE_SENTENCES live in ane_weights.types (re-exported here for callers).
 
 
 

@@ -236,6 +236,13 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME coding_rules
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_coding_rules.py)
   set_tests_properties(coding_rules PROPERTIES LABELS "unit" TIMEOUT 60)
+  add_custom_target(arch-diagram
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/scripts/arch_diagram.py
+            --export-html ${CMAKE_BINARY_DIR}/architecture/bedrock_atlas.html
+            --export-svg  ${CMAKE_BINARY_DIR}/architecture/bedrock_atlas.svg
+            --export-json ${CMAKE_BINARY_DIR}/architecture/bedrock_atlas.json
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    COMMENT "Exporting ane-dictate Bedrock Layered Architecture Atlas (HTML/SVG/JSON)")
   add_test(NAME eval_stream_cli
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/eval_stream_modes_test.py cli
             $<TARGET_FILE:eval-stream>)

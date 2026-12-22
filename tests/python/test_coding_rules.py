@@ -3021,6 +3021,197 @@ def test_no_bare_assert_in_cohere_python() -> None:
     assert not violations, "Rule 6 bare assert in python/ane_weights/cohere/:\n" + "\n".join(violations)
 
 
+# --- New Deep Architectural DAG Gates: Python 49-module AST DAG, CMake 13-target iOS closure & intra-asr sublayers ---
+
+_FOUNDATION_PY_MODULES: frozenset[str] = frozenset(
+    {
+        "ane_weights",
+        "ane_weights.policy",
+        "ane_weights.types",
+        "ane_weights.audio",
+        "ane_weights.acoustics",
+        "ane_weights.asr_text_norm",
+        "ane_weights.asr_align",
+        "ane_weights.asr_stats",
+        "ane_weights.asr_metrics",
+        "ane_weights.statistics",
+        "ane_weights.safetensors_io",
+        "ane_weights.mil_audit",
+        "ane_weights.vocab_learn",
+        "ane_weights.latency",
+    }
+)
+
+_DESKTOP_ONLY_CMAKE_TARGETS: frozenset[str] = frozenset(
+    {"dictate_config", "dictate_platform", "dictate_daemon", "ane-dictate", "e2e-ui-harness"}
+)
+
+
+def _check_python_module_cycles_and_foundation(adj: dict[str, set[str]]) -> list[str]:
+    errors: list[str] = []
+    # 1. Foundation modules must never import higher-level cohere.*, eval.*, interp.*, tts_corpus, corpus_audit, or cli.
+    for src in sorted(_FOUNDATION_PY_MODULES & set(adj)):
+        for dst in sorted(adj[src]):
+            if dst not in _FOUNDATION_PY_MODULES:
+                errors.append(f"foundation Python module {src} imports upward module {dst}")
+
+    # 2. Tarjan SCC cycle check across full (top-level + lazy) import graph
+    idx = 0
+    indices: dict[str, int] = {}
+    low: dict[str, int] = {}
+    st: list[str] = []
+    on_st: set[str] = set()
+
+    def scc(v: str) -> None:
+        nonlocal idx
+        indices[v] = low[v] = idx
+        idx += 1
+        st.append(v)
+        on_st.add(v)
+        for w in sorted(adj.get(v, ())):
+            if w not in adj:
+                continue
+            if w not in indices:
+                scc(w)
+                low[v] = min(low[v], low[w])
+            elif w in on_st:
+                low[v] = min(low[v], indices[w])
+        if low[v] == indices[v]:
+            comp: list[str] = []
+            while True:
+                w = st.pop()
+                on_st.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            if len(comp) > 1:
+                errors.append(f"Python package import cycle: {' <-> '.join(sorted(comp))}")
+
+    for node in sorted(adj):
+        if node not in indices:
+            scc(node)
+    return errors
+
+
+def test_python_ane_weights_full_module_dag_has_zero_cycles_or_inversions() -> None:
+    """Enforces 0 top-level/lazy cycles and strict foundation isolation across all 49 ane_weights modules."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("arch_diagram", SCRIPTS_ROOT / "arch_diagram.py")
+    assert spec is not None and spec.loader is not None
+    arch_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(arch_mod)
+
+    nodes, edges, cycles = arch_mod.collect_python_ane_weights_dag(REPO_ROOT)
+    assert len(nodes) >= 48, f"expected >= 48 Python modules, found {len(nodes)}"
+    assert not cycles, f"Python ane_weights import cycles found: {cycles}"
+
+    adj: dict[str, set[str]] = {m: set() for m in nodes}
+    for e in edges:
+        adj[str(e["source"])].add(str(e["target"]))
+    errs = _check_python_module_cycles_and_foundation(adj)
+    assert not errs, "\n".join(errs)
+
+    # Known-bad negative proof: re-introducing the historical tts_corpus -> eval.quality import fails as a cycle!
+    bad_cycle_adj = {k: set(v) for k, v in adj.items()}
+    bad_cycle_adj["ane_weights.tts_corpus"].add("ane_weights.eval.quality")
+    bad_cycle_adj["ane_weights.eval.quality"].add("ane_weights.eval.closed_loop")
+    assert any("import cycle" in e for e in _check_python_module_cycles_and_foundation(bad_cycle_adj))
+
+    # Known-bad negative proof: foundation module importing cohere fails!
+    bad_found_adj = {k: set(v) for k, v in adj.items()}
+    bad_found_adj["ane_weights.types"].add("ane_weights.cohere.spec")
+    assert any("foundation Python module" in e for e in _check_python_module_cycles_and_foundation(bad_found_adj))
+
+
+def _check_cmake_link_dag_and_ffi_closure(
+    nodes: dict[str, dict],
+    edges: list[dict],
+) -> list[str]:
+    errors: list[str] = []
+    adj: dict[str, set[str]] = {k: set() for k in nodes}
+    for e in edges:
+        s, t = str(e["source"]), str(e["target"])
+        if s in nodes and t in nodes:
+            adj[s].add(t)
+            if int(nodes[t]["layer"]) >= int(nodes[s]["layer"]):
+                errors.append(
+                    f"CMake target link violation: {s} (L{nodes[s]['layer']}) links {t} (L{nodes[t]['layer']})"
+                )
+
+    if "dictate_ffi" not in adj:
+        return ["CMakeLists.txt missing dictate_ffi target"]
+    closure: set[str] = set()
+    stack = ["dictate_ffi"]
+    while stack:
+        cur = stack.pop()
+        if cur not in closure:
+            closure.add(cur)
+            stack.extend(adj.get(cur, ()) - closure)
+    leaked = sorted(closure & _DESKTOP_ONLY_CMAKE_TARGETS)
+    if leaked:
+        errors.append(f"iOS portable dictate_ffi transitive link closure leaks desktop target(s): {leaked}")
+    return errors
+
+
+def test_cmake_target_link_dag_and_portable_ios_ffi_closure() -> None:
+    """Enforces downward CMake target_link_libraries DAG and desktop-free dictate_ffi iOS closure."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("arch_diagram", SCRIPTS_ROOT / "arch_diagram.py")
+    assert spec is not None and spec.loader is not None
+    arch_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(arch_mod)
+
+    cmake_txt = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    nodes, edges = arch_mod.parse_cmake_target_dag(cmake_txt, REPO_ROOT)
+    assert len(nodes) == 13, f"expected 13 CMake architecture targets, got {sorted(nodes)}"
+    errs = _check_cmake_link_dag_and_ffi_closure(nodes, edges)
+    assert not errs, "\n".join(errs)
+
+    # Known-bad negative proof: linking dictate_config or dictate_platform into dictate_ffi fails!
+    bad_edges = [*edges, {"source": "dictate_ffi", "target": "dictate_config", "kind": "normal"}]
+    assert any("leaks desktop target" in e for e in _check_cmake_link_dag_and_ffi_closure(nodes, bad_edges))
+
+
+def _find_intra_asr_sublayer_violations(source: str, rel_to_src: str) -> list[str]:
+    code = _strip_cpp_comments_and_strings(source, preserve_include_quotes=True)
+    violations: list[str] = []
+    if rel_to_src.startswith("asr/cohere/cohere_align."):
+        for _delim, inc in INCLUDE_DIRECTIVE_PATTERN.findall(code):
+            if inc.startswith(ANE_BANNED_APPLE_FRAMEWORK_PREFIXES):
+                violations.append(f"src/{rel_to_src}: cohere_align must stay Apple-framework-free (found '{inc}')")
+    elif rel_to_src.endswith((".cpp", ".hpp", ".h")) and not rel_to_src.startswith(
+        ("asr/cohere/cohere_coreml", "asr/cohere/e5rt_platform", "asr/coreml_")
+    ):
+        if "#import" in code:
+            violations.append(f"src/{rel_to_src}: pure C++ ASR unit must not use Objective-C #import")
+        for _delim, inc in INCLUDE_DIRECTIVE_PATTERN.findall(code):
+            if inc.startswith(("CoreML/", "Foundation/", "AppKit/", "objc/")):
+                violations.append(
+                    f"src/{rel_to_src}: pure C++ ASR sublayer includes CoreML/ObjC framework '{inc}' "
+                    "(confine to dictate_cohere_coreml .mm adapters)"
+                )
+    return violations
+
+
+def test_intra_asr_cohere_sublayer_framework_isolation() -> None:
+    """Enforces CODING_RULES.md section 3 intra-src/asr/cohere sub-layer framework boundaries."""
+    assert _find_intra_asr_sublayer_violations('#include <Accelerate/Accelerate.h>\n', "asr/cohere/cohere_align.cpp")
+    assert _find_intra_asr_sublayer_violations('#include <CoreML/CoreML.h>\n', "asr/cohere/cohere_frontend.cpp")
+    ok_acc = _find_intra_asr_sublayer_violations(
+        '#include <Accelerate/Accelerate.h>\n', "asr/cohere/cohere_frontend.cpp"
+    )
+    assert not ok_acc
+
+    violations: list[str] = []
+    for path in sorted((SRC_ROOT / "asr").rglob("*")):
+        if path.is_file() and path.suffix in CPP_EXTENSIONS:
+            rel = path.relative_to(SRC_ROOT).as_posix()
+            violations.extend(_find_intra_asr_sublayer_violations(_CACHE.raw(path), rel))
+    assert not violations, "\n".join(violations)
+
+
 def _discover_module_tests() -> list[object]:
     return [obj for name, obj in globals().items() if name.startswith("test_") and callable(obj)]
 
