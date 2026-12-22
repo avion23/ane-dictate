@@ -826,7 +826,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     }
 };
 
-Hud::Hud(HudPresentation presentation) : state_(std::make_shared<State>()), raw_state_(state_.get()) {
+Hud::Hud(HudPresentation presentation) : state_(std::make_shared<State>()), rt_state_(state_.get()) {
     state_->presentation = presentation;
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
@@ -841,7 +841,6 @@ Hud::Hud(HudPresentation presentation) : state_(std::make_shared<State>()), raw_
 }
 
 Hud::~Hud() {
-    raw_state_.store(nullptr, std::memory_order_release);
     state_->closed.store(true, std::memory_order_release);
     state_->state_mirror_.store(HudState::hidden, std::memory_order_release);
     @autoreleasepool {
@@ -953,7 +952,7 @@ void Hud::set(HudState next, const HudUpdate &update) {
 }
 
 void Hud::set_level(float rms) noexcept DICTATE_NONBLOCKING {
-    State *s = raw_state_.load(std::memory_order_acquire);
+    State *const s = rt_state_;
     if (!s || s->closed.load(std::memory_order_acquire) ||
         s->state_mirror_.load(std::memory_order_acquire) != HudState::listening)
         return;
@@ -966,7 +965,7 @@ void Hud::set_level(float rms) noexcept DICTATE_NONBLOCKING {
 }
 
 void Hud::set_decidedness(float decidedness) noexcept DICTATE_NONBLOCKING {
-    State *s = raw_state_.load(std::memory_order_acquire);
+    State *const s = rt_state_;
     if (s && !s->closed.load(std::memory_order_acquire))
         s->decidedness.store(decidedness, std::memory_order_relaxed);
 }

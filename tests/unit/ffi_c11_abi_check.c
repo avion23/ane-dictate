@@ -97,7 +97,8 @@ int dictate_c11_abi_cold_check(void) {
     if (dictate_inspect_plan("", DICTATE_PRECISION_Q4, NULL, &pstats, err, sizeof(err)) != 30)
         return 16;
     double prewarm_ms = 99.0;
-    if (dictate_prewarm_e5("", DICTATE_PRECISION_Q4, &prewarm_ms, err, sizeof(err)) != 1 || prewarm_ms != 0.0)
+    if (dictate_prewarm_e5("", DICTATE_PRECISION_Q4, &prewarm_ms, err, sizeof(err)) != DICTATE_PREWARM_ERR_INVALID ||
+        prewarm_ms != 0.0)
         return 9;
     dictate_release_freed_memory();
     return 0;

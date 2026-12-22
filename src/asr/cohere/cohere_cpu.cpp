@@ -262,6 +262,8 @@ struct DecodeSession {
             });
         const size_t head_stride = size_t(valid_t) * size_t(hd);
         constexpr size_t kMaxLatchedHeads = 32u;
+        if (size_t(q_heads) > kMaxLatchedHeads)
+            throw std::runtime_error("cohere: q_heads exceeds kMaxLatchedHeads");
         struct alignas(128) HeadLatch {
             std::atomic<uint32_t> ready_rows{0};
         };

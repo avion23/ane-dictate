@@ -186,8 +186,9 @@ void dictate_bundle_manifest_free(dictate_bundle_manifest_c *manifest) {
     *manifest = {};
 }
 
-int dictate_parse_bundle_manifest(const char *json_utf8, size_t json_len, dictate_bundle_manifest_c *out_manifest,
-                                  char *err_buf, size_t err_cap) {
+dictate_manifest_err_c dictate_parse_bundle_manifest(const char *json_utf8, size_t json_len,
+                                                     dictate_bundle_manifest_c *out_manifest, char *err_buf,
+                                                     size_t err_cap) {
     constexpr size_t kMaxManifestBytes = 4u * 1024u * 1024u;
     if (out_manifest)
         *out_manifest = {};
@@ -219,8 +220,10 @@ int dictate_parse_bundle_manifest(const char *json_utf8, size_t json_len, dictat
     }
 }
 
-int dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter, bool allow_nested_children,
-                                    dictate_bundle_manifest_c *out_manifest, char *err_buf, size_t err_cap) {
+dictate_manifest_err_c dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter,
+                                                       bool allow_nested_children,
+                                                       dictate_bundle_manifest_c *out_manifest, char *err_buf,
+                                                       size_t err_cap) {
     if (out_manifest)
         *out_manifest = {};
     if (!out_manifest || !dir_path || !*dir_path) {
@@ -286,7 +289,7 @@ int dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter, 
     });
     if (rc != DICTATE_MANIFEST_OK)
         dictate_bundle_manifest_free(out_manifest);
-    return rc;
+    return static_cast<dictate_manifest_err_c>(rc);
 }
 
 void dictate_visit_stale_ios_entries(const char *bundle_dir, dictate_entry_visitor_fn visitor, void *ctx) {

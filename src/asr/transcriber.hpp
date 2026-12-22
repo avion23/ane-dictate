@@ -92,9 +92,6 @@ class Transcriber {
     // Clears exact-window / prefix inference caches so subsequent benchmark or diagnostic calls execute fresh
     // frontend + encoder + decoder passes while keeping loaded weights and static prompt caches warm.
     virtual void reset_inference_cache() {}
-    // Cohere performs punctuation & filler stripping natively in-pass (<|clean|> + <|pnc|>).
-    // Retained non-virtually for C99 FFI and iOS bridge callers.
-    bool has_native_clean_punctuation() const noexcept { return true; }
     // Where the encoder runs: "ANE" or "GPU".
     virtual const char *encoder_device() const = 0;
     // True when the loaded backend holds an active small (t32) encoder bucket in memory.

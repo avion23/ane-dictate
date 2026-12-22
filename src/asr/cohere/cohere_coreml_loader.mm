@@ -1420,7 +1420,7 @@ CoreMLPlanStats inspect_coreml_plan(const std::string &model_dir, Precision prec
     return total;
 }
 
-double prewarm_coreml_e5_cache(const std::string &model_dir, Precision precision) {
+PrewarmResult prewarm_coreml_e5_cache(const std::string &model_dir, Precision precision) {
     const auto t0 = Clock::now();
     bool yielded_early = false;
     @autoreleasepool {
@@ -1435,7 +1435,7 @@ double prewarm_coreml_e5_cache(const std::string &model_dir, Precision precision
         yielded_early =
             prewarm_cohere_stages(paths.t112_stages, fn_large, paths.t112_stages.size(), /*reset_if_incomplete=*/true);
     }
-    return yielded_early ? -ms_since(t0) : ms_since(t0);
+    return PrewarmResult{ms_since(t0), yielded_early};
 }
 
 void sync_coreml_e5_cache_vault() {

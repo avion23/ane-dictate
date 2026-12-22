@@ -95,12 +95,11 @@ std::vector<Word> Engine::live_words(const float *samples, size_t n, LiveStream:
     return words;
 }
 
-EngineActor::EngineActor(Engine &engine, Hud *hud, size_t max_samples, bool voice_commands,
-                         Clock::duration idle_trim_delay, std::shared_ptr<WakeSignal> wake,
+EngineActor::EngineActor(Engine &engine, Hud *hud, Config config, std::shared_ptr<WakeSignal> wake,
                          ReactorWake completion_wake, std::function<void()> on_empty_pop,
                          std::shared_ptr<WakeSignal> modifier_release_wake, LiveOutputPort output)
-    : engine_(engine), hud_(hud), max_samples_(max_samples), voice_commands_(voice_commands),
-      idle_trim_delay_(idle_trim_delay), output_(std::move(output)), wake_(std::move(wake)),
+    : engine_(engine), hud_(hud), max_samples_(config.max_samples), voice_commands_(config.voice_commands),
+      idle_trim_delay_(config.idle_trim_delay), output_(std::move(output)), wake_(std::move(wake)),
       modifier_release_wake_(std::move(modifier_release_wake)),
       mailbox_(std::make_shared<HotkeyMailbox>(wake_)), completion_wake_(completion_wake),
       on_empty_pop_(std::move(on_empty_pop)), thread_([this] { run(); }) {}

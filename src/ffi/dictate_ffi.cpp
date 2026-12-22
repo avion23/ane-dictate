@@ -125,7 +125,6 @@ struct dictate_loaded_model_c {
 
 struct alignas(128) EngineControlLine {
     std::atomic<bool> model_loaded{false};
-    std::atomic<bool> has_native_clean_punct{false};
     mutable std::atomic<uint32_t> busy_state{0};
     // Packed wait-free stream fence:
     //   bits [63:16] = monotonic nonzero stream binding ID (48 bits)
@@ -687,39 +686,46 @@ extern "C" {
 
 void dictate_release_freed_memory(void) { release_malloc_pages(); }
 
-int dictate_prewarm_e5(const char *directory, dictate_precision_c precision, double *out_prewarm_ms, char *err_buf,
-                       size_t err_cap) {
+dictate_prewarm_status_c dictate_prewarm_e5(const char *directory, dictate_precision_c precision,
+                                            double *out_prewarm_ms, char *err_buf, size_t err_cap) {
     if (out_prewarm_ms)
         *out_prewarm_ms = 0.0;
     if (!directory || !*directory) {
         write_str(err_buf, err_cap, "Model directory path is empty.");
-        return 1;
+        return DICTATE_PREWARM_ERR_INVALID;
     }
     if (int(precision) != int(DICTATE_PRECISION_Q4)) {
         write_str(err_buf, err_cap, "Invalid precision; expected Q4 (0).");
-        return 1;
+        return DICTATE_PREWARM_ERR_INVALID;
     }
-    return ffi_try_code(err_buf, err_cap, 5, "Unknown C++ exception prewarming CoreML E5 cache.", [&] {
-        const Precision prec = to_precision(precision);
-        const auto inspected = inspect_coreml_bundle(directory, prec, /*allow_nested_children=*/true);
-        if (!inspected.has_value()) {
-            if (dir_contains_uncompiled_mlpackage(directory, prec)) {
-                write_str(err_buf, err_cap,
-                          "Found uncompiled .mlpackage; compile .mlmodelc on macOS before deploying to iOS.");
-                return 2;
-            }
-            const std::string msg = std::string("Missing CoreML encoder_t112.mlmodelc (or encoder.mlmodelc / "
-                                                "encoder_s0.mlmodelc / encoder_s0_t112.mlmodelc) in ") +
-                                    directory + " or " + directory + "/" + coreml_subdir_name(prec);
-            write_str(err_buf, err_cap, msg);
-            return 2;
-        }
-        const double elapsed_ms = dictate::prewarm_coreml_e5_cache(inspected->bundle_dir, prec);
-        if (out_prewarm_ms)
-            *out_prewarm_ms = elapsed_ms;
-        release_malloc_pages();
-        return 0;
-    });
+    return static_cast<dictate_prewarm_status_c>(
+        ffi_try_code(err_buf, err_cap, DICTATE_PREWARM_ERR_FAILED,
+                     "Unknown C++ exception prewarming CoreML E5 cache.", [&] {
+                         const Precision prec = to_precision(precision);
+                         const auto inspected =
+                             inspect_coreml_bundle(directory, prec, /*allow_nested_children=*/true);
+                         if (!inspected.has_value()) {
+                             if (dir_contains_uncompiled_mlpackage(directory, prec)) {
+                                 write_str(err_buf, err_cap,
+                                           "Found uncompiled .mlpackage; compile .mlmodelc on macOS before deploying "
+                                           "to iOS.");
+                                 return int(DICTATE_PREWARM_ERR_MISSING);
+                             }
+                             const std::string msg =
+                                 std::string("Missing CoreML encoder_t112.mlmodelc (or encoder.mlmodelc / "
+                                             "encoder_s0.mlmodelc / encoder_s0_t112.mlmodelc) in ") +
+                                 directory + " or " + directory + "/" + coreml_subdir_name(prec);
+                             write_str(err_buf, err_cap, msg);
+                             return int(DICTATE_PREWARM_ERR_MISSING);
+                         }
+                         const PrewarmResult result =
+                             dictate::prewarm_coreml_e5_cache(inspected->bundle_dir, prec);
+                         if (out_prewarm_ms)
+                             *out_prewarm_ms = result.elapsed_ms >= 0.0 ? result.elapsed_ms : 0.0;
+                         release_malloc_pages();
+                         return int(result.yielded_after_stage ? DICTATE_PREWARM_STAGE_YIELDED
+                                                               : DICTATE_PREWARM_WARM);
+                     }));
 }
 
 void dictate_sync_e5_cache_vault(void) {
@@ -815,10 +821,6 @@ dictate_status_c dictate_engine_load_progress(const dictate_engine_c *engine,
 
 bool dictate_engine_is_model_loaded(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
     return engine && engine->ctrl.model_loaded.load(std::memory_order_acquire);
-}
-
-bool dictate_engine_has_native_clean_punctuation(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
-    return engine && engine->ctrl.has_native_clean_punct.load(std::memory_order_acquire);
 }
 
 bool dictate_engine_is_streaming(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
@@ -997,8 +999,6 @@ dictate_status_c dictate_engine_exchange_model(dictate_engine_c *engine, dictate
         engine->model.reset(new_model);
         *incoming = nullptr;
         const bool loaded = engine->model && engine->model->transcriber != nullptr;
-        engine->ctrl.has_native_clean_punct.store(
-            loaded && engine->model->transcriber->has_native_clean_punctuation(), std::memory_order_release);
         engine->ctrl.model_loaded.store(loaded, std::memory_order_release);
         return DICTATE_OK;
     } catch (const std::exception &e) {

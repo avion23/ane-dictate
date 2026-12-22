@@ -227,7 +227,7 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
     const size_t max_samples = size_t(options.max_minutes) * 60 * sample_rate;
     if (!options.hotkeys || !raw_recorder || options.no_hud) {
         const bool report_ax = static_cast<bool>(on_live_control);
-        EngineActor actor(engine, nullptr, max_samples, options.voice_commands, idle_trim_delay, std::move(wake),
+        EngineActor actor(engine, nullptr, {max_samples, options.voice_commands, idle_trim_delay}, std::move(wake),
                           completion_wake, std::move(on_empty_pop), nullptr, std::move(live_output));
         if (on_live_control) {
             auto mb = actor.mailbox();
@@ -260,7 +260,7 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
         },
         &hud);
     auto modifier_release_wake = std::make_shared<WakeSignal>();
-    EngineActor actor(engine, &hud, max_samples, options.voice_commands, idle_trim_delay, std::move(wake),
+    EngineActor actor(engine, &hud, {max_samples, options.voice_commands, idle_trim_delay}, std::move(wake),
                       completion_wake, std::move(on_empty_pop), modifier_release_wake);
     hud.set_sleep_callback([mailbox = actor.mailbox()] { mailbox->post(HotkeyRequest::system_sleep); });
     Hotkeys hotkeys(

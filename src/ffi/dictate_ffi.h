@@ -223,13 +223,19 @@ void dictate_release_freed_memory(void);
 /* Pre-compiles and vaults CoreML ANE E5BundleCache stages one at a time without retaining MLModel handles,
  * slab buffers, vocabulary tables, or cpu_head.safetensors.
  * Fast no-op when the current binary UUID + OS build + model stage fingerprint is already warm.
- * On low-RAM (< 64 MiB) iOS app extensions, yields early after persisting 1 newly compiled cold stage by writing
- * negative elapsed milliseconds (-ms) to *out_prewarm_ms so the host recycles the worker process between cold
- * stages without exceeding RunningBoard's 35 MiB per-process Jetsam ceiling.
- * Returns 0 on success (writing >= 0 elapsed ms when all stages are warm, or < 0 elapsed ms when 1 cold stage was
- * compiled and another worker pass is needed), or non-zero error code. */
-int dictate_prewarm_e5(const char *directory, dictate_precision_c precision, double *out_prewarm_ms, char *err_buf,
-                       size_t err_cap);
+ * On low-RAM (< 64 MiB) iOS app extensions, yields early after persisting 1 newly compiled cold stage by returning
+ * DICTATE_PREWARM_STAGE_YIELDED so the host recycles the worker process between cold stages without exceeding
+ * RunningBoard's 35 MiB per-process Jetsam ceiling. `*out_prewarm_ms` (if non-NULL) is always >= 0.0. */
+typedef enum dictate_prewarm_status_c {
+    DICTATE_PREWARM_WARM = 0,
+    DICTATE_PREWARM_STAGE_YIELDED = 1,
+    DICTATE_PREWARM_ERR_INVALID = 2,
+    DICTATE_PREWARM_ERR_MISSING = 3,
+    DICTATE_PREWARM_ERR_FAILED = 4,
+} dictate_prewarm_status_c;
+
+dictate_prewarm_status_c dictate_prewarm_e5(const char *directory, dictate_precision_c precision,
+                                            double *out_prewarm_ms, char *err_buf, size_t err_cap);
 
 /* Sanitizes CoreML E5BundleCache and mirrors all live ANE descriptors + model.milhash indices into iOS e5vault. */
 void dictate_sync_e5_cache_vault(void);
@@ -248,7 +254,6 @@ bool dictate_engine_trim_scratch(dictate_engine_c *engine);
 dictate_status_c dictate_engine_reset_inference_cache(dictate_engine_c *engine);
 
 bool dictate_engine_is_model_loaded(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
-bool dictate_engine_has_native_clean_punctuation(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 bool dictate_engine_is_streaming(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 /* Active nonzero stream binding ID (distinct from segment_epoch); returns 0 when idle/stopped. */
 uint64_t dictate_engine_stream_id(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
@@ -366,10 +371,13 @@ typedef struct dictate_bundle_manifest_c {
 
 bool dictate_is_safe_manifest_rel_path(const char *rel_path);
 bool dictate_is_valid_sha256_hex(const char *hex);
-int dictate_parse_bundle_manifest(const char *json_utf8, size_t json_len, dictate_bundle_manifest_c *out_manifest,
-                                  char *err_buf, size_t err_cap);
-int dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter, bool allow_nested_children,
-                                    dictate_bundle_manifest_c *out_manifest, char *err_buf, size_t err_cap);
+dictate_manifest_err_c dictate_parse_bundle_manifest(const char *json_utf8, size_t json_len,
+                                                     dictate_bundle_manifest_c *out_manifest, char *err_buf,
+                                                     size_t err_cap);
+dictate_manifest_err_c dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter,
+                                                       bool allow_nested_children,
+                                                       dictate_bundle_manifest_c *out_manifest, char *err_buf,
+                                                       size_t err_cap);
 void dictate_bundle_manifest_free(dictate_bundle_manifest_c *manifest);
 
 /* Enumerates stale iOS artifacts inside `bundle_dir` using canonical BundleManifest rules. */

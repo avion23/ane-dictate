@@ -3,7 +3,6 @@
 #include "core/realtime.hpp"
 #include "core/stream.hpp"
 
-#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -32,7 +31,7 @@ enum class HudPresentation : uint8_t {
 class Hud {
     struct State;
     std::shared_ptr<State> state_;
-    std::atomic<State *> raw_state_{nullptr};
+    State *const rt_state_;
 
   public:
     explicit Hud(HudPresentation presentation = HudPresentation::onscreen);

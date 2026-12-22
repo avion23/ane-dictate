@@ -642,8 +642,8 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
 
     dictate_bundle_manifest_c parsed{};
     char mf_err[512]{};
-    const int parse_rc = dictate_parse_bundle_manifest(strict_3stage_json.data(), strict_3stage_json.size(), &parsed,
-                                                       mf_err, sizeof(mf_err));
+    const dictate_manifest_err_c parse_rc = dictate_parse_bundle_manifest(
+        strict_3stage_json.data(), strict_3stage_json.size(), &parsed, mf_err, sizeof(mf_err));
     check(parse_rc == DICTATE_MANIFEST_OK && !parsed.has_bundle_info && parsed.has_parsed_manifest &&
               parsed.schema_version == 1u && std::strcmp(parsed.model_family, "cohere") == 0 &&
               std::strcmp(parsed.model_type, "cohere_asr_v2") == 0 && parsed.precision == DICTATE_PRECISION_Q4 &&
@@ -684,7 +684,7 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
         "  \"encoder_s2.mlmodelc/model.mil\": {\"bytes\": 300, \"sha256\": \"" + valid_sha + "\"}"
         "}"
         "}");
-    const int mf_parse_rc = dictate_parse_bundle_manifest(
+    const dictate_manifest_err_c mf_parse_rc = dictate_parse_bundle_manifest(
         strict_3stage_mf_json.data(), strict_3stage_mf_json.size(), &parsed, mf_err, sizeof(mf_err));
     check(mf_parse_rc == DICTATE_MANIFEST_OK && parsed.has_parsed_manifest && parsed.stages == 3u &&
               parsed.bucket_count == 2u && parsed.buckets != nullptr && parsed.buckets[0] == 32 &&
@@ -712,8 +712,8 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
         "\"cohere_vocab.json\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
         "\"cpu_head.safetensors\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
         "\"encoder_t112.mlmodelc/model.mil\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}}}");
-    const int trav_rc = dictate_parse_bundle_manifest(escaped_traversal_json.data(), escaped_traversal_json.size(),
-                                                      &parsed, mf_err, sizeof(mf_err));
+    const dictate_manifest_err_c trav_rc = dictate_parse_bundle_manifest(
+        escaped_traversal_json.data(), escaped_traversal_json.size(), &parsed, mf_err, sizeof(mf_err));
     check(trav_rc == DICTATE_MANIFEST_ERR_UNSAFE_PATH && !parsed.has_parsed_manifest && std::strlen(mf_err) > 0,
           "dictate_parse_bundle_manifest rejects JSON-escaped traversal with DICTATE_MANIFEST_ERR_UNSAFE_PATH");
 
@@ -755,7 +755,7 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
     };
     for (const auto &bad : bad_manifests) {
         mf_err[0] = '\0';
-        const int rc = dictate_parse_bundle_manifest(bad.data(), bad.size(), &parsed, mf_err, sizeof(mf_err));
+        const dictate_manifest_err_c rc = dictate_parse_bundle_manifest(bad.data(), bad.size(), &parsed, mf_err, sizeof(mf_err));
         check(rc == DICTATE_MANIFEST_ERR_INVALID && !parsed.has_parsed_manifest && std::strlen(mf_err) > 0,
               "dictate_parse_bundle_manifest rejects malformed/invalid manifest with DICTATE_MANIFEST_ERR_INVALID");
     }
@@ -774,8 +774,8 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
     check(dictate_inspect_bundle_manifest(strict_root.string().c_str(), int(DICTATE_PRECISION_Q4), false, &insp, mf_err,
                                           sizeof(mf_err)) == DICTATE_MANIFEST_ERR_NOT_FOUND,
           "dictate_inspect_bundle_manifest without allow_nested_children does not descend into child folder");
-    const int insp_rc = dictate_inspect_bundle_manifest(strict_root.string().c_str(), int(DICTATE_PRECISION_Q4), true,
-                                                        &insp, mf_err, sizeof(mf_err));
+    const dictate_manifest_err_c insp_rc = dictate_inspect_bundle_manifest(
+        strict_root.string().c_str(), int(DICTATE_PRECISION_Q4), true, &insp, mf_err, sizeof(mf_err));
     check(insp_rc == DICTATE_MANIFEST_OK && insp.has_bundle_info && insp.has_parsed_manifest &&
               insp.stage_count == 3u && insp.stages == 3u && std::strcmp(insp.layout_name, "staged_chain") == 0 &&
               insp.from_manifest && insp.has_t112_bucket && !insp.has_t32_bucket && insp.file_count == 5u &&
@@ -2196,17 +2196,19 @@ int main() {
     {
         char pre_err[256]{};
         double pre_ms = -1.0;
-        check(dictate_prewarm_e5(nullptr, DICTATE_PRECISION_Q4, &pre_ms, pre_err, sizeof(pre_err)) == 1 &&
+        check(dictate_prewarm_e5(nullptr, DICTATE_PRECISION_Q4, &pre_ms, pre_err, sizeof(pre_err)) ==
+                  DICTATE_PREWARM_ERR_INVALID &&
                   pre_ms == 0.0 && std::strlen(pre_err) > 0,
-              "dictate_prewarm_e5 rejects null/empty directory with error 1");
+              "dictate_prewarm_e5 rejects null/empty directory with DICTATE_PREWARM_ERR_INVALID");
         const fs::path bad_dir = fs::temp_directory_path() / "dictate_ffi_prewarm_missing_test";
         std::error_code pre_ec;
         fs::remove_all(bad_dir, pre_ec);
         fs::create_directories(bad_dir / "encoder_s0_t112.mlpackage", pre_ec);
         pre_err[0] = '\0';
-        check(dictate_prewarm_e5(bad_dir.c_str(), DICTATE_PRECISION_Q4, &pre_ms, pre_err, sizeof(pre_err)) == 2 &&
+        check(dictate_prewarm_e5(bad_dir.c_str(), DICTATE_PRECISION_Q4, &pre_ms, pre_err, sizeof(pre_err)) ==
+                  DICTATE_PREWARM_ERR_MISSING &&
                   std::strstr(pre_err, "uncompiled .mlpackage") != nullptr,
-              "dictate_prewarm_e5 reports uncompiled .mlpackage cleanly with error 2");
+              "dictate_prewarm_e5 reports uncompiled .mlpackage cleanly with DICTATE_PREWARM_ERR_MISSING");
         fs::remove_all(bad_dir, pre_ec);
     }
     // 0-ULP bit-for-bit parity proof for dictate_hpf_process_block & dictate_hpf_process_pcm16le_block

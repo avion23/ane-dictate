@@ -201,8 +201,13 @@ class EngineActor {
     void run();
 
   public:
-    EngineActor(Engine &engine, Hud *hud, size_t max_samples, bool voice_commands, Clock::duration idle_trim_delay,
-                std::shared_ptr<WakeSignal> wake, ReactorWake completion_wake,
+    struct Config {
+        size_t max_samples = 0;
+        bool voice_commands = false;
+        Clock::duration idle_trim_delay{};
+    };
+
+    EngineActor(Engine &engine, Hud *hud, Config config, std::shared_ptr<WakeSignal> wake, ReactorWake completion_wake,
                 std::function<void()> on_empty_pop = {}, std::shared_ptr<WakeSignal> modifier_release_wake = nullptr,
                 LiveOutputPort output = {});
 
