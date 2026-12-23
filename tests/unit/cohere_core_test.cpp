@@ -4671,6 +4671,41 @@ void test_adaptive_spec_draft_cap_and_fused_q4_cross_kv() {
                 check(live_sc.draft_offered == size_t(kSeqLen) && live_sc.draft_accepted == size_t(kSeqLen) &&
                           live_sc.decoder_steps == 1u && live_sc.xp_buf.data() == xp_ptr,
                       "recovery tick 3: full 20/20 draft capacity restored in 1 step with zero xp_buf reallocations");
+
+                // Mid-utterance single-token mismatch in a 20-token draft recovers via Step-3 suffix continuation
+                // with 0-ULP bit-identical output, fewer decoder_steps than plain AR, and zero scratch reallocation.
+                std::vector<int> mid_bad_draft = sc6.gen_ids;
+                mid_bad_draft[4] = 45;
+                const size_t cap_before_suffix = live_sc.capacity_bytes();
+                (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                 live_sc, mid_bad_draft.data(), mid_bad_draft.size());
+                check(live_sc.draft_offered == size_t(kSeqLen) && live_sc.draft_accepted == 4u &&
+                          live_sc.suffix_draft_accepted > 0u &&
+                          live_sc.decoder_steps < sc6.gen_ids.size() &&
+                          live_sc.gen_ids == sc6.gen_ids && live_sc.gen_probs == sc6.gen_probs &&
+                          live_sc.gen_margins == sc6.gen_margins &&
+                          live_sc.capacity_bytes() == cap_before_suffix,
+                      "mid-utterance mismatch recovers via suffix drafting with 0-ULP parity and zero alloc");
+
+                // Sliding-window left-trim (DraftMode::suffix_only with shifted prefix noise prepended) locks on
+                // via 3->2->1 suffix matching without running Pass-0 prefix verification.
+                std::vector<int> shifted_pool = {50, 51, 52, 53, 54};
+                shifted_pool.insert(shifted_pool.end(), sc6.gen_ids.begin(), sc6.gen_ids.end());
+                CohereDecoder::Scratch base_ar{};
+                (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                 base_ar, nullptr, 0, 0, nullptr, 0, dictate::LanguageMask::all_supported(),
+                                 dictate::BeamConfig{}, DraftMode::none);
+                (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                 live_sc, shifted_pool.data(), shifted_pool.size(), 0, nullptr, 0,
+                                 dictate::LanguageMask::all_supported(), dictate::BeamConfig{},
+                                 DraftMode::suffix_only);
+                check(live_sc.draft_offered == 0u && live_sc.draft_accepted == 0u &&
+                          live_sc.suffix_draft_accepted >= 10u &&
+                          live_sc.decoder_steps * 2u < base_ar.decoder_steps &&
+                          live_sc.gen_ids == base_ar.gen_ids && live_sc.gen_probs == base_ar.gen_probs &&
+                          live_sc.gen_margins == base_ar.gen_margins &&
+                          live_sc.capacity_bytes() == cap_before_suffix,
+                      "suffix_only shifted left-trim locks on with >=10 accepted, <50% AR steps, 0-ULP parity");
             }
         }
 
@@ -4989,7 +5024,192 @@ void test_micro_beam_search() {
     // covered by the unit test + real-audio eval-stream matrix below.
 }
 
+void test_propose_suffix_draft_rules() {
+    using dictate::cohere::SuffixDraftConfig;
+    using dictate::cohere::SuffixDraftProposal;
+    using dictate::cohere::SuffixDraftState;
+    using dictate::cohere::advance_suffix_draft_state;
+    using dictate::cohere::detect_left_trim_shift;
+    using dictate::cohere::propose_suffix_draft;
+    constexpr int kVocab = 100;
+    constexpr int kEos = 3;
+    constexpr int kNs = 4;
+
+    const auto cfg = [](int max_k) { return SuffixDraftConfig{max_k, kVocab, kEos, kNs}; };
+    const auto st = [](bool has_cursor, size_t cursor, uint8_t misses = 0, uint8_t streak = 0) {
+        return SuffixDraftState{cursor, misses, streak, has_cursor};
+    };
+
+    // Empty / invalid inputs fail cleanly.
+    check(propose_suffix_draft(nullptr, 0, nullptr, 0, cfg(7), st(false, 0)).count == 0,
+          "propose_suffix_draft rejects null pointers");
+    // Build a pool long enough to verify L=3 caps of 15 (normal) and 23 (full_accept_streak >= 1).
+    std::vector<int> pool = {10, 20, 30, 40, 50, 20, 30};
+    for (int i = 0; i < 30; ++i)
+        pool.push_back(60 + (i % 30));
+
+    // 3-gram beats 2-gram and 1-gram; normal L=3 cap is 15, streak>=1 raises to 23, miss drops to 7.
+    const std::vector<int> g3 = {99, 10, 20, 30};
+    const auto p3 = propose_suffix_draft(g3.data(), g3.size(), pool.data(), pool.size(), cfg(42), st(false, 0));
+    check(p3.match_len == 3 && p3.next_pos == 3 && p3.count == 15 && p3.tokens[0] == 40,
+          "propose_suffix_draft prefers 3-gram and caps normal L=3 at 15");
+    const auto p3_streak =
+        propose_suffix_draft(g3.data(), g3.size(), pool.data(), pool.size(), cfg(42), st(false, 0, 0, 1));
+    check(p3_streak.match_len == 3 && p3_streak.count == 23,
+          "propose_suffix_draft raises L=3 cap to 23 when full_accept_streak >= 1");
+    const auto p3_miss =
+        propose_suffix_draft(g3.data(), g3.size(), pool.data(), pool.size(), cfg(42), st(false, 0, 1, 0));
+    check(p3_miss.match_len == 3 && p3_miss.count == 7,
+          "propose_suffix_draft halves L=3 cap to 7 after a miss");
+
+    // 2-gram without cursor picks the latest occurrence; cap is 7 normally, 3 after a miss.
+    const std::vector<int> g2 = {99, 20, 30};
+    const auto p2_latest = propose_suffix_draft(g2.data(), g2.size(), pool.data(), pool.size(), cfg(16), st(false, 0));
+    check(p2_latest.match_len == 2 && p2_latest.next_pos == 7 && p2_latest.tokens[0] == 60 && p2_latest.count == 7,
+          "propose_suffix_draft without cursor selects latest 2-gram match and caps at 7");
+    const auto p2_miss = propose_suffix_draft(g2.data(), g2.size(), pool.data(), pool.size(), cfg(16), st(false, 0, 1));
+    check(p2_miss.match_len == 2 && p2_miss.count == 3,
+          "propose_suffix_draft drops L=2 cap to 3 after a miss");
+
+    // 2-gram with cursor picks occurrence closest to cursor.
+    const auto p2_cur = propose_suffix_draft(g2.data(), g2.size(), pool.data(), pool.size(), cfg(16), st(true, 3));
+    check(p2_cur.match_len == 2 && p2_cur.next_pos == 3 && p2_cur.tokens[0] == 40,
+          "propose_suffix_draft with cursor selects nearest 2-gram match");
+
+    // Unigram without cursor: unique token allowed when gen_len <= 4, duplicate rejected, gen_len > 4 rejected.
+    const std::vector<int> g1_uniq = {50};
+    const auto p1_uniq =
+        propose_suffix_draft(g1_uniq.data(), g1_uniq.size(), pool.data(), pool.size(), cfg(16), st(false, 0));
+    check(p1_uniq.match_len == 1 && p1_uniq.next_pos == 5 && p1_uniq.count == 3 && p1_uniq.tokens[0] == 20,
+          "propose_suffix_draft allows unique unigram without cursor when gen_len<=4 and caps at 3");
+
+    const std::vector<int> g1_dup = {20};
+    check(propose_suffix_draft(g1_dup.data(), g1_dup.size(), pool.data(), pool.size(), cfg(16), st(false, 0)).count ==
+              0,
+          "propose_suffix_draft rejects non-unique unigram without cursor");
+
+    const std::vector<int> g1_long = {1, 2, 3, 4, 50};
+    check(propose_suffix_draft(g1_long.data(), g1_long.size(), pool.data(), pool.size(), cfg(16), st(false, 0)).count ==
+              0,
+          "propose_suffix_draft rejects unigram without cursor when gen_len>4");
+
+    // consec_misses >= 2 suppresses L=1 even with cursor.
+    check(propose_suffix_draft(g1_uniq.data(), g1_uniq.size(), pool.data(), pool.size(), cfg(16), st(true, 5, 2))
+              .count == 0,
+          "propose_suffix_draft suppresses L=1 when consec_misses >= 2");
+
+    // With cursor, L=1 recovers forward-only within [cursor, cursor+4] before falling back to cursor-1.
+    const auto p1_fwd = propose_suffix_draft(g1_dup.data(), g1_dup.size(), pool.data(), pool.size(), cfg(16), st(true, 5));
+    check(p1_fwd.match_len == 1 && p1_fwd.next_pos == 6 && p1_fwd.tokens[0] == 30 && p1_fwd.count == 3,
+          "propose_suffix_draft with cursor performs forward L=1 recovery");
+    // -1 insertion recovery when forward window misses.
+    const std::vector<int> ins_pool = {11, 22, 33, 44, 55, 66};
+    const std::vector<int> g1_ins = {22};
+    const auto p1_back =
+        propose_suffix_draft(g1_ins.data(), g1_ins.size(), ins_pool.data(), ins_pool.size(), cfg(16), st(true, 3));
+    check(p1_back.match_len == 1 && p1_back.next_pos == 2 && p1_back.tokens[0] == 33,
+          "propose_suffix_draft recovers L=1 at cursor-1 when forward misses");
+    // Forward beats cursor-1 on tie.
+    const std::vector<int> tie_pool = {11, 22, 33, 22, 44, 55};
+    const auto p1_tie =
+        propose_suffix_draft(g1_ins.data(), g1_ins.size(), tie_pool.data(), tie_pool.size(), cfg(16), st(true, 3));
+    check(p1_tie.match_len == 1 && p1_tie.next_pos == 4 && p1_tie.tokens[0] == 44,
+          "propose_suffix_draft prefers forward L=1 over cursor-1 on tie");
+
+    // Right-edge walk-off: cursor == pool_len blocks L=2/L=1; cursor > pool_len + 2 returns empty even for L=3.
+    check(propose_suffix_draft(g2.data(), g2.size(), pool.data(), pool.size(), cfg(16), st(true, pool.size())).count ==
+              0,
+          "propose_suffix_draft blocks backward L=2 match when cursor >= pool_len");
+    check(propose_suffix_draft(g1_uniq.data(), g1_uniq.size(), pool.data(), pool.size(), cfg(16), st(true, pool.size()))
+              .count == 0,
+          "propose_suffix_draft skips L=1 when cursor >= pool_len");
+    check(propose_suffix_draft(g3.data(), g3.size(), pool.data(), pool.size(), cfg(16), st(true, pool.size() + 3))
+              .count == 0,
+          "propose_suffix_draft disables all matching when cursor > pool_len + 2");
+
+    // Global L=3 fallback recovers self-healing cursor drift outside [cursor-6, cursor+24].
+    std::vector<int> far_pool(60, 77);
+    far_pool[5] = 10;
+    far_pool[6] = 20;
+    far_pool[7] = 30;
+    far_pool[8] = 40;
+    far_pool[9] = 41;
+    const auto p3_far =
+        propose_suffix_draft(g3.data(), g3.size(), far_pool.data(), far_pool.size(), cfg(16), st(true, 45));
+    check(p3_far.match_len == 3 && p3_far.next_pos == 8 && p3_far.tokens[0] == 40,
+          "propose_suffix_draft falls back globally on L=3 when local cursor window misses");
+
+    // Terminal token does not shadow a valid earlier match.
+    const std::vector<int> shadow_pool = {11, 12, 13, 14, 15, 11, 12, kEos, 16};
+    const std::vector<int> g_shadow = {11, 12};
+    const auto p_shadow =
+        propose_suffix_draft(g_shadow.data(), g_shadow.size(), shadow_pool.data(), shadow_pool.size(), cfg(16),
+                             st(false, 0));
+    check(p_shadow.match_len == 2 && p_shadow.next_pos == 2 && p_shadow.count == 5 && p_shadow.tokens[0] == 13,
+          "propose_suffix_draft skips terminal-shadowed candidate to return valid match");
+    // Terminal token clipping and max_k clamp.
+    const std::vector<int> term_pool = {11, 12, 13, 14, kEos, 15, 16};
+    const auto p_term =
+        propose_suffix_draft(g_shadow.data(), g_shadow.size(), term_pool.data(), term_pool.size(), cfg(16),
+                             st(false, 0));
+    check(p_term.match_len == 2 && p_term.count == 2 && p_term.tokens[0] == 13 && p_term.tokens[1] == 14,
+          "propose_suffix_draft clips before terminal EOS token");
+    const auto p_clamp = propose_suffix_draft(g3.data(), g3.size(), pool.data(), pool.size(), cfg(2), st(false, 0));
+    check(p_clamp.count == 2, "propose_suffix_draft clamps count to max_k");
+
+    // advance_suffix_draft_state FSM transitions.
+    {
+        SuffixDraftState s{};
+        const SuffixDraftProposal prop{pool.data() + 3, 5, 3, 3};
+        advance_suffix_draft_state(s, prop, 5, 20);
+        check(s.has_cursor && s.cursor == 9 && s.consec_misses == 0 && s.full_accept_streak == 1,
+              "advance_suffix_draft_state increments streak and skips bonus token on full accept");
+        advance_suffix_draft_state(s, prop, 2, 20);
+        check(s.cursor == 5 && s.consec_misses == 0 && s.full_accept_streak == 0,
+              "advance_suffix_draft_state resets streak on partial accept");
+        advance_suffix_draft_state(s, prop, 0, 20);
+        check(s.cursor == 6 && s.consec_misses == 1 && s.full_accept_streak == 0,
+              "advance_suffix_draft_state increments misses and advances cursor by 1 on miss");
+        s.cursor = 23;
+        advance_suffix_draft_state(s, SuffixDraftProposal{}, 0, 20);
+        check(s.cursor == 24, "advance_suffix_draft_state advances empty proposal cursor up to pool_len+4");
+        advance_suffix_draft_state(s, SuffixDraftProposal{}, 0, 20);
+        check(s.cursor == 24, "advance_suffix_draft_state clamps cursor at pool_len+4");
+    }
+
+    // detect_left_trim_shift: null/short, silence, prefix-aligned, unrelated, exact unfaded & faded shift.
+    {
+        check(detect_left_trim_shift(nullptr, 0, nullptr, 0) == 0u, "detect_left_trim_shift rejects null");
+        std::vector<float> sig(4000, 0.f);
+        for (size_t i = 0; i < sig.size(); ++i)
+            sig[i] = 0.25f * std::sin(float(i) * 0.17f + float(i * i % 97) * 0.03f);
+        std::vector<float> sil(4000, 0.f);
+        check(detect_left_trim_shift(sil.data(), sil.size(), sil.data(), sil.size()) == 0u,
+              "detect_left_trim_shift returns 0 on silence");
+        check(detect_left_trim_shift(sig.data(), sig.size(), sig.data(), sig.size()) == 0u,
+              "detect_left_trim_shift returns 0 on prefix-aligned identical audio");
+        std::vector<float> other(4000, 0.f);
+        for (size_t i = 0; i < other.size(); ++i)
+            other[i] = 0.25f * std::cos(float(i) * 0.31f);
+        check(detect_left_trim_shift(sig.data(), sig.size(), other.data(), other.size()) == 0u,
+              "detect_left_trim_shift returns 0 on unrelated audio");
+        const size_t shift = 1234u;
+        std::vector<float> trimmed(sig.begin() + std::ptrdiff_t(shift), sig.end());
+        check(detect_left_trim_shift(sig.data(), sig.size(), trimmed.data(), trimmed.size()) == shift,
+              "detect_left_trim_shift recovers exact unfaded left-trim shift");
+        // Apply 320-sample left/right fades matching LiveStream::conditioned_window_into.
+        std::vector<float> faded = trimmed;
+        for (size_t i = 0; i < 320u; ++i) {
+            faded[i] *= float(i) / 320.f;
+            faded[faded.size() - 1u - i] *= float(i) / 320.f;
+        }
+        check(detect_left_trim_shift(sig.data(), sig.size(), faded.data(), faded.size()) == shift,
+              "detect_left_trim_shift recovers exact faded left-trim shift");
+    }
+}
+
 int main() try {
+    test_propose_suffix_draft_rules();
     test_cohere_detail_kernels_direct();
     dictate::test_support::test_coreml_strided_iosurface_runtime();
     test_vocab_and_prompt();

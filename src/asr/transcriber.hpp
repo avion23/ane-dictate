@@ -36,6 +36,9 @@ class Transcriber {
         // Self-speculative prefix draft verification counts (0 <= draft_accepted <= draft_offered).
         size_t draft_offered = 0;
         size_t draft_accepted = 0;
+        // Step-3 transcript-suffix speculative draft counts (0 <= suffix_draft_accepted <= suffix_draft_offered).
+        size_t suffix_draft_offered = 0;
+        size_t suffix_draft_accepted = 0;
         // Decoder autoregressive token & forward-pass step counts, plus encoder/KV cache reuse hits.
         size_t generated_tokens = 0;
         size_t decoder_steps = 0;

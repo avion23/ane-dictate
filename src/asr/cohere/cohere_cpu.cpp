@@ -176,6 +176,8 @@ struct DecodeSession {
         sc.hotword_hits = 0;
         sc.draft_offered = 0;
         sc.draft_accepted = 0;
+        sc.suffix_draft_offered = 0;
+        sc.suffix_draft_accepted = 0;
         sc.decoder_steps = 0;
         sc.cross_kv_reuses = 0;
         sc.l0_prompt_reuses = 0;
@@ -678,8 +680,13 @@ struct DecodeSession {
         return trim_repetition_loop();
     }
 
+    struct StepResult {
+        bool done = false;
+        size_t accepted = 0;
+    };
+
     // Unified causal transformer forward + greedy verification for both multi-token prefill/draft spans and 1-token steps.
-    bool step_span(int base_pos, int span_len, int out_offset, const int *draft_ids, int draft_len) {
+    StepResult step_span(int base_pos, int span_len, int out_offset, const int *draft_ids, int draft_len) {
         ++sc.decoder_steps;
         float *work = sc.pf_gu.data();
         bool self_norm_ready = false;
@@ -935,19 +942,20 @@ struct DecodeSession {
             team.gemm8_b64(dec.lm_head.view(), sc.q_buf.data(), sc.pf_s.data(), size_t(verif_len), sc.logits.data(),
                            lm_hook, &hook_ctx);
 
+        size_t accepted = 0;
         for (int v = 0; v < verif_len; ++v) {
             LogitSummary merged{};
             for (size_t t_i = 0; t_i < n_logit_tiles; ++t_i)
                 merged = merge_logit_summary(merged, sc.logit_tiles[t_i * size_t(verif_len) + size_t(v)]);
             if (commit_step(sc.logits.data() + size_t(v) * size_t(n_vocab), work + size_t(v) * size_t(d_dec), &merged))
-                return true;
+                return {true, accepted};
             if (v < draft_len) {
                 if (sc.gen_ids.back() != draft_ids[v])
-                    return false;
-                ++sc.draft_accepted;
+                    return {false, accepted};
+                ++accepted;
             }
         }
-        return false;
+        return {false, accepted};
     }
 
     static bool has_beam_repetition_loop(const int *ids, size_t g_sz, bool clean_mode) noexcept {
@@ -1551,6 +1559,8 @@ void CohereDecoder::Scratch::trim() noexcept {
     hotword_hits = 0;
     draft_offered = 0;
     draft_accepted = 0;
+    suffix_draft_offered = 0;
+    suffix_draft_accepted = 0;
     draft_accept_ema = 1.0f;
     decoder_steps = 0;
     cross_kv_reuses = 0;
@@ -1584,11 +1594,210 @@ simd::LaneTeam *CohereDecoder::mutable_team(size_t lanes) const {
     return team_.get();
 }
 
+size_t detect_left_trim_shift(const float *prev, size_t prev_len, const float *cur, size_t cur_len) noexcept {
+    constexpr size_t kFade = 320u; // matches LiveStream::left_fade / right_fade
+    constexpr size_t kProbe = 64u; // 2,048-bit interior audio fingerprint
+    constexpr float kMinPeak = 1e-5f;
+    if (!prev || !cur || prev_len <= 2u * kFade + kProbe || cur_len <= 2u * kFade + kProbe)
+        return 0u;
+    if (std::memcmp(prev + kFade, cur + kFade, kProbe * sizeof(float)) == 0)
+        return 0u; // prefix-aligned, not a left-trim
+
+    const size_t max_off = cur_len - kFade - kProbe;
+    size_t off = kFade;
+    bool found_probe = false;
+    for (; off <= max_off; off += 32u) {
+        float peak = 0.f;
+        bool finite = true;
+        for (size_t i = 0; i < kProbe; ++i) {
+            const float x = cur[off + i];
+            if (!std::isfinite(x)) {
+                finite = false;
+                break;
+            }
+            peak = std::max(peak, std::fabs(x));
+        }
+        if (finite && peak >= kMinPeak) {
+            found_probe = true;
+            break;
+        }
+    }
+    if (!found_probe || prev_len <= kFade + off + kProbe)
+        return 0u;
+
+    const float *needle = cur + off;
+    const float n0 = needle[0], n1 = needle[1], n2 = needle[2], n3 = needle[3];
+    const size_t max_delta = prev_len - kFade - off - kProbe;
+    for (size_t delta = 1u; delta <= max_delta; ++delta) {
+        const float *p = prev + delta + off;
+        if (p[0] == n0 && p[1] == n1 && p[2] == n2 && p[3] == n3 &&
+            std::memcmp(p, needle, kProbe * sizeof(float)) == 0) {
+            return delta;
+        }
+    }
+    return 0u;
+}
+
+SuffixDraftProposal propose_suffix_draft(const int *gen_ids, size_t gen_len, const int *pool, size_t pool_len,
+                                         SuffixDraftConfig cfg, SuffixDraftState state) noexcept {
+    if (!gen_ids || gen_len == 0 || !pool || pool_len < 2u || cfg.max_k <= 0)
+        return {};
+    if (state.has_cursor && state.cursor > pool_len + 2u)
+        return {};
+
+    const auto is_valid_tok = [&](int tid) noexcept -> bool {
+        return tid >= 0 && tid < cfg.dec_vocab && tid != cfg.eos_id && tid != cfg.nospeech_id;
+    };
+    const auto cap_for = [&](int match_len) noexcept -> int {
+        if (match_len >= 3)
+            return state.consec_misses > 0 ? 7 : (state.full_accept_streak >= 1 ? 23 : 15);
+        if (match_len == 2)
+            return state.consec_misses > 0 ? 3 : 7;
+        return 3;
+    };
+    const auto make_proposal = [&](size_t next_pos, int match_len) noexcept -> SuffixDraftProposal {
+        const int cap = std::min({cfg.max_k, cap_for(match_len), int(pool_len - next_pos)});
+        int valid_k = 0;
+        while (valid_k < cap) {
+            if (!is_valid_tok(pool[next_pos + size_t(valid_k)]))
+                break;
+            ++valid_k;
+        }
+        if (valid_k <= 0)
+            return {};
+        return SuffixDraftProposal{pool + next_pos, valid_k, match_len, next_pos};
+    };
+
+    for (int L = 3; L >= 2; --L) {
+        if (state.has_cursor && state.cursor >= pool_len && L < 3)
+            continue;
+        const size_t match_sz = size_t(L);
+        if (gen_len < match_sz || pool_len <= match_sz)
+            continue;
+        const int *suf = gen_ids + (gen_len - match_sz);
+        if (state.has_cursor) {
+            const size_t next_lo = (state.cursor > 6u) ? (state.cursor - 6u) : 0u;
+            const size_t next_hi = std::min(pool_len - 1u, state.cursor + 24u);
+            if (next_hi >= match_sz) {
+                const size_t j_lo = (next_lo > match_sz) ? (next_lo - match_sz) : 0u;
+                const size_t j_hi = next_hi - match_sz;
+                bool found = false;
+                size_t best_j = 0;
+                size_t best_dist = 0;
+                for (size_t j = j_lo; j <= j_hi; ++j) {
+                    const size_t next_pos = j + match_sz;
+                    if (next_pos < next_lo || !is_valid_tok(pool[next_pos]))
+                        continue;
+                    bool eq = true;
+                    for (size_t m = 0; m < match_sz; ++m) {
+                        if (pool[j + m] != suf[m]) {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    if (!eq)
+                        continue;
+                    const size_t dist =
+                        (next_pos >= state.cursor) ? (next_pos - state.cursor) : (state.cursor - next_pos);
+                    if (!found || dist <= best_dist) {
+                        found = true;
+                        best_j = j;
+                        best_dist = dist;
+                    }
+                }
+                if (found)
+                    return make_proposal(best_j + match_sz, L);
+            }
+        }
+        // Global right-to-left scan when unanchored, or as self-healing L=3 fallback on cursor drift.
+        if (!state.has_cursor || (L == 3 && state.cursor < pool_len)) {
+            const size_t j_hi = pool_len - 1u - match_sz;
+            for (size_t r = j_hi + 1u; r-- > 0;) {
+                const size_t next_pos = r + match_sz;
+                if (!is_valid_tok(pool[next_pos]))
+                    continue;
+                bool eq = true;
+                for (size_t m = 0; m < match_sz; ++m) {
+                    if (pool[r + m] != suf[m]) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq)
+                    return make_proposal(next_pos, L);
+            }
+        }
+    }
+
+    if (state.consec_misses < 2u) {
+        const int last_tok = gen_ids[gen_len - 1u];
+        if (state.has_cursor) {
+            if (state.cursor < pool_len && state.cursor >= 1u) {
+                // Prefer forward recovery [cursor, cursor + 4] before a -1 insertion slot.
+                const size_t next_hi = std::min(pool_len - 1u, state.cursor + 4u);
+                for (size_t next_pos = state.cursor; next_pos <= next_hi; ++next_pos) {
+                    if (pool[next_pos - 1u] == last_tok && is_valid_tok(pool[next_pos]))
+                        return make_proposal(next_pos, 1);
+                }
+                if (state.cursor >= 2u) {
+                    const size_t prev_pos = state.cursor - 1u;
+                    if (pool[prev_pos - 1u] == last_tok && is_valid_tok(pool[prev_pos]))
+                        return make_proposal(prev_pos, 1);
+                }
+            }
+        } else if (gen_len <= 4u) {
+            size_t hits = 0;
+            size_t hit_j = 0;
+            for (size_t j = 0; j < pool_len; ++j) {
+                if (pool[j] == last_tok) {
+                    ++hits;
+                    hit_j = j;
+                    if (hits > 1u)
+                        break;
+                }
+            }
+            if (hits == 1u && hit_j + 1u < pool_len && is_valid_tok(pool[hit_j + 1u]))
+                return make_proposal(hit_j + 1u, 1);
+        }
+    }
+
+    return {};
+}
+
+void advance_suffix_draft_state(SuffixDraftState &state, const SuffixDraftProposal &prop, size_t accepted,
+                                size_t pool_len) noexcept {
+    const size_t max_cursor = pool_len + 4u;
+    if (prop.count > 0) {
+        if (accepted > 0u) {
+            const bool full = (accepted == size_t(prop.count));
+            state.cursor = std::min(max_cursor, prop.next_pos + accepted + (full ? 1u : 0u));
+            state.has_cursor = true;
+            state.consec_misses = 0u;
+            if (full) {
+                if (state.full_accept_streak < 15u)
+                    ++state.full_accept_streak;
+            } else {
+                state.full_accept_streak = 0u;
+            }
+        } else {
+            if (state.consec_misses < 15u)
+                ++state.consec_misses;
+            state.full_accept_streak = 0u;
+            if (state.has_cursor && state.cursor < max_cursor)
+                ++state.cursor;
+        }
+        return;
+    }
+    if (state.has_cursor && state.cursor < max_cursor)
+        ++state.cursor;
+}
+
 std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
                                         bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids,
                                         size_t draft_count, size_t active_samples,
                                         const CohereHotwordTrie *hotwords, uint64_t enc_epoch,
-                                        LanguageMask active_languages, BeamConfig beam_cfg) const {
+                                        LanguageMask active_languages, BeamConfig beam_cfg,
+                                        DraftMode draft_mode) const {
     if (!enc_row || valid_t <= 0)
         return {};
     if (layers.empty() || int(layers.size()) != vocab.dec_layers)
@@ -1629,13 +1838,15 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         return std::clamp(tile4_cap, 3, max_cap);
     };
 
+    const int *pool_ids = (draft_ids && draft_count > 0 && draft_mode != DraftMode::none) ? draft_ids : nullptr;
+    const size_t pool_len = pool_ids ? draft_count : 0u;
     int draft_len = 0;
-    if (draft_ids && draft_count > 0 && max_draft_cap > 0) {
+    if (pool_ids && draft_mode == DraftMode::prefix_and_suffix && max_draft_cap > 0) {
         const int base_allowed = std::min(max_draft_cap, std::max(12, valid_t));
-        const int req_draft = int(std::min<size_t>(draft_count, size_t(base_allowed)));
+        const int req_draft = int(std::min<size_t>(pool_len, size_t(base_allowed)));
         draft_len = reuse_cross_kv ? req_draft : adaptive_draft_cap(sc.draft_accept_ema, req_draft);
         for (int i = 0; i < draft_len; ++i) {
-            const int tid = draft_ids[i];
+            const int tid = pool_ids[i];
             if (tid < 0 || tid >= vocab.dec_vocab || tid == vocab.eos_id || tid == vocab.nospeech_id) {
                 draft_len = i;
                 break;
@@ -1766,16 +1977,42 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         pf_dst += session.d_dec;
     }
     for (int d = 0; d < draft_len; ++d, pf_dst += session.d_dec)
-        lookup_embedding(draft_ids[d], pf_dst);
+        lookup_embedding(pool_ids[d], pf_dst);
 
-    bool done = session.step_span(/*base_pos=*/0, /*span_len=*/prompt_len + draft_len, /*out_offset=*/prompt_len - 1,
-                                  draft_ids, draft_len);
+    const auto r0 = session.step_span(/*base_pos=*/0, /*span_len=*/prompt_len + draft_len, /*out_offset=*/prompt_len - 1,
+                                      pool_ids, draft_len);
+    sc.draft_accepted = r0.accepted;
+    bool done = r0.done;
 
-    // 3. Single-token autoregressive continuation until EOS, nospeech, repetition trim, or max_pos saturation.
+    // 3. Autoregressive continuation with optional lossless 3->2->1 transcript-suffix speculative drafting.
+    SuffixDraftState suf_state{};
+    suf_state.has_cursor = (draft_mode == DraftMode::prefix_and_suffix && draft_len > 0);
+    suf_state.cursor = suf_state.has_cursor ? sc.gen_ids.size() : 0u;
     while (!done && int(sc.history.size()) < session.max_pos) {
         const int pos = int(sc.history.size()) - 1;
-        lookup_embedding(sc.history.back(), sc.pf_x.data());
-        done = session.step_span(/*base_pos=*/pos, /*span_len=*/1, /*out_offset=*/0, nullptr, 0);
+        const int max_k = std::min(max_draft_cap, (session.max_gen - 1) - int(sc.gen_ids.size()));
+        const SuffixDraftConfig suf_cfg{max_k, vocab.dec_vocab, vocab.eos_id, vocab.nospeech_id};
+        const SuffixDraftProposal prop =
+            (pool_ids && max_k > 0)
+                ? propose_suffix_draft(sc.gen_ids.data(), sc.gen_ids.size(), pool_ids, pool_len, suf_cfg, suf_state)
+                : SuffixDraftProposal{};
+        if (prop.count > 0) {
+            float *dst = sc.pf_x.data();
+            lookup_embedding(sc.history.back(), dst);
+            dst += session.d_dec;
+            for (int d = 0; d < prop.count; ++d, dst += session.d_dec)
+                lookup_embedding(prop.tokens[d], dst);
+            sc.suffix_draft_offered += size_t(prop.count);
+            const auto rs = session.step_span(/*base_pos=*/pos, /*span_len=*/1 + prop.count, /*out_offset=*/0,
+                                              prop.tokens, prop.count);
+            sc.suffix_draft_accepted += rs.accepted;
+            done = rs.done;
+            advance_suffix_draft_state(suf_state, prop, rs.accepted, pool_len);
+        } else {
+            lookup_embedding(sc.history.back(), sc.pf_x.data());
+            done = session.step_span(/*base_pos=*/pos, /*span_len=*/1, /*out_offset=*/0, nullptr, 0).done;
+            advance_suffix_draft_state(suf_state, prop, 0u, pool_len);
+        }
     }
     if (!done && int(sc.history.size()) >= session.max_pos) {
         std::fprintf(stderr, "ane-dictate: cohere decoder truncated at max_gen=%d (valid_t=%d, tok_per_frame_cap=%d)\n",
@@ -1783,6 +2020,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     }
 
     sc.draft_accepted = std::min({sc.draft_accepted, sc.draft_offered, sc.gen_ids.size()});
+    sc.suffix_draft_accepted = std::min(sc.suffix_draft_accepted, sc.suffix_draft_offered);
     if (sc.draft_offered > 0) {
         // Credit up to 3 right-edge boundary tokens on non-empty prefix matches (normal sliding-window right-fade
         // growth), weight downward decay by offered length, and recover fast (0.65) on 100%-matched censored probes.
@@ -1863,7 +2101,8 @@ Language CohereBackend::resolve_language(Language language) const noexcept { ret
 
 std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples,
                                                       Language language, const int *draft_ids, size_t draft_count,
-                                                      size_t active_samples, uint64_t enc_epoch) {
+                                                      size_t active_samples, uint64_t enc_epoch,
+                                                      DraftMode draft_mode) {
     if (valid_t <= 0 || !enc_out)
         return {};
     const Language eff_lang = resolve_language(language);
@@ -1871,11 +2110,13 @@ std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int 
     std::vector<Word> words =
         decoder_.decode(enc_out, valid_t, n_samples, eff_lang, clean_mode_, lanes_, dec_scratch_, draft_ids,
                         draft_count, active_samples, hotwords_.empty() ? nullptr : &hotwords_, enc_epoch,
-                        active_languages_, beam_cfg_);
+                        active_languages_, beam_cfg_, draft_mode);
     const size_t rep_hits = hotwords_.apply_replacements(words);
     timing_.hotword_hits += dec_scratch_.hotword_hits + rep_hits;
     timing_.draft_offered += dec_scratch_.draft_offered;
     timing_.draft_accepted += dec_scratch_.draft_accepted;
+    timing_.suffix_draft_offered += dec_scratch_.suffix_draft_offered;
+    timing_.suffix_draft_accepted += dec_scratch_.suffix_draft_accepted;
     timing_.generated_tokens += dec_scratch_.gen_ids.size();
     timing_.decoder_steps += dec_scratch_.decoder_steps;
     timing_.cross_kv_reuses += dec_scratch_.cross_kv_reuses;
@@ -1934,6 +2175,18 @@ std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n
         draft_cache_.clear();
         return {};
     }
+    const Language eff_lang = resolve_language(language);
+    const bool draft_meta_matches = !draft_cache_.token_ids.empty() && draft_cache_.language == eff_lang &&
+                                    draft_cache_.active_languages == active_languages_ &&
+                                    draft_cache_.clean_mode == clean_mode_;
+    // Compute left-trim audio overlap BEFORE encode_piece() overwrites mel_scratch_.prev_samples.
+    size_t left_trim_shift = 0u;
+    if (draft_meta_matches && mel_scratch_.prev_len > 0 &&
+        mel_scratch_.prev_samples.size() >= size_t(mel_scratch_.prev_len)) {
+        const size_t prev_eff =
+            trim_trailing_zero_pad(mel_scratch_.prev_samples.data(), size_t(mel_scratch_.prev_len));
+        left_trim_shift = detect_left_trim_shift(mel_scratch_.prev_samples.data(), prev_eff, samples, eff_n);
+    }
     mel_scratch_.last_prefix_same = 0;
     const float *enc_out = nullptr;
     int valid_t = 0;
@@ -1945,20 +2198,21 @@ std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n
         draft_cache_.clear();
         return {};
     }
-    const Language eff_lang = resolve_language(language);
     constexpr size_t kConditionedTailSlack = 960;
     const size_t prefix_same = mel_scratch_.last_prefix_same;
-    const bool use_draft = !draft_cache_.token_ids.empty() && draft_cache_.language == eff_lang &&
-                           draft_cache_.active_languages == active_languages_ &&
-                           draft_cache_.clean_mode == clean_mode_ && prefix_same >= size_t(2 * hop) &&
-                           eff_n + frame_samples >= draft_cache_.prev_samples &&
-                           prefix_same + kConditionedTailSlack >= draft_cache_.prev_samples;
-    std::vector<Word> words = decode_encoded_piece(enc_out, valid_t, n, language,
-                                                   use_draft ? draft_cache_.token_ids.data() : nullptr,
-                                                   use_draft ? draft_cache_.token_ids.size() : 0, eff_n,
-                                                   enc_epoch_);
-    draft_cache_.token_ids.reserve(size_t(max_spec_draft_tokens));
-    const size_t keep = std::min(dec_scratch_.gen_ids.size(), size_t(max_spec_draft_tokens));
+    const bool use_prefix_draft = draft_meta_matches && prefix_same >= size_t(2 * hop) &&
+                                  eff_n + frame_samples >= draft_cache_.prev_samples &&
+                                  prefix_same + kConditionedTailSlack >= draft_cache_.prev_samples;
+    const bool use_suffix_draft = !use_prefix_draft && draft_meta_matches && left_trim_shift > 0u;
+    const DraftMode draft_mode = use_prefix_draft
+                                     ? DraftMode::prefix_and_suffix
+                                     : (use_suffix_draft ? DraftMode::suffix_only : DraftMode::none);
+    const bool pass_pool = (draft_mode != DraftMode::none);
+    std::vector<Word> words =
+        decode_encoded_piece(enc_out, valid_t, n, language, pass_pool ? draft_cache_.token_ids.data() : nullptr,
+                             pass_pool ? draft_cache_.token_ids.size() : 0, eff_n, enc_epoch_, draft_mode);
+    draft_cache_.token_ids.reserve(max_suffix_draft_pool);
+    const size_t keep = std::min(dec_scratch_.gen_ids.size(), max_suffix_draft_pool);
     draft_cache_.token_ids.assign(dec_scratch_.gen_ids.begin(),
                                   dec_scratch_.gen_ids.begin() + std::ptrdiff_t(keep));
     draft_cache_.prev_samples = eff_n;

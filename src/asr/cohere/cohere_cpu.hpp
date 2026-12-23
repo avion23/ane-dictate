@@ -514,6 +514,35 @@ struct CohereDecoderLayer {
     CohereLinear ffn_down;       // [dec_hidden, dec_ffn]
 };
 
+enum class DraftMode : uint8_t { none, prefix_and_suffix, suffix_only };
+
+struct SuffixDraftConfig {
+    int max_k = 0;
+    int dec_vocab = 0;
+    int eos_id = -1;
+    int nospeech_id = -1;
+};
+
+struct SuffixDraftState {
+    size_t cursor = 0;
+    uint8_t consec_misses = 0;
+    uint8_t full_accept_streak = 0;
+    bool has_cursor = false;
+};
+
+struct SuffixDraftProposal {
+    const int *tokens = nullptr;
+    int count = 0;
+    int match_len = 0;   // 1, 2, or 3 (0 if no match)
+    size_t next_pos = 0; // pool index of tokens[0]
+};
+
+size_t detect_left_trim_shift(const float *prev, size_t prev_len, const float *cur, size_t cur_len) noexcept;
+SuffixDraftProposal propose_suffix_draft(const int *gen_ids, size_t gen_len, const int *pool, size_t pool_len,
+                                         SuffixDraftConfig cfg, SuffixDraftState state) noexcept;
+void advance_suffix_draft_state(SuffixDraftState &state, const SuffixDraftProposal &prop, size_t accepted,
+                                size_t pool_len) noexcept;
+
 class CohereDecoder {
   public:
     struct SpecialEmbedTable {
@@ -575,6 +604,8 @@ class CohereDecoder {
         size_t hotword_hits = 0;         // terminal hotword trie matches in finalized gen_ids
         size_t draft_offered = 0;        // speculative draft tokens offered in batched prefill
         size_t draft_accepted = 0;       // speculative draft tokens matching greedy argmax
+        size_t suffix_draft_offered = 0; // speculative draft tokens offered during Step-3 suffix continuation
+        size_t suffix_draft_accepted = 0; // Step-3 suffix draft tokens matching greedy argmax
         float draft_accept_ema = 1.0f;   // EMA of recent draft_accepted / draft_offered for adaptive draft_len cap
         size_t decoder_steps = 0;        // forward step_span invocations (1 prefill/verify + autoregressive steps)
         size_t cross_kv_reuses = 0;      // 1 when precomputed cross_k/cross_v matched enc_epoch
@@ -613,7 +644,7 @@ class CohereDecoder {
                              size_t draft_count = 0, size_t active_samples = 0,
                              const CohereHotwordTrie *hotwords = nullptr, uint64_t enc_epoch = 0,
                              LanguageMask active_languages = LanguageMask::all_supported(),
-                             BeamConfig beam_cfg = {}) const;
+                             BeamConfig beam_cfg = {}, DraftMode draft_mode = DraftMode::prefix_and_suffix) const;
 
     // Read-only introspection for verifying RAII worker-team reuse across repeated decodes.
     const simd::LaneTeam *persistent_team() const { return team_.get(); }
@@ -688,7 +719,8 @@ class CohereBackend : public Transcriber {
     Language resolve_language(Language language) const noexcept;
     std::vector<Word> decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples, Language language,
                                            const int *draft_ids = nullptr, size_t draft_count = 0,
-                                           size_t active_samples = 0, uint64_t enc_epoch = 0);
+                                           size_t active_samples = 0, uint64_t enc_epoch = 0,
+                                           DraftMode draft_mode = DraftMode::prefix_and_suffix);
     bool has_uncovered_voiced_hole(const float *samples, size_t eff_n, int valid_t) const noexcept;
     bool recover_uncovered_speech(const float *samples, size_t n, size_t eff_n, int valid_t, Language language,
                                   std::vector<Word> &words);

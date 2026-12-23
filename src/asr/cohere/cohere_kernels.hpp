@@ -14,6 +14,7 @@ inline constexpr int bucket_small = 32, bucket_large = 112;
 // Prompt (6) + 42 draft tokens = 48 <= gemm_batch_blk(3072) and <= gemm_batch_blk(1024): every decoder Matrix8
 // streams in a single contiguous L1D-hot gemm8 pass during self-speculative live prefix verification.
 inline constexpr int max_spec_draft_tokens = 42;
+inline constexpr size_t max_suffix_draft_pool = 512;
 inline constexpr size_t frame_samples = size_t(hop) * 8; // 80 ms = 1,280 samples per 8x subsampled encoder frame
 inline constexpr size_t ane_max_chunk_samples = size_t(bucket_large) * frame_samples; // 143,360 samples = 8.96 s
 

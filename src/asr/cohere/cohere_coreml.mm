@@ -420,6 +420,8 @@ class CohereCoreML final : public CohereBackend {
             tm.hotword_hits = timing_.hotword_hits - before.hotword_hits;
             tm.draft_offered = timing_.draft_offered - before.draft_offered;
             tm.draft_accepted = timing_.draft_accepted - before.draft_accepted;
+            tm.suffix_draft_offered = timing_.suffix_draft_offered - before.suffix_draft_offered;
+            tm.suffix_draft_accepted = timing_.suffix_draft_accepted - before.suffix_draft_accepted;
             tm.generated_tokens = timing_.generated_tokens - before.generated_tokens;
             tm.decoder_steps = timing_.decoder_steps - before.decoder_steps;
             tm.cross_kv_reuses = timing_.cross_kv_reuses - before.cross_kv_reuses;
@@ -527,6 +529,7 @@ class CohereCoreML final : public CohereBackend {
 
     void reset_inference_cache() override {
         invalidate_cached_encode();
+        draft_cache_.clear();
         mel_scratch_.prev_len = 0;
         mel_scratch_.last_prefix_same = 0;
     }
