@@ -4882,6 +4882,38 @@ void test_soft_language_prior_and_cache_invalidation() {
                      sc_switch, nullptr, 0, 0, nullptr, 11, mask_en_de);
     check(sc_switch.l0_prompt_reuses == 1, "repeating identical en,de mask hits L0 prompt cache");
 
+    // 2b. All-14 mask with primary applies gentle primary-only soft tilt (kAlphaAllPrimary=0.15), zero repulsion,
+    // stays close to <|unklang|> (cos > 0.95), preserves exact norm, and invalidates L0 cache on primary switch.
+    const auto mask_all_de = *dictate::LanguageMask::parse("de,ar,el,en,es,fr,it,ja,ko,nl,pl,pt,vi,zh");
+    const auto mask_all_en = *dictate::LanguageMask::parse("en,ar,de,el,es,fr,it,ja,ko,nl,pl,pt,vi,zh");
+    CohereDecoder::Scratch sc_all_de{}, sc_all_en{};
+    (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::detect, true, 1,
+                     sc_all_de, nullptr, 0, 0, nullptr, 12, mask_all_de);
+    double all_de_norm_sq = 0.0;
+    double all_de_dot_unk = 0.0;
+    for (size_t j = 0; j < 64; ++j) {
+        const double v = double(sc_all_de.pos5_embed[j]);
+        const double u = double(sc_auto.pos5_embed[j]);
+        all_de_norm_sq += v * v;
+        all_de_dot_unk += v * u;
+    }
+    const double all_de_norm = std::sqrt(all_de_norm_sq);
+    const double all_de_cos_unk = all_de_dot_unk / (all_de_norm * 0.027);
+    check(std::fabs(all_de_norm - 0.027) < 1e-5, "all-14 primary soft prior preserves <|unklang|> L2 norm");
+    check(all_de_cos_unk > 0.95, "all-14 primary soft prior stays near <|unklang|> manifold (cos > 0.95)");
+    check(sc_all_de.pos5_embed[2] > sc_auto.pos5_embed[2] + 1e-4f,
+          "all-14 de-primary soft prior tilts toward <|de|>");
+    check(std::fabs(sc_all_de.pos5_embed[1]) < 1e-6f && std::fabs(sc_all_de.pos5_embed[3]) < 1e-6f,
+          "all-14 de-primary soft prior does not distort non-primary <|en|> or <|it|>");
+    sc_all_en = sc_all_de;
+    (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::detect, true, 1,
+                     sc_all_en, nullptr, 0, 0, nullptr, 12, mask_all_en);
+    check(sc_all_en.l0_prompt_reuses == 0 && sc_all_en.cached_l0_active_languages == mask_all_en &&
+              sc_all_en.pos5_embed != sc_all_de.pos5_embed,
+          "switching all-14 primary de -> en invalidates L0 prompt cache");
+    check(sc_all_en.pos5_embed[1] > sc_all_de.pos5_embed[1] + 1e-4f,
+          "all-14 en-primary soft prior tilts toward <|en|>");
+
     // 3. CohereBackend::set_active_languages invalidates draft_cache_ when mask/primary changes.
     struct DraftProbeBackend final : CohereBackend {
         std::vector<float> dummy_enc;

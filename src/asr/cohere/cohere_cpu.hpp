@@ -716,7 +716,6 @@ class CohereBackend : public Transcriber {
         }
     };
 
-    Language resolve_language(Language language) const noexcept;
     std::vector<Word> decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples, Language language,
                                            const int *draft_ids = nullptr, size_t draft_count = 0,
                                            size_t active_samples = 0, uint64_t enc_epoch = 0,

@@ -1908,64 +1908,94 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                     const double r_unk = l2_norm_d(pf_dst, d_dec);
                     if (r_unk > 0.0) {
                         // Reuse unused sc.pf_gu (>= 6 * d_dec floats) for zero-alloc unit-sphere accumulation.
-                        // Contrastive soft prior: blend toward the active-language centroid (with a mild primary boost)
-                        // while gently pushing away from the inactive-language centroid so correlated sibling languages
-                        // (e.g. inactive <|it|> alongside active <|es|>) are not dragged up during cold-onset ticks.
-                        float *accum = sc.pf_gu.data();
-                        float *inact = sc.pf_gu.data() + d_dec;
                         float *tmp = sc.pf_gu.data() + 2 * d_dec;
-                        std::fill_n(accum, d_dec, 0.f);
-                        std::fill_n(inact, d_dec, 0.f);
-                        constexpr float kPrimaryWeight = 1.3f;
-                        constexpr float kAlphaSingle = 0.30f;
-                        constexpr float kAlphaMulti = 0.75f;
-                        constexpr float kBetaInactive = 0.45f;
-                        size_t matched = 0;
-                        size_t inact_matched = 0;
-                        std::string tok_key;
-                        for (size_t li = 0; li < language_codes.size(); ++li) {
-                            const Language lang = Language(li);
-                            if (lang == Language::detect)
-                                continue;
+                        if (active_languages.bits == LanguageMask::all_bits &&
+                            active_languages.primary != Language::detect &&
+                            size_t(active_languages.primary) < language_codes.size()) {
+                            // All 14 languages active with a primary hint: gently tilt <|unklang|> toward the primary
+                            // token only (zero 14-way centroid distortion, zero inactive repulsion).
+                            constexpr float kAlphaAllPrimary = 0.15f;
+                            std::string tok_key;
                             tok_key.assign("<|");
-                            tok_key.append(language_codes[li]);
+                            tok_key.append(language_codes[size_t(active_languages.primary)]);
                             tok_key.append("|>");
                             const auto it = vocab.control_ids.find(tok_key);
-                            if (it == vocab.control_ids.end())
-                                continue;
-                            lookup_embedding(it->second, tmp);
-                            const double r_l = l2_norm_d(tmp, d_dec);
-                            if (!(r_l > 0.0))
-                                continue;
-                            if (active_languages.contains(lang)) {
-                                const float w = (lang == active_languages.primary) ? kPrimaryWeight : 1.0f;
-                                const float inv = static_cast<float>(double(w) / r_l);
-                                for (size_t j = 0; j < d_dec; ++j)
-                                    accum[j] += inv * tmp[j];
-                                ++matched;
-                            } else {
-                                const float inv = static_cast<float>(1.0 / r_l);
-                                for (size_t j = 0; j < d_dec; ++j)
-                                    inact[j] += inv * tmp[j];
-                                ++inact_matched;
-                            }
-                        }
-                        if (matched > 0) {
-                            const double r_c = l2_norm_d(accum, d_dec);
-                            if (r_c > 0.0) {
-                                const float alpha = (matched == 1) ? kAlphaSingle : kAlphaMulti;
-                                const float beta = (inact_matched > 0 && matched > 1) ? kBetaInactive : 0.0f;
-                                const double r_i = (beta != 0.0f) ? l2_norm_d(inact, d_dec) : 0.0;
-                                const float w_unk = static_cast<float>(double(1.f - alpha) / r_unk);
-                                const float w_c = static_cast<float>(double(alpha) / r_c);
-                                const float w_i = (r_i > 0.0) ? static_cast<float>(double(beta) / r_i) : 0.0f;
-                                for (size_t j = 0; j < d_dec; ++j)
-                                    pf_dst[j] = w_unk * pf_dst[j] + w_c * accum[j] - w_i * inact[j];
-                                const double r_b = l2_norm_d(pf_dst, d_dec);
-                                if (r_b > 0.0) {
-                                    const float scale = static_cast<float>(r_unk / r_b);
+                            if (it != vocab.control_ids.end()) {
+                                lookup_embedding(it->second, tmp);
+                                const double r_p = l2_norm_d(tmp, d_dec);
+                                if (r_p > 0.0) {
+                                    const float w_unk = static_cast<float>(double(1.f - kAlphaAllPrimary) / r_unk);
+                                    const float w_p = static_cast<float>(double(kAlphaAllPrimary) / r_p);
                                     for (size_t j = 0; j < d_dec; ++j)
-                                        pf_dst[j] *= scale;
+                                        pf_dst[j] = w_unk * pf_dst[j] + w_p * tmp[j];
+                                    const double r_b = l2_norm_d(pf_dst, d_dec);
+                                    if (r_b > 0.0) {
+                                        const float scale = static_cast<float>(r_unk / r_b);
+                                        for (size_t j = 0; j < d_dec; ++j)
+                                            pf_dst[j] *= scale;
+                                    }
+                                }
+                            }
+                        } else {
+                            // Contrastive soft prior: blend toward the active-language centroid (with a mild primary
+                            // boost) while gently pushing away from the inactive-language centroid so correlated sibling
+                            // languages (e.g. inactive <|it|> alongside active <|es|>) are not dragged up during
+                            // cold-onset ticks.
+                            float *accum = sc.pf_gu.data();
+                            float *inact = sc.pf_gu.data() + d_dec;
+                            std::fill_n(accum, d_dec, 0.f);
+                            std::fill_n(inact, d_dec, 0.f);
+                            constexpr float kPrimaryWeight = 1.3f;
+                            constexpr float kAlphaSingle = 0.30f;
+                            constexpr float kAlphaMulti = 0.75f;
+                            constexpr float kBetaInactive = 0.45f;
+                            size_t matched = 0;
+                            size_t inact_matched = 0;
+                            std::string tok_key;
+                            for (size_t li = 0; li < language_codes.size(); ++li) {
+                                const Language lang = Language(li);
+                                if (lang == Language::detect)
+                                    continue;
+                                tok_key.assign("<|");
+                                tok_key.append(language_codes[li]);
+                                tok_key.append("|>");
+                                const auto it = vocab.control_ids.find(tok_key);
+                                if (it == vocab.control_ids.end())
+                                    continue;
+                                lookup_embedding(it->second, tmp);
+                                const double r_l = l2_norm_d(tmp, d_dec);
+                                if (!(r_l > 0.0))
+                                    continue;
+                                if (active_languages.contains(lang)) {
+                                    const float w = (lang == active_languages.primary) ? kPrimaryWeight : 1.0f;
+                                    const float inv = static_cast<float>(double(w) / r_l);
+                                    for (size_t j = 0; j < d_dec; ++j)
+                                        accum[j] += inv * tmp[j];
+                                    ++matched;
+                                } else {
+                                    const float inv = static_cast<float>(1.0 / r_l);
+                                    for (size_t j = 0; j < d_dec; ++j)
+                                        inact[j] += inv * tmp[j];
+                                    ++inact_matched;
+                                }
+                            }
+                            if (matched > 0) {
+                                const double r_c = l2_norm_d(accum, d_dec);
+                                if (r_c > 0.0) {
+                                    const float alpha = (matched == 1) ? kAlphaSingle : kAlphaMulti;
+                                    const float beta = (inact_matched > 0 && matched > 1) ? kBetaInactive : 0.0f;
+                                    const double r_i = (beta != 0.0f) ? l2_norm_d(inact, d_dec) : 0.0;
+                                    const float w_unk = static_cast<float>(double(1.f - alpha) / r_unk);
+                                    const float w_c = static_cast<float>(double(alpha) / r_c);
+                                    const float w_i = (r_i > 0.0) ? static_cast<float>(double(beta) / r_i) : 0.0f;
+                                    for (size_t j = 0; j < d_dec; ++j)
+                                        pf_dst[j] = w_unk * pf_dst[j] + w_c * accum[j] - w_i * inact[j];
+                                    const double r_b = l2_norm_d(pf_dst, d_dec);
+                                    if (r_b > 0.0) {
+                                        const float scale = static_cast<float>(r_unk / r_b);
+                                        for (size_t j = 0; j < d_dec; ++j)
+                                            pf_dst[j] *= scale;
+                                    }
                                 }
                             }
                         }
@@ -2097,18 +2127,15 @@ size_t CohereBackend::scratch_capacity_bytes() const noexcept {
            draft_cache_.capacity_bytes();
 }
 
-Language CohereBackend::resolve_language(Language language) const noexcept { return language; }
-
 std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples,
                                                       Language language, const int *draft_ids, size_t draft_count,
                                                       size_t active_samples, uint64_t enc_epoch,
                                                       DraftMode draft_mode) {
     if (valid_t <= 0 || !enc_out)
         return {};
-    const Language eff_lang = resolve_language(language);
     const auto t_dec0 = Clock::now();
     std::vector<Word> words =
-        decoder_.decode(enc_out, valid_t, n_samples, eff_lang, clean_mode_, lanes_, dec_scratch_, draft_ids,
+        decoder_.decode(enc_out, valid_t, n_samples, language, clean_mode_, lanes_, dec_scratch_, draft_ids,
                         draft_count, active_samples, hotwords_.empty() ? nullptr : &hotwords_, enc_epoch,
                         active_languages_, beam_cfg_, draft_mode);
     const size_t rep_hits = hotwords_.apply_replacements(words);
@@ -2175,8 +2202,7 @@ std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n
         draft_cache_.clear();
         return {};
     }
-    const Language eff_lang = resolve_language(language);
-    const bool draft_meta_matches = !draft_cache_.token_ids.empty() && draft_cache_.language == eff_lang &&
+    const bool draft_meta_matches = !draft_cache_.token_ids.empty() && draft_cache_.language == language &&
                                     draft_cache_.active_languages == active_languages_ &&
                                     draft_cache_.clean_mode == clean_mode_;
     // Compute left-trim audio overlap BEFORE encode_piece() overwrites mel_scratch_.prev_samples.
@@ -2216,7 +2242,7 @@ std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n
     draft_cache_.token_ids.assign(dec_scratch_.gen_ids.begin(),
                                   dec_scratch_.gen_ids.begin() + std::ptrdiff_t(keep));
     draft_cache_.prev_samples = eff_n;
-    draft_cache_.language = eff_lang;
+    draft_cache_.language = language;
     draft_cache_.active_languages = active_languages_;
     draft_cache_.clean_mode = clean_mode_;
 
