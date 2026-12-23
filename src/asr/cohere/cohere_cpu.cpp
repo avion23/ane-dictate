@@ -1697,14 +1697,24 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                     const double r_unk = l2_norm_d(pf_dst, d_dec);
                     if (r_unk > 0.0) {
                         // Reuse unused sc.pf_gu (>= 6 * d_dec floats) for zero-alloc unit-sphere accumulation.
+                        // Contrastive soft prior: blend toward the active-language centroid (with a mild primary boost)
+                        // while gently pushing away from the inactive-language centroid so correlated sibling languages
+                        // (e.g. inactive <|it|> alongside active <|es|>) are not dragged up during cold-onset ticks.
                         float *accum = sc.pf_gu.data();
-                        float *tmp = sc.pf_gu.data() + d_dec;
+                        float *inact = sc.pf_gu.data() + d_dec;
+                        float *tmp = sc.pf_gu.data() + 2 * d_dec;
                         std::fill_n(accum, d_dec, 0.f);
+                        std::fill_n(inact, d_dec, 0.f);
+                        constexpr float kPrimaryWeight = 1.3f;
+                        constexpr float kAlphaSingle = 0.30f;
+                        constexpr float kAlphaMulti = 0.75f;
+                        constexpr float kBetaInactive = 0.45f;
                         size_t matched = 0;
+                        size_t inact_matched = 0;
                         std::string tok_key;
                         for (size_t li = 0; li < language_codes.size(); ++li) {
                             const Language lang = Language(li);
-                            if (!active_languages.contains(lang))
+                            if (lang == Language::detect)
                                 continue;
                             tok_key.assign("<|");
                             tok_key.append(language_codes[li]);
@@ -1716,20 +1726,30 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                             const double r_l = l2_norm_d(tmp, d_dec);
                             if (!(r_l > 0.0))
                                 continue;
-                            const float w = (lang == active_languages.primary) ? 1.6f : 1.0f;
-                            const float inv = static_cast<float>(double(w) / r_l);
-                            for (size_t j = 0; j < d_dec; ++j)
-                                accum[j] += inv * tmp[j];
-                            ++matched;
+                            if (active_languages.contains(lang)) {
+                                const float w = (lang == active_languages.primary) ? kPrimaryWeight : 1.0f;
+                                const float inv = static_cast<float>(double(w) / r_l);
+                                for (size_t j = 0; j < d_dec; ++j)
+                                    accum[j] += inv * tmp[j];
+                                ++matched;
+                            } else {
+                                const float inv = static_cast<float>(1.0 / r_l);
+                                for (size_t j = 0; j < d_dec; ++j)
+                                    inact[j] += inv * tmp[j];
+                                ++inact_matched;
+                            }
                         }
                         if (matched > 0) {
                             const double r_c = l2_norm_d(accum, d_dec);
                             if (r_c > 0.0) {
-                                const float alpha = (matched == 1) ? 0.30f : 0.45f;
+                                const float alpha = (matched == 1) ? kAlphaSingle : kAlphaMulti;
+                                const float beta = (inact_matched > 0 && matched > 1) ? kBetaInactive : 0.0f;
+                                const double r_i = (beta != 0.0f) ? l2_norm_d(inact, d_dec) : 0.0;
                                 const float w_unk = static_cast<float>(double(1.f - alpha) / r_unk);
                                 const float w_c = static_cast<float>(double(alpha) / r_c);
+                                const float w_i = (r_i > 0.0) ? static_cast<float>(double(beta) / r_i) : 0.0f;
                                 for (size_t j = 0; j < d_dec; ++j)
-                                    pf_dst[j] = w_unk * pf_dst[j] + w_c * accum[j];
+                                    pf_dst[j] = w_unk * pf_dst[j] + w_c * accum[j] - w_i * inact[j];
                                 const double r_b = l2_norm_d(pf_dst, d_dec);
                                 if (r_b > 0.0) {
                                     const float scale = static_cast<float>(r_unk / r_b);
@@ -1740,7 +1760,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                         }
                     }
                 }
-            std::copy_n(pf_dst, size_t(session.d_dec), sc.pos5_embed.data());
+                std::copy_n(pf_dst, size_t(session.d_dec), sc.pos5_embed.data());
             }
         }
         pf_dst += session.d_dec;

@@ -4835,13 +4835,13 @@ void test_soft_language_prior_and_cache_invalidation() {
     dec.vocab.control_ids = {
         {"<|startoftranscript|>", 1}, {"<|nospeech|>", 2}, {"<|endoftext|>", 3}, {"\u2581", 4},
         {"<|pnc|>", 5},               {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
-        {"<|verbatim|>", 10},         {"<|en|>", 11},      {"<|de|>", 12},
+        {"<|verbatim|>", 10},         {"<|en|>", 11},      {"<|de|>", 12},        {"<|it|>", 13},
     };
     dec.vocab.is_special.assign(24, 0);
-    for (int id : {1, 2, 3, 5, 7, 8, 9, 10, 11, 12})
+    for (int id : {1, 2, 3, 5, 7, 8, 9, 10, 11, 12, 13})
         dec.vocab.is_special[size_t(id)] = 1;
     dec.vocab.decoded_bytes.assign(24, "x");
-    dec.vocab.decoded_bytes[13] = " hi";
+    dec.vocab.decoded_bytes[14] = " hi";
 
     const auto make_sin_m8 = [](size_t rows, size_t cols, float scale, float phase) {
         std::vector<float> buf(rows * cols);
@@ -4851,13 +4851,15 @@ void test_soft_language_prior_and_cache_invalidation() {
     };
 
     dec.lm_head = make_sin_m8(24, 64, 0.02f, 0.3f);
-    dec.special_embeds.ids = {0, 1, 3, 4, 5, 7, 8, 9, 10, 11, 12};
+    dec.special_embeds.ids = {0, 1, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13};
     dec.special_embeds.vecs.assign(dec.special_embeds.ids.size() * 64, 0.f);
     for (size_t i = 0; i < 64; ++i) {
-        // Distinct norms: ||unklang|| << ||en||, ||de||, and orthogonal directions so ordering changes position-5.
+        // Distinct norms: ||unklang|| << ||en||, ||de||, ||it||, and orthogonal directions so ordering and
+        // contrastive inactive repulsion both reshape position-5 while preserving ||unklang||.
         dec.special_embeds.vecs[6 * 64 + i] = (i == 0) ? 0.027f : 0.0f;  // <|unklang|> (id 8)
         dec.special_embeds.vecs[9 * 64 + i] = (i == 1) ? 0.085f : 0.0f;  // <|en|> (id 11)
         dec.special_embeds.vecs[10 * 64 + i] = (i == 2) ? 0.085f : 0.0f; // <|de|> (id 12)
+        dec.special_embeds.vecs[11 * 64 + i] = (i == 3) ? 0.085f : 0.0f; // <|it|> (id 13, inactive)
     }
     dec.final_norm.assign(64, 1.0f);
     dec.rope_inv_freq.resize(16);
@@ -4911,6 +4913,16 @@ void test_soft_language_prior_and_cache_invalidation() {
     }
     check(max_diff_auto_de > 1e-4f, "soft active-language prior modifies prompt position-5 hidden state");
     check(max_diff_order > 1e-4f, "primary language order (de,en vs en,de) changes prompt position-5 hidden state");
+    // Contrastive repulsion pushes inactive <|it|> (axis 3) negative while preserving exact ||unklang|| norm.
+    double pos5_norm_sq = 0.0;
+    for (size_t j = 0; j < 64; ++j)
+        pos5_norm_sq += double(sc_de_en.pos5_embed[j]) * double(sc_de_en.pos5_embed[j]);
+    check(std::fabs(std::sqrt(pos5_norm_sq) - 0.027) < 1e-5,
+          "contrastive soft language prior preserves <|unklang|> L2 norm");
+    check(sc_de_en.pos5_embed[3] < -1e-4f,
+          "contrastive soft language prior repels inactive <|it|> embedding axis");
+    check(sc_de_en.pos5_embed[2] > sc_de_en.pos5_embed[1],
+          "contrastive soft language prior gives primary <|de|> higher weight than secondary <|en|>");
 
     // 2. L0 prompt cache invalidates when switching "de,en" -> "en,de" with 0-ULP parity vs fresh scratch.
     (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::detect, true, 1,
