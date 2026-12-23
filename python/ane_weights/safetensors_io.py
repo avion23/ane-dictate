@@ -8,6 +8,7 @@ import math
 import os
 import shutil
 import struct
+import tempfile
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -272,14 +273,31 @@ def save_safetensors_numpy(
     """Saves NumPy tensors to a safetensors file and returns its deterministic SHA-256 hex digest."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    contiguous = {
-        k: v if v.flags["C_CONTIGUOUS"] else np.ascontiguousarray(v)
-        for k, v in tensors.items()
-    }
-    save_file(contiguous, str(out_path), metadata=metadata)
-    if metadata and len(metadata) > 1:
-        _canonicalize_safetensors_header_in_place(out_path)
-    os.chmod(out_path, 0o644)
+    contiguous: dict[str, np.ndarray] = {}
+    for k, v in tensors.items():
+        if np.issubdtype(v.dtype, np.floating) and not bool(np.isfinite(v).all()):
+            raise ValueError(f"Refusing to save non-finite tensor {k!r} to {out_path}")
+        contiguous[k] = v if v.flags["C_CONTIGUOUS"] else np.ascontiguousarray(v)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+        save_file(contiguous, str(tmp_path), metadata=metadata)
+        if metadata and len(metadata) > 1:
+            _canonicalize_safetensors_header_in_place(tmp_path)
+        with open(tmp_path, "r+b") as fh:
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
     return sha256_file(out_path)
 
 

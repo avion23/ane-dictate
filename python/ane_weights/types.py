@@ -120,6 +120,7 @@ class Command(StrEnum):
     EVAL = "eval"
     BENCH = "bench"
     TTS_CORPUS = "tts-corpus"
+    WEIGHT_GUARD = "weight-guard"
 
 
 class EvalCommand(StrEnum):

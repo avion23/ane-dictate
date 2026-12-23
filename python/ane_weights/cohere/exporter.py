@@ -118,6 +118,7 @@ from ane_weights.safetensors_io import (
     open_lazy_safetensors_f32,
     resolve_stock_safetensors_path,
 )
+from ane_weights.weight_guard_cli import run_canonical_weight_guard_gate
 
 BUCKETS: tuple[int, ...] = (32, 64, 112)
 
@@ -956,6 +957,7 @@ def export_cohere_bundle(
     report["jetsam_budget"] = validate_bundle_jetsam_budget(
         cfg, precision=precision, cpu_head_bytes=cpu_head_bytes, stage_bytes_by_bucket=stage_bytes_by_bucket
     )
+    report["canonical_weight_guard"] = run_canonical_weight_guard_gate(out_dir, ane_fp16=True, emit_receipt=True)
     (out_dir / "plan_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     write_cohere_bundle_manifest(out_dir, precision=precision)
     if verify_manifest_sha256:

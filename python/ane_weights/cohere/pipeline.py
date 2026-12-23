@@ -73,6 +73,7 @@ from ane_weights.safetensors_io import (
     resolve_stock_safetensors_path,
     sha256_file,
 )
+from ane_weights.weight_guard_cli import run_canonical_weight_guard_gate
 
 _STANDALONE_MAX_WER_PCT = 15.0
 _DEFAULT_EVAL_TIMEOUT_S = 1800.0
@@ -970,6 +971,9 @@ def run_cohere_pipeline(
             precision=precision,
             allow_missing_fp8_scales=allow_missing_fp8_scales,
             verify_sha256=True,
+        )
+        report["canonical_weight_guard"] = run_canonical_weight_guard_gate(
+            staging_bundle, ane_fp16=True, emit_receipt=True
         )
         rss.mark("bundle_verified")
         fsm.dispatch(CoherePipelineEvent.EXPORT_OK)

@@ -3040,6 +3040,7 @@ _FOUNDATION_PY_MODULES: frozenset[str] = frozenset(
         "ane_weights.statistics",
         "ane_weights.safetensors_io",
         "ane_weights.mil_audit",
+        "ane_weights.weight_guard_cli",
         "ane_weights.vocab_learn",
         "ane_weights.latency",
     }
@@ -3213,6 +3214,64 @@ def test_intra_asr_cohere_sublayer_framework_isolation() -> None:
             rel = path.relative_to(SRC_ROOT).as_posix()
             violations.extend(_find_intra_asr_sublayer_violations(_CACHE.raw(path), rel))
     assert not violations, "\n".join(violations)
+
+
+def _ast_called_function_names(fn: ast.FunctionDef) -> set[str]:
+    names: set[str] = set()
+    for sub in ast.walk(fn):
+        if isinstance(sub, ast.Call):
+            if isinstance(sub.func, ast.Name):
+                names.add(sub.func.id)
+            elif isinstance(sub.func, ast.Attribute):
+                names.add(sub.func.attr)
+    return names
+
+
+def test_mandatory_in_repo_weight_guard_and_export_ast_gates() -> None:
+    """Enforces 100% self-contained in-repo weight_guard_cli + unconditional export/pipeline promotion gates."""
+    wg_path = PYTHON_ROOT / "ane_weights" / "weight_guard_cli.py"
+    wg_src = _CACHE.raw(wg_path)
+    assert ".local/bin" not in wg_src and ".config/opencode" not in wg_src, (
+        "weight_guard_cli.py must be 100% self-contained in-repo without external ~/.local/bin or ~/.config shims"
+    )
+    wg_tree = ast.parse(wg_src, filename=str(wg_path))
+    for node in ast.walk(wg_tree):
+        if isinstance(node, ast.Import) and any(a.name in ("subprocess", "shutil") for a in node.names):
+            raise AssertionError("weight_guard_cli.py must not shell out to external weight-guard binaries")
+        if isinstance(node, ast.ImportFrom) and node.module in ("subprocess", "shutil"):
+            raise AssertionError("weight_guard_cli.py must not shell out to external weight-guard binaries")
+
+    wg_funcs = {n.name: n for n in wg_tree.body if isinstance(n, ast.FunctionDef)}
+    for req_fn in (
+        "weight_heal_step",
+        "audit_weight_artifact",
+        "heal_weight_artifact",
+        "emit_weight_guard_receipt",
+        "verify_weight_guard_receipt",
+        "run_canonical_weight_guard_gate",
+        "run_weight_guard_self_check",
+    ):
+        assert req_fn in wg_funcs, f"weight_guard_cli.py missing mandatory function {req_fn}()"
+
+    for mod_rel, fn_name in (
+        ("python/ane_weights/cohere/exporter.py", "export_cohere_bundle"),
+        ("python/ane_weights/cohere/pipeline.py", "run_cohere_pipeline"),
+        ("python/ane_weights/cohere/cpu_head_export.py", "export_cpu_head_and_vocab"),
+    ):
+        mod_path = REPO_ROOT / mod_rel
+        mod_tree = ast.parse(_CACHE.raw(mod_path), filename=str(mod_path))
+        mod_funcs = {n.name: n for n in mod_tree.body if isinstance(n, ast.FunctionDef)}
+        assert fn_name in mod_funcs, f"{mod_rel} missing {fn_name}()"
+        called = _ast_called_function_names(mod_funcs[fn_name])
+        assert "run_canonical_weight_guard_gate" in called, (
+            f"{mod_rel}:{fn_name}() bypassed mandatory run_canonical_weight_guard_gate()"
+        )
+
+    if str(PYTHON_ROOT) not in sys.path:
+        sys.path.insert(0, str(PYTHON_ROOT))
+    from ane_weights.weight_guard_cli import run_weight_guard_self_check
+
+    assert run_weight_guard_self_check()["status"] == "ok"
 
 
 def _discover_module_tests() -> list[object]:

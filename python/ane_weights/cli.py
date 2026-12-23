@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from types import ModuleType
 
-from ane_weights import corpus_audit, latency, tts_corpus, vocab_learn
+from ane_weights import corpus_audit, latency, tts_corpus, vocab_learn, weight_guard_cli
 from ane_weights.cohere import pipeline as cohere_pipeline
 from ane_weights.cohere import trace_cli as cohere_trace_cli
 from ane_weights.eval import closed_loop, compare, corpus, health_gates, multilingual, quality
@@ -62,6 +62,9 @@ def build_parser() -> argparse.ArgumentParser:
         Command.BENCH.value, help="End-to-end daemon latency benchmark with an optional regression gate."
     )
     latency.add_bench_arguments(p_bench)
+    weight_guard_cli.add_weight_guard_arguments(
+        sub.add_parser(Command.WEIGHT_GUARD.value, help=weight_guard_cli.CLI_DESCRIPTION)
+    )
     return parser
 
 
@@ -97,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
                     return compare.run_compare_args(args)
         case Command.BENCH:
             return latency.run_bench_args(args)
+        case Command.WEIGHT_GUARD:
+            return weight_guard_cli.run_weight_guard_args(args)
 
 
 if __name__ == "__main__":

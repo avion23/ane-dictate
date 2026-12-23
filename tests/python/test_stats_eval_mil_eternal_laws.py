@@ -915,3 +915,30 @@ def test_asr_weight_and_stat_gates_reject_nonfinite_dead_zero_collinear_and_nega
         ("sticky_inf_events", -1),
     ):
         assert hg_mod.evaluate_gate_metrics(**{**base_kw, field: bad_v})["passed"] is False
+
+
+def test_canonical_weight_guard_cli_and_cohere_bundle_receipt(tmp_path: Path) -> None:
+    from ane_weights.cli import main as ane_cli_main
+    from ane_weights.weight_guard_cli import (
+        run_canonical_weight_guard_gate,
+        run_weight_guard_self_check,
+        verify_weight_guard_receipt,
+    )
+
+    assert run_weight_guard_self_check()["status"] == "ok"
+
+    pt = _load_pipeline_test_module()
+    bundle = pt._make_synthetic_cohere_bundle(tmp_path / "wg_bundle", precision="q4", buckets=(16,))
+    rcpt = tmp_path / "bundle_receipt.json"
+    rep = run_canonical_weight_guard_gate(bundle, ane_fp16=True, receipt_path=rcpt)
+    assert rep["passed"] is True
+    assert rcpt.is_file()
+    assert ane_cli_main(["weight-guard", "verify-receipt", str(rcpt)]) == 0
+
+    # Mutating 1 byte of CoreML MILBlob weights/weight.bin invalidates the bundle Merkle receipt immediately.
+    blob_path = bundle / "encoder_t16.mlmodelc" / "weights" / "weight.bin"
+    blob_mut = bytearray(blob_path.read_bytes())
+    blob_mut[-1] ^= 0x01
+    blob_path.write_bytes(bytes(blob_mut))
+    assert verify_weight_guard_receipt(rcpt)["valid"] is False
+    assert ane_cli_main(["weight-guard", "verify-receipt", str(rcpt)]) == 1

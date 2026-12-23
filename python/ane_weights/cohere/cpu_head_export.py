@@ -43,6 +43,7 @@ from ane_weights.safetensors_io import (
     read_safetensors_header,
     sha256_file,
 )
+from ane_weights.weight_guard_cli import run_canonical_weight_guard_gate
 
 
 def export_cpu_head_and_vocab(
@@ -190,12 +191,28 @@ def export_cpu_head_and_vocab(
             head_meta[SOURCE_SHA_META_KEY] = str(effective_meta[SOURCE_SHA_META_KEY])
         if STAGE_META_KEY in effective_meta:
             head_meta[STAGE_META_KEY] = str(effective_meta[STAGE_META_KEY])
-    save_file(
-        cpu_tensors,
-        str(head_path),
-        metadata=head_meta,
-    )
-    os.chmod(head_path, 0o644)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp_head: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=out_dir,
+            prefix=".cpu_head.",
+            suffix=".safetensors",
+            delete=False,
+        ) as handle:
+            tmp_head = Path(handle.name)
+        save_file(
+            cpu_tensors,
+            str(tmp_head),
+            metadata=head_meta,
+        )
+        run_canonical_weight_guard_gate(tmp_head, ane_fp16=True, emit_receipt=False)
+        os.chmod(tmp_head, 0o644)
+        os.replace(tmp_head, head_path)
+    except BaseException:
+        if tmp_head is not None and tmp_head.exists():
+            tmp_head.unlink(missing_ok=True)
+        raise
 
     vocab_payload = {
         "model_type": "cohere_asr_v2",
