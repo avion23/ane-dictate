@@ -2209,6 +2209,21 @@ int main() {
                   DICTATE_PREWARM_ERR_MISSING &&
                   std::strstr(pre_err, "uncompiled .mlpackage") != nullptr,
               "dictate_prewarm_e5 reports uncompiled .mlpackage cleanly with DICTATE_PREWARM_ERR_MISSING");
+        pre_ms = -1.0;
+        pre_err[0] = '\0';
+        check(dictate_prewarm_stage_e5(nullptr, 3u, &pre_ms, pre_err, sizeof(pre_err)) ==
+                  DICTATE_PREWARM_ERR_INVALID &&
+                  pre_ms == 0.0 && std::strlen(pre_err) > 0,
+              "dictate_prewarm_stage_e5 rejects null/empty stage path with DICTATE_PREWARM_ERR_INVALID");
+        pre_err[0] = '\0';
+        check(dictate_prewarm_stage_e5((bad_dir / "encoder_s0_t112.mlpackage").c_str(), 3u, &pre_ms, pre_err,
+                                       sizeof(pre_err)) == DICTATE_PREWARM_ERR_MISSING &&
+                  std::strstr(pre_err, "uncompiled .mlpackage") != nullptr,
+              "dictate_prewarm_stage_e5 rejects uncompiled .mlpackage with DICTATE_PREWARM_ERR_MISSING");
+        pre_err[0] = '\0';
+        check(dictate_prewarm_stage_e5((bad_dir / "encoder_s0_t112.mlmodelc").c_str(), 3u, &pre_ms, pre_err,
+                                       sizeof(pre_err)) == DICTATE_PREWARM_ERR_MISSING,
+              "dictate_prewarm_stage_e5 reports missing stage directory with DICTATE_PREWARM_ERR_MISSING");
         fs::remove_all(bad_dir, pre_ec);
     }
     // 0-ULP bit-for-bit parity proof for dictate_hpf_process_block & dictate_hpf_process_pcm16le_block

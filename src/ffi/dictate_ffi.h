@@ -237,6 +237,12 @@ typedef enum dictate_prewarm_status_c {
 dictate_prewarm_status_c dictate_prewarm_e5(const char *directory, dictate_precision_c precision,
                                             double *out_prewarm_ms, char *err_buf, size_t err_cap);
 
+/* Pre-compiles and vaults a single final-URL .mlmodelc stage directory during pipelined download. When
+ * expected_total_stages > 0 and all expected sibling stages in the parent directory are compiled and coherent,
+ * stamps e5vault warm so post-download loadModel enters parallel_warm directly. */
+dictate_prewarm_status_c dictate_prewarm_stage_e5(const char *stage_mlmodelc_path, size_t expected_total_stages,
+                                                  double *out_prewarm_ms, char *err_buf, size_t err_cap);
+
 /* Sanitizes CoreML E5BundleCache and mirrors all live ANE descriptors + model.milhash indices into iOS e5vault. */
 void dictate_sync_e5_cache_vault(void);
 

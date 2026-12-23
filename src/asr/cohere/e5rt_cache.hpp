@@ -151,6 +151,21 @@ bool has_complete_e5_sub_bundle(const std::filesystem::path &sub_bundle);
 std::string read_trimmed_milhash_target(const std::filesystem::path &milhash_file);
 
 constexpr uint64_t kIosParallelWarmMinAvailBytes = 1024ULL << 20;
+inline constexpr double kSingleStageColdCompileThresholdMs = 1500.0;
+
+// Under parallel_warm dispatch_apply_f(K), all K stages start t0 concurrently at t=0 while aned binds them
+// sequentially, so the K-th warm stage's queued wall time is ~K * single_stage_warm_ms (~1.35-1.85 s for K=3).
+// Scaling the warm classification ceiling by K prevents false-positive cold vault snapshots (+1.24 s stall).
+constexpr double parallel_stage_cold_threshold_ms(size_t stage_count, bool known_warm_cache) noexcept {
+    return (known_warm_cache && stage_count > 1)
+               ? (kSingleStageColdCompileThresholdMs * static_cast<double>(stage_count))
+               : kSingleStageColdCompileThresholdMs;
+}
+
+static_assert(parallel_stage_cold_threshold_ms(3, true) == 4500.0);
+static_assert(parallel_stage_cold_threshold_ms(3, false) == 1500.0);
+static_assert(parallel_stage_cold_threshold_ms(1, true) == 1500.0);
+static_assert(parallel_stage_cold_threshold_ms(0, true) == 1500.0);
 
 // Parallel multi-stage ANE loading is only safe on iOS when BOTH the E5 cache has enough coherent bundles
 // AND a matching warm stamp exists for the exact stage fingerprint being loaded (preventing concurrent cold

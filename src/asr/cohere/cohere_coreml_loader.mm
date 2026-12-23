@@ -396,7 +396,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
               &failed,
               &did_cold_compile,
               k_cnt,
-              kColdCompileThresholdMs,
+              e5rt::parallel_stage_cold_threshold_ms(k_cnt, e5_warm),
               function_name,
               progress};
 
@@ -500,13 +500,20 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
             }
             if (!chain.any_attn_mask)
                 chain.in_attn = {};
-            const bool par_compiled_cold = did_cold_compile.load(std::memory_order_relaxed);
+            bool par_compiled_cold = did_cold_compile.load(std::memory_order_relaxed);
 #if TARGET_OS_IPHONE
-            if (par_compiled_cold || !had_stamp)
-                needs_vault_snapshot = true;
 #if !TARGET_OS_SIMULATOR
             const size_t after_par_e5 =
                 (par_compiled_cold || !had_stamp) ? count_compiled_e5_bundles(local_env.os_ver) : e5_counts.e5_bundles;
+            if (had_stamp && after_par_e5 <= e5_counts.e5_bundles)
+                par_compiled_cold = false;
+            if (par_compiled_cold || !had_stamp)
+                needs_vault_snapshot = true;
+#else
+            if (par_compiled_cold || !had_stamp)
+                needs_vault_snapshot = true;
+#endif
+#if !TARGET_OS_SIMULATOR
             const uint64_t after_par_fp = darwin_phys_footprint_bytes();
             const bool par_fp_jump =
                 (before_par_fp > 0 && after_par_fp > before_par_fp + e5rt::kCpuFallbackFootprintDeltaBytes);
@@ -1061,7 +1068,9 @@ OverlappedLoadResult load_chains_overlapped(const CohereResolvedPaths &paths, in
     } else {
         std::array<std::exception_ptr, 2> errors{};
         dispatch_group_t group = dispatch_group_create();
-        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_queue_attr_t head_q_attr =
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        dispatch_queue_t queue = dispatch_queue_create("dev.anedictate.cohere-head-load", head_q_attr);
         AsyncCpuHeadLoadCtx head_ctx{group,
                                      queue,
                                      paths.weights_path.string(),
@@ -1436,6 +1445,79 @@ PrewarmResult prewarm_coreml_e5_cache(const std::string &model_dir, Precision pr
             prewarm_cohere_stages(paths.t112_stages, fn_large, paths.t112_stages.size(), /*reset_if_incomplete=*/true);
     }
     return PrewarmResult{ms_since(t0), yielded_early};
+}
+
+PrewarmResult prewarm_single_coreml_stage(const std::string &stage_mlmodelc_dir, size_t expected_total_stages) {
+    const auto t0 = Clock::now();
+    const fs::path stage_path(stage_mlmodelc_dir);
+    std::error_code ec;
+    if (stage_mlmodelc_dir.empty() || !fs::is_directory(stage_path, ec) ||
+        (!fs::is_regular_file(stage_path / "coremldata.bin", ec) &&
+         !fs::is_regular_file(stage_path / "model.mil", ec))) {
+        throw std::runtime_error("cohere-coreml: invalid compiled stage .mlmodelc directory: " + stage_mlmodelc_dir);
+    }
+    const std::string fname = stage_path.filename().string();
+    const bool is_multifunc =
+        (fname == "encoder.mlmodelc") ||
+        (starts_with(fname, "encoder_s") && ends_with(fname, ".mlmodelc") &&
+         fname.find("_t") == std::string::npos);
+    const char *const fn_large = is_multifunc ? "t112" : nullptr;
+
+    @autoreleasepool {
+#if TARGET_OS_IPHONE
+        const IosE5Env ios_env = make_ios_e5_env();
+        sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/false, ios_env.os_ver, ios_env.vault_root);
+        verify_cold_e5_storage_or_throw({stage_path}, /*cache_warm=*/false);
+#if !TARGET_OS_SIMULATOR
+        const size_t stage_before_e5 = count_compiled_e5_bundles(ios_env.os_ver);
+        const uint64_t stage_before_fp = darwin_phys_footprint_bytes();
+#endif
+#else
+        reap_dead_compiler_tmp_bundles(macos_app_e5_bundle_cache_root_dir(), macos_app_e5_bundle_cache_os_dir());
+#endif
+        MLModel *model = coreml::load_model(stage_path, kTag, fn_large);
+        (void)model;
+#if TARGET_OS_IPHONE
+        snapshot_e5_cache_to_vault(ios_env.os_ver, ios_env.vault_root);
+#if !TARGET_OS_SIMULATOR
+        const size_t stage_after_e5 = count_compiled_e5_bundles(ios_env.os_ver);
+        const uint64_t stage_loaded_fp = darwin_phys_footprint_bytes();
+        const bool fell_back =
+            e5rt::did_stage_fall_back_to_cpu(stage_before_e5, stage_after_e5, stage_before_fp, stage_loaded_fp);
+#endif
+#endif
+        model = nil;
+        malloc_zone_pressure_relief(nullptr, 0);
+#if TARGET_OS_IPHONE
+#if !TARGET_OS_SIMULATOR
+        if (fell_back) {
+            sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/false, ios_env.os_ver, ios_env.vault_root);
+            throw_ane_cpu_fallback_error();
+        }
+#endif
+        sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/false, ios_env.os_ver, ios_env.vault_root);
+        if (expected_total_stages > 0) {
+            const fs::path parent = stage_path.parent_path();
+            const std::vector<fs::path> stages =
+                is_multifunc ? find_multifunc_stage_dirs(parent) : find_stage_dirs(parent, bucket_large);
+            if (stages.size() == expected_total_stages) {
+                const e5rt::E5CacheCounts counts = count_e5_cache_entries(ios_env.os_ver);
+                if (e5rt::is_coherent_warm_cache(counts, expected_total_stages)) {
+                    const std::string stamp_fp = stage_cache_fingerprint_for_env(stages, ios_env, fn_large);
+                    const fs::path stamp_file = e5rt::warm_stamp_path(ios_env.vault_root, stamp_fp);
+                    if (!e5rt::has_warm_stamp(stamp_file, stamp_fp)) {
+                        e5rt::write_warm_stamp(stamp_file, stamp_fp);
+                    }
+                    snapshot_e5_cache_to_vault(ios_env.os_ver, ios_env.vault_root);
+                }
+            }
+        }
+#else
+        (void)expected_total_stages;
+#endif
+    }
+    malloc_zone_pressure_relief(nullptr, 0);
+    return PrewarmResult{ms_since(t0), false};
 }
 
 void sync_coreml_e5_cache_vault() {

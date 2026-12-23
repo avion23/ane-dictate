@@ -2,6 +2,7 @@
 
 #include "asr/bundle_manifest.hpp"
 #include "asr/cohere/cohere_cpu.hpp"
+#include "asr/cohere/e5rt_cache.hpp"
 #include "asr/cohere/e5rt_platform.hpp"
 #include "asr/coreml_runtime.hpp"
 
@@ -16,7 +17,7 @@
 namespace dictate::cohere::loader {
 
 inline constexpr const char *kTag = "cohere-coreml";
-inline constexpr double kColdCompileThresholdMs = 1500.0;
+inline constexpr double kColdCompileThresholdMs = e5rt::kSingleStageColdCompileThresholdMs;
 
 struct CohereResolvedPaths {
     std::vector<std::filesystem::path> t32_stages;

@@ -728,6 +728,44 @@ dictate_prewarm_status_c dictate_prewarm_e5(const char *directory, dictate_preci
                      }));
 }
 
+dictate_prewarm_status_c dictate_prewarm_stage_e5(const char *stage_mlmodelc_path, size_t expected_total_stages,
+                                                  double *out_prewarm_ms, char *err_buf, size_t err_cap) {
+    if (out_prewarm_ms)
+        *out_prewarm_ms = 0.0;
+    if (!stage_mlmodelc_path || !*stage_mlmodelc_path) {
+        write_str(err_buf, err_cap, "Stage .mlmodelc path is empty.");
+        return DICTATE_PREWARM_ERR_INVALID;
+    }
+    return static_cast<dictate_prewarm_status_c>(
+        ffi_try_code(err_buf, err_cap, DICTATE_PREWARM_ERR_FAILED,
+                     "Unknown C++ exception prewarming CoreML stage E5 cache.", [&] {
+                         namespace fs = std::filesystem;
+                         const fs::path sp(stage_mlmodelc_path);
+                         std::error_code ec;
+                         if (sp.extension() == ".mlpackage") {
+                             write_str(err_buf, err_cap,
+                                       "Found uncompiled .mlpackage; compile .mlmodelc on macOS before deploying "
+                                       "to iOS.");
+                             return int(DICTATE_PREWARM_ERR_MISSING);
+                         }
+                         if (!fs::is_directory(sp, ec) ||
+                             (!fs::is_regular_file(sp / "coremldata.bin", ec) &&
+                              !fs::is_regular_file(sp / "model.mil", ec))) {
+                             const std::string msg =
+                                 std::string("Missing compiled CoreML stage artifacts in ") + stage_mlmodelc_path;
+                             write_str(err_buf, err_cap, msg);
+                             return int(DICTATE_PREWARM_ERR_MISSING);
+                         }
+                         const PrewarmResult result =
+                             dictate::prewarm_single_coreml_stage(stage_mlmodelc_path, expected_total_stages);
+                         if (out_prewarm_ms)
+                             *out_prewarm_ms = result.elapsed_ms >= 0.0 ? result.elapsed_ms : 0.0;
+                         release_malloc_pages();
+                         return int(result.yielded_after_stage ? DICTATE_PREWARM_STAGE_YIELDED
+                                                               : DICTATE_PREWARM_WARM);
+                     }));
+}
+
 void dictate_sync_e5_cache_vault(void) {
     ffi_try_ignore([] { dictate::sync_coreml_e5_cache_vault(); });
 }

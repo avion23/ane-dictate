@@ -3186,6 +3186,12 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
               "e5rt: parallel cold load denied below 1 GiB headroom (low-RAM appex stays serial)");
         check(!e5rt::should_use_parallel_cold_load(1, 4096ULL << 20),
               "e5rt: parallel cold load denied for single stage");
+        check(e5rt::parallel_stage_cold_threshold_ms(3, true) == 4500.0 &&
+                  1708.3 < e5rt::parallel_stage_cold_threshold_ms(3, true),
+              "e5rt: 3-stage parallel_warm queued stage time (1708.3 ms) stays below warm threshold (4500 ms)");
+        check(e5rt::parallel_stage_cold_threshold_ms(3, false) == 1500.0 &&
+                  e5rt::parallel_stage_cold_threshold_ms(1, true) == 1500.0,
+              "e5rt: cold or single-stage threshold stays at 1500 ms");
 
         // Round E1: cold t112 skips cold t32, and cold cpu_head overlaps only with >= 512 MiB headroom.
         check(e5rt::should_load_ios_small_bucket_on_cold_start(true, true, dual_warm, 6),
