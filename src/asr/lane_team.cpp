@@ -86,22 +86,19 @@ void wait_user_kq(int kq) noexcept {
     }
 }
 
-// Three-stage lock-free adaptive wait: cntvct_el0 isb spin -> 32 thread yields -> seq_cst Dekker park.
+// Two-stage lock-free barrier wait: bounded <= 100 us hardware cntvct_el0/isb micro-pause -> seq_cst Dekker park.
+// Zero thread yields and zero software busy-spin retry loops.
 template <typename ReadyFn, typename AbortFn, typename ParkFn>
-uint64_t spin_yield_park(const std::atomic<uint64_t> &word, std::atomic<bool> &wait_flag, uint64_t cur,
-                         uint64_t spin_ticks, ReadyFn &&is_ready, AbortFn &&should_abort, ParkFn &&park_fn) noexcept {
+uint64_t wait_or_park(const std::atomic<uint64_t> &word, std::atomic<bool> &wait_flag, uint64_t cur,
+                      uint64_t spin_ticks, ReadyFn &&is_ready, AbortFn &&should_abort, ParkFn &&park_fn) noexcept {
     if (is_ready(cur))
         return cur;
     const uint64_t start = read_cntvct();
-    unsigned yields = 0;
     while (!is_ready(cur)) {
         if (should_abort(false))
             return cur;
         if (read_cntvct() - start < spin_ticks) {
             asm volatile("isb");
-        } else if (yields < 32u) {
-            ++yields;
-            std::this_thread::yield();
         } else {
             wait_flag.store(true, std::memory_order_seq_cst);
             cur = word.load(std::memory_order_seq_cst);
@@ -247,10 +244,8 @@ void LaneTeam::wake_worker(size_t lane_id) noexcept {
 void LaneTeam::park_worker(size_t lane_id, uint64_t expected) noexcept {
     if (use_wait_on_addr_) {
         if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
-            const int rc = os_sync_wait_on_address(static_cast<void *>(&worker_[lane_id].state), expected,
-                                                   sizeof(uint64_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
-            if (rc < 0 && errno == ENOMEM)
-                std::this_thread::yield();
+            (void)os_sync_wait_on_address(static_cast<void *>(&worker_[lane_id].state), expected,
+                                            sizeof(uint64_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
             return;
         }
     }
@@ -271,10 +266,8 @@ void LaneTeam::wake_done(size_t lane_id) noexcept {
 void LaneTeam::park_done(size_t lane_id, uint64_t expected) noexcept {
     if (use_wait_on_addr_) {
         if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
-            const int rc = os_sync_wait_on_address(static_cast<void *>(&done_[lane_id].gen), expected,
-                                                   sizeof(uint64_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
-            if (rc < 0 && errno == ENOMEM)
-                std::this_thread::yield();
+            (void)os_sync_wait_on_address(static_cast<void *>(&done_[lane_id].gen), expected,
+                                            sizeof(uint64_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
             return;
         }
     }
@@ -285,7 +278,7 @@ void LaneTeam::worker_loop(size_t lane_id) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     uint64_t seen_gen = 0;
     for (;;) {
-        uint64_t cur = spin_yield_park(
+        uint64_t cur = wait_or_park(
             worker_[lane_id].state, worker_[lane_id].parked, worker_[lane_id].state.load(std::memory_order_acquire),
             spin_ticks_, [seen_gen](uint64_t v) noexcept { return unpack_worker_gen(v) > seen_gen; },
             [this](bool seq_cst) noexcept {
@@ -354,7 +347,7 @@ void LaneTeam::dispatch_lanes(size_t active_lanes, void (*fn)(void *, size_t), v
             if (cur >= g)
                 continue;
         }
-        (void)spin_yield_park(
+        (void)wait_or_park(
             done_[id].gen, done_[id].waiting, cur, spin_ticks_, [g](uint64_t v) noexcept { return v >= g; },
             [](bool) noexcept { return false; },
             [this, id](uint64_t expected) noexcept { park_done(id, expected); });

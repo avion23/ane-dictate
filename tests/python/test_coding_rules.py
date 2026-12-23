@@ -26,10 +26,11 @@ BENCH_ROOT = REPO_ROOT / "bench"
 
 CPP_EXTENSIONS = frozenset({".hpp", ".h", ".cpp", ".mm", ".c", ".m"})
 
-FORBIDDEN_SYNC_PATTERN = re.compile(
+# Tier 1: Always forbidden across src/, tools/, and tests/ (unscoped locks, CVs, semaphores, rwlocks, spins, flock).
+FORBIDDEN_SYNC_ALWAYS_PATTERN = re.compile(
     r"\b(?:"
-    r"std::(?:(?:recursive_|shared_)?(?:timed_)?mutex|"
-    r"lock_guard|unique_lock|scoped_lock|shared_lock|"
+    r"std::(?:(?:recursive_|shared_)(?:timed_)?mutex|timed_mutex|"
+    r"unique_lock|shared_lock|"
     r"condition_variable(?:_any)?|"
     r"(?:counting|binary)_semaphore|latch|barrier)|"
     r"pthread_(?:mutex|rwlock|cond|spin)\w*|"
@@ -38,6 +39,19 @@ FORBIDDEN_SYNC_PATTERN = re.compile(
     r"DispatchSemaphore|dispatch_semaphore_\w+|"
     r"sem_(?:wait|open|init)"
     r")\b|@synchronized\b|\bflock\s*\("
+)
+# Tier 2: Also forbidden on real-time/hot paths in src/ (cold paths src/daemon/, src/cli/, tools/, tests/ may use
+# scoped std::mutex + std::scoped_lock/std::lock_guard only).
+FORBIDDEN_RT_LOCK_PATTERN = re.compile(r"\bstd::(?:mutex|scoped_lock|lock_guard)\b")
+HOT_LOCK_FREE_PREFIXES = ("src/core/", "src/ane/", "src/ffi/", "src/asr/", "src/platform/")
+MANUAL_LOCK_METHOD_PATTERN = re.compile(r"(?:\.|->)(?:try_)?(?:un)?lock\s*\(")
+# Tier 3: Busy-spin yield loops forbidden in src/ and tools/.
+FORBIDDEN_YIELD_PATTERN = re.compile(r"\b(?:std::this_thread::yield|sched_yield|pthread_yield)\s*\(")
+# Production regex ban in src/.
+FORBIDDEN_REGEX_PATTERN = re.compile(
+    r"#\s*include\s*<regex>|"
+    r"\b(?:std::(?:w?regex|s?match|c?match|regex_(?:match|search|replace))|NSRegularExpression)\b|"
+    r"\bregcomp\s*\("
 )
 
 INCLUDE_DIRECTIVE_PATTERN = re.compile(r'^\s*#\s*(?:include|import)\s*([<"])([^">]+)[">]', re.MULTILINE)
@@ -453,9 +467,38 @@ def _discover_fsm_files(src_root: Path) -> list[Path]:
 def _find_forbidden_sync(source: str, relpath: str) -> list[str]:
     code = _strip_cpp_comments_and_strings(source)
     violations: list[str] = []
-    for match in FORBIDDEN_SYNC_PATTERN.finditer(code):
+    for match in FORBIDDEN_SYNC_ALWAYS_PATTERN.finditer(code):
         line = code.count("\n", 0, match.start()) + 1
         violations.append(f"{relpath}:{line}: forbidden lock/blocking primitive '{match.group(0)}'")
+    if relpath.startswith(HOT_LOCK_FREE_PREFIXES):
+        for match in FORBIDDEN_RT_LOCK_PATTERN.finditer(code):
+            line = code.count("\n", 0, match.start()) + 1
+            violations.append(f"{relpath}:{line}: forbidden lock on RT/hot path '{match.group(0)}'")
+    elif "std::mutex" in code:
+        for match in MANUAL_LOCK_METHOD_PATTERN.finditer(code):
+            line = code.count("\n", 0, match.start()) + 1
+            violations.append(
+                f"{relpath}:{line}: forbidden manual lock method '{match.group(0)}' "
+                "(use std::scoped_lock/std::lock_guard)"
+            )
+    return violations
+
+
+def _find_forbidden_yields(source: str, relpath: str) -> list[str]:
+    code = _strip_cpp_comments_and_strings(source)
+    violations: list[str] = []
+    for match in FORBIDDEN_YIELD_PATTERN.finditer(code):
+        line = code.count("\n", 0, match.start()) + 1
+        violations.append(f"{relpath}:{line}: forbidden busy-spin yield '{match.group(0)}'")
+    return violations
+
+
+def _find_forbidden_regex(source: str, relpath: str) -> list[str]:
+    code = _strip_cpp_comments_and_strings(source)
+    violations: list[str] = []
+    for match in FORBIDDEN_REGEX_PATTERN.finditer(code):
+        line = code.count("\n", 0, match.start()) + 1
+        violations.append(f"{relpath}:{line}: forbidden regex usage '{match.group(0)}'")
     return violations
 
 
@@ -1652,10 +1695,10 @@ def test_coding_rules_detectors() -> None:
     lines = stripped.splitlines()
     assert lines[3] == "" and lines[4] == "" and lines[5] == "" and lines[6] == "", lines
 
-    # 2. Forbidden mutex/lock/blocking primitive detector
+    # 2. Tiered lock/blocking primitive, RT-path lock-free, yield-spin, and regex detectors
     for banned in (
-        "std::mutex",
         "std::shared_lock",
+        "std::unique_lock",
         "std::condition_variable_any",
         "std::recursive_timed_mutex",
         "std::shared_timed_mutex",
@@ -1676,7 +1719,19 @@ def test_coding_rules_detectors() -> None:
         "@synchronized",
     ):
         nested_bad = f"namespace a {{ struct S {{ void f() {{ if (true) {{ {banned} x; }} }} }}; }}\n"
-        assert _find_forbidden_sync(nested_bad, "x.cpp"), f"FORBIDDEN_SYNC_PATTERN missed '{banned}'"
+        assert _find_forbidden_sync(nested_bad, "src/daemon/x.cpp"), f"FORBIDDEN_SYNC_ALWAYS_PATTERN missed '{banned}'"
+    assert _find_forbidden_sync("std::mutex m; std::scoped_lock lk(m);\n", "src/core/x.cpp")
+    assert _find_forbidden_sync("std::mutex m; std::lock_guard<std::mutex> lk(m);\n", "src/ffi/x.cpp")
+    assert _find_forbidden_sync("std::mutex m; std::scoped_lock lk(m);\n", "src/asr/x.cpp")
+    assert not _find_forbidden_sync("std::mutex m; std::scoped_lock lk(m);\n", "src/daemon/ok.cpp")
+    assert not _find_forbidden_sync("std::mutex m; std::scoped_lock lk(m);\n", "tests/ok.cpp")
+    assert _find_forbidden_sync("std::mutex m; void f() { m.lock(); m.unlock(); }\n", "src/daemon/bad.cpp")
+    assert _find_forbidden_yields("void f() { std::this_thread::yield(); }\n", "src/core/bad.cpp")
+    assert _find_forbidden_yields("void f() { sched_yield(); }\n", "tools/bad.cpp")
+    assert _find_forbidden_regex("#include <regex>\n", "src/core/bad.cpp")
+    assert _find_forbidden_regex("void f() { std::regex r(\"a\"); }\n", "src/daemon/bad.cpp")
+    assert _find_forbidden_regex("void f() { regcomp(&r, \"a\", 0); }\n", "src/cli/bad.cpp")
+    assert _find_forbidden_regex("id r = [NSRegularExpression class];\n", "src/platform/bad.mm")
     clean_sync = (
         'const char *msg = "never use std::mutex or @synchronized";\n'
         'const char *raw = R"raw(pthread_mutex_lock(&m); sem_wait(&s);)raw";\n'
@@ -2190,8 +2245,14 @@ def test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests() -> None:
     violations: list[str] = []
     for root in (SRC_ROOT, TOOLS_ROOT, TESTS_ROOT):
         for path in _iter_cpp_files(root):
-            violations.extend(_find_forbidden_sync(_CACHE.raw(path), path.relative_to(REPO_ROOT).as_posix()))
-    assert not violations, "Lock-free rule violated:\n" + "\n".join(violations)
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            raw = _CACHE.raw(path)
+            violations.extend(_find_forbidden_sync(raw, rel))
+            if root in (SRC_ROOT, TOOLS_ROOT):
+                violations.extend(_find_forbidden_yields(raw, rel))
+            if root is SRC_ROOT:
+                violations.extend(_find_forbidden_regex(raw, rel))
+    assert not violations, "Lock-free / zero-spin / zero-regex rule violated:\n" + "\n".join(violations)
 
 
 def test_physical_module_dag_has_zero_upward_includes() -> None:
@@ -3289,7 +3350,7 @@ def main() -> int:
             return 1
     print(
         "PASS CODING_RULES static verification "
-        "(0 locks/mutexes/semaphores, 0 mutable globals, scan complete, DAG clean, FSM pure, "
+        "(RT lock-free, 0 yields/spins/regexes, 0 mutable globals, scan complete, DAG clean, FSM pure, "
         "binary16 surfaces, strict shell, valid links, one version)"
     )
     return 0

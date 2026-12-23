@@ -288,10 +288,10 @@ struct alignas(128) dictate_engine_c {
         }
     }
 
-    // Atomically seals kAcceptingBit (setting kCloseRequestedBit if open/closing) and performs a
-    // short yield-only check for any in-flight DICTATE_NONBLOCKING push_* producer to exit.
-    // Never sleeps, and never reports quiescent while kActiveProducerBit remains set.
-    QuiesceResult stop_and_quiesce_producers() noexcept {
+    // Atomically seals kAcceptingBit (setting kCloseRequestedBit if open/closing) and checks once
+    // whether any in-flight DICTATE_NONBLOCKING push_* producer is still active.
+    // Zero spinning, zero yielding, zero sleeping.
+    QuiesceResult stop_and_quiesce_producers() noexcept DICTATE_NONBLOCKING {
         uint64_t cur = ctrl.stream_state.load(std::memory_order_acquire);
         uint64_t prev = cur;
         for (;;) {
@@ -307,15 +307,8 @@ struct alignas(128) dictate_engine_c {
             }
         }
         const bool was_open = (prev & (kAcceptingBit | kCloseRequestedBit)) != 0u;
-        if ((prev & kActiveProducerBit) == 0u)
-            return QuiesceResult{was_open, true};
-        constexpr uint32_t kSpinYields = 64u;
-        for (uint32_t i = 0; i < kSpinYields; ++i) {
-            if ((ctrl.stream_state.load(std::memory_order_acquire) & kActiveProducerBit) == 0u)
-                return QuiesceResult{was_open, true};
-            std::this_thread::yield();
-        }
-        return QuiesceResult{was_open, false};
+        const bool quiescent = (ctrl.stream_state.load(std::memory_order_acquire) & kActiveProducerBit) == 0u;
+        return QuiesceResult{was_open, quiescent};
     }
 
     uint64_t advance_reset_state(uint64_t cursor) noexcept DICTATE_NONBLOCKING {
