@@ -27,6 +27,13 @@ check_cxx_compiler_flag("-Wcovered-switch-default" ANE_HAS_WCOVERED_SWITCH_DEFAU
 check_cxx_compiler_flag("-Wswitch-enum" ANE_HAS_WSWITCH_ENUM)
 check_cxx_compiler_flag("-Wglobal-constructors" ANE_HAS_WGLOBAL_CONSTRUCTORS)
 check_cxx_compiler_flag("-Wexit-time-destructors" ANE_HAS_WEXIT_TIME_DESTRUCTORS)
+check_cxx_compiler_flag("-Wundef" ANE_HAS_WUNDEF)
+check_cxx_compiler_flag("-Wvla" ANE_HAS_WVLA)
+check_cxx_compiler_flag("-Wimplicit-fallthrough" ANE_HAS_WIMPLICIT_FALLTHROUGH)
+check_cxx_compiler_flag("-Wformat=2" ANE_HAS_WFORMAT2)
+check_cxx_compiler_flag("-Wnon-virtual-dtor" ANE_HAS_WNON_VIRTUAL_DTOR)
+check_cxx_compiler_flag("-Woverloaded-virtual" ANE_HAS_WOVERLOADED_VIRTUAL)
+check_cxx_compiler_flag("-Wextra-semi" ANE_HAS_WEXTRA_SEMI)
 check_objcxx_compiler_flag("-Warc-repeated-use-of-weak" ANE_HAS_WARC_REPEATED_USE_OF_WEAK)
 check_objcxx_compiler_flag("-Wimplicit-retain-self" ANE_HAS_WIMPLICIT_RETAIN_SELF)
 set(realtime_effect_flags $<$<BOOL:${ANE_HAS_WFUNCTION_EFFECTS}>:-Wfunction-effects>)
@@ -40,8 +47,19 @@ set(objcxx_arc_flags
   $<$<AND:$<COMPILE_LANGUAGE:OBJCXX>,$<BOOL:${ANE_HAS_WARC_REPEATED_USE_OF_WEAK}>>:-Warc-repeated-use-of-weak>
   $<$<AND:$<COMPILE_LANGUAGE:OBJCXX>,$<BOOL:${ANE_HAS_WIMPLICIT_RETAIN_SELF}>>:-Wimplicit-retain-self>)
 set(fsm_switch_flags $<$<BOOL:${ANE_HAS_WSWITCH_ENUM}>:-Wswitch-enum>)
+set(extra_safety_flags
+  $<$<BOOL:${ANE_HAS_WUNDEF}>:-Wundef>
+  $<$<BOOL:${ANE_HAS_WVLA}>:-Wvla>
+  $<$<BOOL:${ANE_HAS_WIMPLICIT_FALLTHROUGH}>:-Wimplicit-fallthrough>
+  $<$<BOOL:${ANE_HAS_WFORMAT2}>:-Wformat=2>
+  $<$<BOOL:${ANE_HAS_WEXTRA_SEMI}>:-Wextra-semi>
+  $<$<AND:$<COMPILE_LANGUAGE:CXX,OBJCXX>,$<BOOL:${ANE_HAS_WNON_VIRTUAL_DTOR}>>:-Wnon-virtual-dtor>
+  $<$<AND:$<COMPILE_LANGUAGE:CXX,OBJCXX>,$<BOOL:${ANE_HAS_WOVERLOADED_VIRTUAL}>>:-Woverloaded-virtual>)
+set(compile_firewall_flags -include ${CMAKE_CURRENT_SOURCE_DIR}/src/core/compile_firewall.h)
 set(strict_flags
   -Wall -Wextra -Wpedantic -Wshadow -Werror
+  ${extra_safety_flags}
+  ${compile_firewall_flags}
   ${realtime_effect_flags}
   ${unreachable_code_flags}
   ${covered_switch_flags}
@@ -68,12 +86,14 @@ add_library(dictate_core STATIC
   src/core/voice_commands.cpp)
 target_include_directories(dictate_core PUBLIC src)
 target_compile_options(dictate_core PRIVATE ${strict_flags} ${fsm_switch_flags})
+target_compile_definitions(dictate_core PRIVATE DICTATE_PURE_CXX_TU=1 DICTATE_NO_APPLE_UMBRELLA_TU=1)
 
 # 1b. Desktop CLI/XDG configuration (not linked into dictate_ffi or iOS).
 add_library(dictate_config STATIC
   src/core/config.cpp)
 target_include_directories(dictate_config PUBLIC src)
 target_compile_options(dictate_config PRIVATE ${strict_flags} ${fsm_switch_flags})
+target_compile_definitions(dictate_config PRIVATE DICTATE_PURE_CXX_TU=1 DICTATE_NO_APPLE_UMBRELLA_TU=1)
 target_link_libraries(dictate_config PUBLIC dictate_core)
 
 # 2a. Portable ANE tensor & safetensors primitives (NEON FP16 conversions, 4x4 block transpose, SafetensorsFile).
@@ -83,6 +103,7 @@ add_library(dictate_ane_io STATIC
   src/ane/safetensors.cpp)
 target_include_directories(dictate_ane_io PUBLIC src)
 target_compile_options(dictate_ane_io PRIVATE ${strict_flags} ${fsm_switch_flags})
+target_compile_definitions(dictate_ane_io PRIVATE DICTATE_PURE_CXX_TU=1 DICTATE_NO_APPLE_UMBRELLA_TU=1)
 
 # 2b. Shared NEON SDOT INT8/Q4 linear-algebra kernels & interactive LaneTeam threadpool.
 add_library(dictate_int8 STATIC
@@ -91,13 +112,14 @@ add_library(dictate_int8 STATIC
   src/asr/lane_team.cpp)
 target_include_directories(dictate_int8 PUBLIC src)
 target_compile_options(dictate_int8 PRIVATE ${strict_flags} ${fsm_switch_flags})
-target_compile_definitions(dictate_int8 PRIVATE ACCELERATE_NEW_LAPACK)
+target_compile_definitions(dictate_int8 PRIVATE ACCELERATE_NEW_LAPACK DICTATE_PURE_CXX_TU=1)
 target_link_libraries(dictate_int8 PRIVATE "-framework Accelerate")
 
 # 3. ASR facade: canonical bundle manifest inspection, quiet-point chunking, and backend interface.
 add_library(dictate_asr STATIC src/asr/bundle_manifest.cpp src/asr/transcriber.cpp src/asr/long_audio.cpp)
 target_include_directories(dictate_asr PUBLIC src)
 target_compile_options(dictate_asr PRIVATE ${strict_flags} ${fsm_switch_flags})
+target_compile_definitions(dictate_asr PRIVATE DICTATE_PURE_CXX_TU=1 DICTATE_NO_APPLE_UMBRELLA_TU=1)
 target_link_libraries(dictate_asr PUBLIC dictate_core)
 
 # 3a. Cohere Transcribe 2.0 CoreML ANE backend (CoreML ANE encoder + CPU INT8/Q4 GQA/SwiGLU decoder, 0% GPU).
@@ -111,7 +133,7 @@ add_library(dictate_cohere_core STATIC
   src/asr/cohere/coverage.cpp)
 target_include_directories(dictate_cohere_core PUBLIC src)
 target_compile_options(dictate_cohere_core PRIVATE ${strict_flags} ${fsm_switch_flags})
-target_compile_definitions(dictate_cohere_core PRIVATE ACCELERATE_NEW_LAPACK)
+target_compile_definitions(dictate_cohere_core PRIVATE ACCELERATE_NEW_LAPACK DICTATE_PURE_CXX_TU=1)
 target_link_libraries(dictate_cohere_core PUBLIC dictate_core dictate_asr dictate_ane_io dictate_int8 PRIVATE "-framework Accelerate")
 
 add_library(dictate_cohere_coreml STATIC
@@ -132,6 +154,7 @@ add_library(dictate_ffi STATIC
   src/ffi/ffi_primitives.cpp)
 target_include_directories(dictate_ffi PUBLIC src)
 target_compile_options(dictate_ffi PRIVATE ${strict_flags} ${fsm_switch_flags})
+target_compile_definitions(dictate_ffi PRIVATE DICTATE_PURE_CXX_TU=1 DICTATE_NO_APPLE_UMBRELLA_TU=1)
 target_link_libraries(dictate_ffi PUBLIC dictate_core PRIVATE dictate_asr dictate_cohere_coreml)
 
 # 4. macOS platform adapters: CoreAudio recorder, CGEventTap hotkeys/typing, AppKit floating HUD. Zero ML deps.
@@ -233,6 +256,27 @@ target_link_libraries(eval-stream PRIVATE dictate_asr dictate_cohere_coreml)
 
 find_package(Python3 3.11 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  file(GLOB_RECURSE DICTATE_COMPILE_RULE_INPUTS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.mm"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tools/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/python/*.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/export/*.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/*.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/*.sh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_coding_rules.py")
+  set(DICTATE_RULES_STAMP "${CMAKE_BINARY_DIR}/CMakeFiles/dictate_coding_rules.stamp")
+  add_custom_command(
+    OUTPUT "${DICTATE_RULES_STAMP}"
+    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_coding_rules.py"
+    COMMAND "${CMAKE_COMMAND}" -E touch "${DICTATE_RULES_STAMP}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" "${CMAKE_CURRENT_SOURCE_DIR}/CODING_RULES.md" ${DICTATE_COMPILE_RULE_INPUTS}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    COMMENT "Enforcing compile-time architecture DAG, lock-free, and CODING_RULES invariants")
+  add_custom_target(dictate_compile_rules_gate DEPENDS "${DICTATE_RULES_STAMP}")
+  add_dependencies(dictate_core dictate_compile_rules_gate)
   add_test(NAME coding_rules
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_coding_rules.py)
   set_tests_properties(coding_rules PROPERTIES LABELS "unit" TIMEOUT 60)

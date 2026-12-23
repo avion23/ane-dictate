@@ -231,11 +231,11 @@ EvalResult run(Mode mode, Transcriber &t, const std::vector<float> &samples, Lan
     return r;
 }
 
-std::string json_number(std::optional<double> value, const char *format) {
+std::string json_number(std::optional<double> value, int decimals) {
     if (!value)
         return "null";
     char buf[32];
-    std::snprintf(buf, sizeof(buf), format, *value);
+    std::snprintf(buf, sizeof(buf), "%.*f", decimals, *value);
     return buf;
 }
 
@@ -271,11 +271,11 @@ void print_row(const std::string &wav, Mode mode, size_t n_samples, const EvalRe
     for (size_t i = 0; i < r.words.size(); ++i) {
         const char *sep = i ? "," : "";
         const auto &w = r.words[i];
-        confs += sep + json_number(w.confidence ? std::optional<double>(*w.confidence) : std::nullopt, "%.4f");
-        lags += sep + json_number(w.lag_ms, "%.1f");
-        commits += sep + json_number(w.commit_ms, "%.1f");
-        starts += sep + json_number(w.start_ms, "%.1f");
-        ends += sep + json_number(w.end_ms, "%.1f");
+        confs += sep + json_number(w.confidence ? std::optional<double>(*w.confidence) : std::nullopt, 4);
+        lags += sep + json_number(w.lag_ms, 1);
+        commits += sep + json_number(w.commit_ms, 1);
+        starts += sep + json_number(w.start_ms, 1);
+        ends += sep + json_number(w.end_ms, 1);
     }
     // The commit lag of the clip's last word: how long the end of an utterance waits for its last word.
     const auto last_lag = r.words.empty() ? std::nullopt : r.words.back().lag_ms;
@@ -287,8 +287,8 @@ void print_row(const std::string &wav, Mode mode, size_t n_samples, const EvalRe
                 "\"word_starts_ms\":%s],\"word_ends_ms\":%s],\"text\":%s}\n",
                 json_escape(wav).c_str(), mode_name(mode), audio_ms / 1000.0, r.eval_count, r.tick_count,
                 r.frontend_ms, r.encoder_ms, r.decoder_ms, r.total_ms, r.wall_ms, duty_pct,
-                json_number(lag.mean_ms, "%.1f").c_str(), json_number(lag.p90_ms, "%.1f").c_str(), confs.c_str(),
-                lags.c_str(), json_number(last_lag, "%.1f").c_str(), commits.c_str(), r.valid_frames, r.bucket_frames,
+                json_number(lag.mean_ms, 1).c_str(), json_number(lag.p90_ms, 1).c_str(), confs.c_str(),
+                lags.c_str(), json_number(last_lag, 1).c_str(), commits.c_str(), r.valid_frames, r.bucket_frames,
                 padding_waste_pct, r.beam_triggered, r.beam_changed, starts.c_str(), ends.c_str(),
                 json_escape(r.text).c_str());
 }

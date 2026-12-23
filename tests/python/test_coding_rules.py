@@ -2894,8 +2894,11 @@ def _find_audible_speaker_violations(source: str, relpath: str, *, kind: str) ->
     violations: list[str] = []
     if kind == "cpp":
         no_comments = _strip_cpp_comments(source)
+        lines = no_comments.splitlines()
         for m in _FORBIDDEN_CPP_SPEAKER_RE.finditer(no_comments):
             lineno = no_comments.count("\n", 0, m.start()) + 1
+            if re.match(r"^\s*#\s*pragma\s+(?:clang|GCC)\s+poison\b", lines[lineno - 1]):
+                continue
             violations.append(f"{relpath}:{lineno}: forbidden audible host speaker API/command {m.group(0)!r}")
         return violations
 
@@ -3231,6 +3234,49 @@ def main() -> int:
         "binary16 surfaces, strict shell, valid links, one version)"
     )
     return 0
+
+
+def test_compile_firewall_header_fails_clang_on_objc_and_poisoned_frameworks() -> None:
+    """Verify src/core/compile_firewall.h is force-included in CMake and fails Clang on violations."""
+    fw = REPO_ROOT / "src" / "core" / "compile_firewall.h"
+    assert fw.is_file(), "missing src/core/compile_firewall.h"
+    cmake_txt = _CACHE.raw(REPO_ROOT / "CMakeLists.txt")
+    assert "-include ${CMAKE_CURRENT_SOURCE_DIR}/src/core/compile_firewall.h" in cmake_txt
+    assert "add_dependencies(dictate_core dictate_compile_rules_gate)" in cmake_txt
+    clang = shutil.which("clang++") or "/usr/bin/clang++"
+    with tempfile.TemporaryDirectory(prefix="ane_fw_test_") as td:
+        ok_cpp = Path(td) / "ok.cpp"
+        ok_cpp.write_text("int ok_fn(int x) { return x + 1; }\n", encoding="utf-8")
+        res_ok = subprocess.run(
+            [
+                clang, "-std=c++17", "-Werror", "-DDICTATE_PURE_CXX_TU=1",
+                "-include", str(fw), "-fsyntax-only", str(ok_cpp),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_ok.returncode == 0, res_ok.stderr
+
+        bad_mm = Path(td) / "bad.mm"
+        bad_mm.write_text("int bad_objc() { return 0; }\n", encoding="utf-8")
+        res_objc = subprocess.run(
+            [clang, "-std=c++17", "-DDICTATE_PURE_CXX_TU=1", "-include", str(fw), "-fsyntax-only", str(bad_mm)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_objc.returncode != 0 and "Pure C++ portable target" in res_objc.stderr
+
+        bad_poison = Path(td) / "bad_poison.cpp"
+        bad_poison.write_text("void bad_call() { int MLModel = 0; (void)MLModel; }\n", encoding="utf-8")
+        res_poison = subprocess.run(
+            [clang, "-std=c++17", "-DDICTATE_PURE_CXX_TU=1", "-include", str(fw), "-fsyntax-only", str(bad_poison)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_poison.returncode != 0 and "poisoned" in res_poison.stderr
 
 
 if __name__ == "__main__":
