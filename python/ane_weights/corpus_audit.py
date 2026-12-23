@@ -595,30 +595,42 @@ def _file_sha256_hex(path: Path) -> str:
 
 
 def _iter_eval_manifest_paths(eval_dir: Path) -> list[Path]:
-    """Finds manifest.json / suite.json inside eval_dir or its immediate subdirectories."""
-    found: list[Path] = []
+    """Finds manifest/suite files inside eval_dir or its immediate subdirectories."""
+    names = ("manifest.json", "suite.json", "manifest.jsonl")
     if eval_dir.is_file():
         return [eval_dir]
     if not eval_dir.is_dir():
-        return found
-    for name in ("manifest.json", "suite.json"):
-        p = eval_dir / name
-        if p.is_file():
-            found.append(p)
+        return []
+    found = [eval_dir / name for name in names if (eval_dir / name).is_file()]
     if found:
         return found
     for child in sorted(eval_dir.iterdir()):
-        if not child.is_dir():
-            continue
-        for name in ("manifest.json", "suite.json"):
-            p = child / name
-            if p.is_file():
-                found.append(p)
+        if child.is_dir():
+            found.extend(child / name for name in names if (child / name).is_file())
     return found
 
 
+def _load_calib_manifest_records(manifest_path: Path) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for idx, row in enumerate(manifest_rows(manifest_path)):
+        wav_p = Path(row["wav"]) if row.get("wav") else None
+        if wav_p is not None and not wav_p.is_file():
+            raise FileNotFoundError(f"Calibration manifest entry {idx} missing WAV: {wav_p.name}")
+        sha = _file_sha256_hex(wav_p) if wav_p is not None else str(row.get("sha256", ""))
+        records.append(
+            {
+                "id": str(row.get("id", f"calib_{idx:02d}")),
+                "wav_name": wav_p.name if wav_p is not None else "",
+                "lang": str(row.get("lang", row.get("language", "detect")) or "detect").strip().lower(),
+                "text": str(row.get("text", row.get("ref", ""))),
+                "sha256": sha,
+            }
+        )
+    return records
+
+
 def audit_calibration_against_eval(
-    calib_source: Path,
+    calib_source: Path | Sequence[Path],
     eval_dirs: Sequence[Path] = (),
     *,
     check_builtin_eval: bool = True,
@@ -631,57 +643,47 @@ def audit_calibration_against_eval(
 
     Returns portable basenames/IDs only (zero absolute user-home paths).
     """
-    src = Path(calib_source).expanduser().resolve()
     calib_records: list[dict[str, Any]] = []
-    if src.is_file() and src.suffix.lower() in (".json", ".jsonl"):
-        for idx, row in enumerate(manifest_rows(src)):
-            wav_p = Path(row["wav"]) if row.get("wav") else None
-            if wav_p is not None and not wav_p.is_file():
-                raise FileNotFoundError(f"Calibration manifest entry {idx} missing WAV: {wav_p.name}")
-            sha = _file_sha256_hex(wav_p) if wav_p is not None else str(row.get("sha256", ""))
+    if isinstance(calib_source, (list, tuple)):
+        for idx, raw_wav in enumerate(calib_source):
+            wav_p = Path(raw_wav).expanduser().resolve()
+            if not wav_p.is_file():
+                raise FileNotFoundError(f"Calibration clip {idx} missing WAV: {wav_p.name}")
             calib_records.append(
                 {
-                    "id": str(row.get("id", f"calib_{idx:02d}")),
-                    "wav_name": wav_p.name if wav_p is not None else "",
-                    "lang": str(row.get("lang", "detect") or "detect").strip().lower(),
-                    "text": str(row.get("text", row.get("ref", ""))),
-                    "sha256": sha,
+                    "id": f"calib_{idx:02d}_{wav_p.stem}",
+                    "wav_name": wav_p.name,
+                    "lang": "detect",
+                    "text": "",
+                    "sha256": _file_sha256_hex(wav_p),
                 }
             )
-    elif src.is_dir():
-        manifest_p = src / "manifest.json"
-        if manifest_p.is_file():
-            for idx, row in enumerate(manifest_rows(manifest_p)):
-                wav_p = Path(row["wav"]) if row.get("wav") else None
-                if wav_p is not None and not wav_p.is_file():
-                    raise FileNotFoundError(f"Calibration manifest entry {idx} missing WAV: {wav_p.name}")
-                sha = _file_sha256_hex(wav_p) if wav_p is not None else str(row.get("sha256", ""))
-                calib_records.append(
-                    {
-                        "id": str(row.get("id", f"calib_{idx:02d}")),
-                        "wav_name": wav_p.name if wav_p is not None else "",
-                        "lang": str(row.get("lang", "detect") or "detect").strip().lower(),
-                        "text": str(row.get("text", row.get("ref", ""))),
-                        "sha256": sha,
-                    }
-                )
-        else:
-            wavs = sorted(p for p in src.iterdir() if p.is_file() and p.suffix.lower() == ".wav")
-            for wav_p in wavs:
-                calib_records.append(
-                    {
-                        "id": wav_p.stem,
-                        "wav_name": wav_p.name,
-                        "lang": "detect",
-                        "text": "",
-                        "sha256": _file_sha256_hex(wav_p),
-                    }
-                )
     else:
-        raise FileNotFoundError(f"Calibration source not found: {src.name}")
+        src = Path(calib_source).expanduser().resolve()
+        if src.is_file() and src.suffix.lower() in (".json", ".jsonl"):
+            calib_records = _load_calib_manifest_records(src)
+        elif src.is_dir():
+            manifest_p = src / "manifest.json"
+            if manifest_p.is_file():
+                calib_records = _load_calib_manifest_records(manifest_p)
+            else:
+                wavs = sorted(p for p in src.iterdir() if p.is_file() and p.suffix.lower() == ".wav")
+                for wav_p in wavs:
+                    calib_records.append(
+                        {
+                            "id": wav_p.stem,
+                            "wav_name": wav_p.name,
+                            "lang": "detect",
+                            "text": "",
+                            "sha256": _file_sha256_hex(wav_p),
+                        }
+                    )
+        else:
+            raise FileNotFoundError(f"Calibration source not found: {src.name}")
 
     eval_hashes: dict[str, list[dict[str, str]]] = {}
     eval_transcripts: dict[str, list[dict[str, str]]] = {}
+    checked_eval_dirs: list[str] = []
 
     if check_builtin_eval:
         _, builtin_eval = collect_builtin_splits()
@@ -697,7 +699,10 @@ def audit_calibration_against_eval(
 
     for eval_dir_raw in eval_dirs:
         eval_dir = Path(eval_dir_raw).expanduser().resolve()
-        for mp in _iter_eval_manifest_paths(eval_dir):
+        manifests = _iter_eval_manifest_paths(eval_dir)
+        if manifests:
+            checked_eval_dirs.append(eval_dir.name)
+        for mp in manifests:
             split_label = mp.parent.name
             for idx, row in enumerate(manifest_rows(mp)):
                 eid = str(row.get("id", f"{split_label}_{idx:04d}"))
@@ -759,6 +764,7 @@ def audit_calibration_against_eval(
         "calib_clip_count": len(calib_records),
         "calib_languages": sorted(lang_set),
         "calib_clip_hashes": sorted(set(clip_hashes)),
+        "wav_sha256_eval_dirs_checked": checked_eval_dirs,
         "wav_sha256_overlaps": wav_overlaps,
         "transcript_overlaps": transcript_overlaps,
     }

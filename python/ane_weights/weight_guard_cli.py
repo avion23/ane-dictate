@@ -52,6 +52,8 @@ _UNREPAIRABLE_CODES: frozenset[str] = frozenset(
         "forbidden_int8_neg128",
         "forbidden_int4_neg8",
         "zero_scale_nonzero_quant",
+        "quant_underflow_collapse",
+        "rank1_spectral_collapse",
         "ane_fp16_mac_overflow",
         "untrained_uniform_weights",
         "collinear_rows_unrepairable",
@@ -277,6 +279,43 @@ def _excess_kurtosis_f64(flat: np.ndarray) -> float:
     return float(np.mean(centered**4) / (var * var) - 3.0)
 
 
+def _fast_stable_rank_f64(mat: np.ndarray, *, n_iters: int = 12) -> float:
+    """Deterministic O(m*n) power-iteration stable rank ||W||_F^2 / ||W||_2^2 in float64."""
+    w = np.asarray(mat, dtype=np.float64)
+    frob2 = float(np.sum(w * w))
+    if frob2 <= 1e-30:
+        return 0.0
+    cols = int(w.shape[1])
+    v = np.ones(cols, dtype=np.float64) + np.arange(cols, dtype=np.float64) * 1e-3
+    v /= float(np.linalg.norm(v))
+    for _ in range(n_iters):
+        u = w @ v
+        nu = float(np.linalg.norm(u))
+        if nu <= 1e-30:
+            return 0.0
+        u /= nu
+        v = w.T @ u
+        nv = float(np.linalg.norm(v))
+        if nv <= 1e-30:
+            return 0.0
+        v /= nv
+    smax = float(np.linalg.norm(w @ v))
+    return frob2 / max(smax * smax, 1e-30)
+
+
+def _quant_zero_frac_and_entropy_bits(codes_flat: np.ndarray, *, zero_code: int, n_bins: int) -> tuple[float, float]:
+    """Computes (zero_fraction, shannon_entropy_bits) for discrete integer codes in [0, n_bins)."""
+    total = int(codes_flat.size)
+    if total == 0:
+        return 0.0, 0.0
+    counts = np.bincount(codes_flat, minlength=n_bins)
+    zero_frac = float(counts[zero_code]) / float(total)
+    nz_counts = counts[counts > 0].astype(np.float64)
+    probs = nz_counts / float(total)
+    entropy = float(-np.sum(probs * np.log2(probs)))
+    return zero_frac, entropy
+
+
 def _max_offdiag_abs_cos(mat: np.ndarray) -> float:
     if mat.ndim != 2 or mat.shape[0] < 2 or mat.shape[0] > 512:
         return 0.0
@@ -474,6 +513,19 @@ def _audit_safetensors_file(
                         blocking.append({"code": "forbidden_int8_neg128", "target": q_key})
                     if not bool(np.any(q_i8 != 0)):
                         blocking.append({"code": "dead_zero_tensor", "target": q_key})
+                    elif q_i8.size >= 256:
+                        zf8, ent8 = _quant_zero_frac_and_entropy_bits(
+                            (q_i8.ravel().astype(np.int16) + 128), zero_code=128, n_bins=256
+                        )
+                        if zf8 > 0.985 and ent8 < 0.15:
+                            blocking.append(
+                                {
+                                    "code": "quant_underflow_collapse",
+                                    "target": q_key,
+                                    "zero_frac": round(zf8, 5),
+                                    "entropy_bits": round(ent8, 4),
+                                }
+                            )
                     if arr.ndim == 1 and q_i8.ndim == 2 and arr.shape[0] == q_i8.shape[0]:
                         zero_rows = arr == 0.0
                         if bool(np.any(zero_rows)) and bool(np.any(q_i8[zero_rows] != 0)):
@@ -508,6 +560,18 @@ def _audit_safetensors_file(
                         blocking.append({"code": "forbidden_int4_neg8", "target": q4_key})
                     if bool(np.all(q4_u8 == np.uint8(0x88))):
                         blocking.append({"code": "dead_zero_tensor", "target": q4_key})
+                    elif q4_u8.size * 2 >= 256:
+                        nibs = np.concatenate([lo_nib.ravel(), hi_nib.ravel()])
+                        zf4, ent4 = _quant_zero_frac_and_entropy_bits(nibs, zero_code=8, n_bins=16)
+                        if zf4 > 0.985 and ent4 < 0.15:
+                            blocking.append(
+                                {
+                                    "code": "quant_underflow_collapse",
+                                    "target": q4_key,
+                                    "zero_frac": round(zf4, 5),
+                                    "entropy_bits": round(ent4, 4),
+                                }
+                            )
                     zero_blocks = arr == 0.0
                     if bool(np.any(zero_blocks)) and bool(np.any(q4_u8[zero_blocks] != np.uint8(0x88))):
                         blocking.append({"code": "zero_scale_nonzero_quant", "target": q4_key})
@@ -548,6 +612,27 @@ def _audit_safetensors_file(
             if cos_max > 0.995:
                 code_name = "collinear_rows" if arr.shape[0] <= arr.shape[1] else "collinear_rows_unrepairable"
                 blocking.append({"code": code_name, "target": name, "max_cos": round(cos_max, 5)})
+        elif arr.ndim == 2 and min(arr.shape) >= 16:
+            s_rank = _fast_stable_rank_f64(arr)
+            if s_rank < 1.05:
+                issue = {"code": "rank1_spectral_collapse", "target": name, "stable_rank": round(s_rank, 4)}
+                if strict_trained:
+                    blocking.append(issue)
+                else:
+                    advisory.append(issue)
+            if arr.size >= 256:
+                flat64 = arr.astype(np.float64).ravel()
+                kurt = _excess_kurtosis_f64(flat64)
+                if kurt > 1000.0:
+                    rms = math.sqrt(max(float(np.mean(flat64 * flat64)), 1e-30))
+                    advisory.append(
+                        {
+                            "code": "heavy_tailed_kurtosis",
+                            "target": name,
+                            "excess_kurtosis": round(kurt, 2),
+                            "crest_factor": round(max_abs / rms, 2),
+                        }
+                    )
 
     # SwiGLU 2^k gauge check across fused (.gate_up + .down) and split (.up[_proj] + .down[_proj]) pairs
     for name, gu in sorted(float_tensors.items()):
@@ -610,7 +695,8 @@ def _audit_safetensors_file(
         uniform_2d = [
             name
             for name, arr in sorted(float_tensors.items())
-            if arr.ndim == 2
+            if not name.endswith((".scale", ".s4"))
+            and arr.ndim == 2
             and arr.size >= 256
             and float(np.linalg.norm(arr)) > 1e-6
             and _excess_kurtosis_f64(arr.astype(np.float64).ravel()) < -1.10
@@ -753,6 +839,19 @@ def _audit_coreml_stage(
                                 blocking.append(
                                     {"code": "forbidden_int8_neg128", "target": f"{stage_dir.name}:{op_name}.data"}
                                 )
+                            if dt_arr.dtype == np.int8 and dt_arr.size >= 256 and bool(np.any(dt_arr != 0)):
+                                zf_cm, ent_cm = _quant_zero_frac_and_entropy_bits(
+                                    (dt_arr.ravel().astype(np.int16) + 128), zero_code=128, n_bins=256
+                                )
+                                if zf_cm > 0.985 and ent_cm < 0.15:
+                                    blocking.append(
+                                        {
+                                            "code": "quant_underflow_collapse",
+                                            "target": f"{stage_dir.name}:{op_name}.data",
+                                            "zero_frac": round(zf_cm, 5),
+                                            "entropy_bits": round(ent_cm, 4),
+                                        }
+                                    )
                             if "scale" in decoded_by_key:
                                 sc_arr, _ = decoded_by_key["scale"]
                                 sc_1d = sc_arr.reshape(-1)
@@ -1310,6 +1409,28 @@ def run_weight_guard_self_check() -> dict[str, Any]:
         aud_q4 = audit_weight_artifact(bad_q4, ane_fp16=True)
         if aud_q4["exit_code"] != 2 or not any(i["code"] == "forbidden_int4_neg8" for i in aud_q4["blocking_issues"]):
             raise ValueError(f"self-check expected forbidden_int4_neg8 on Matrix4 nibble 0, got {aud_q4}")
+
+        # 4. Rank-1 spectral collapse (strict_trained) & outlier scale-crush quant_underflow_collapse
+        r1_file = tmp / "rank1.safetensors"
+        u_vec = np.linspace(0.1, 1.0, 16, dtype=np.float32)[:, None]
+        v_vec = np.linspace(0.2, 0.8, 16, dtype=np.float32)[None, :]
+        save_file({"enc.0.proj.weight": u_vec @ v_vec}, str(r1_file))
+        aud_r1 = audit_weight_artifact(r1_file, ane_fp16=True, strict_trained=True)
+        if aud_r1["exit_code"] != 2 or not any(
+            i["code"] == "rank1_spectral_collapse" for i in aud_r1["blocking_issues"]
+        ):
+            raise ValueError(f"self-check expected rank1_spectral_collapse under strict_trained, got {aud_r1}")
+
+        crush_q4 = tmp / "crush_q4.safetensors"
+        q4_crush_bytes = np.full((8, 32), 0x88, dtype=np.uint8)  # 512 nibbles of zero (q=0 -> 8)
+        q4_crush_bytes[0, 0] = 0x8F  # single +7 spike (low nibble 15), 511/512 = 99.8% zero underflow
+        s4_crush = np.full((8, 1), 2.0, dtype=np.float16)
+        save_file({"dec.0.ffn.down.q4": q4_crush_bytes, "dec.0.ffn.down.s4": s4_crush}, str(crush_q4))
+        aud_crush = audit_weight_artifact(crush_q4, ane_fp16=True)
+        if aud_crush["exit_code"] != 2 or not any(
+            i["code"] == "quant_underflow_collapse" for i in aud_crush["blocking_issues"]
+        ):
+            raise ValueError(f"self-check expected quant_underflow_collapse on scale-crushed Matrix4, got {aud_crush}")
     return {"status": "ok"}
 
 

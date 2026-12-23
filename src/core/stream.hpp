@@ -247,9 +247,11 @@ constexpr bool has_synthetic_boundary_period(std::string_view word) noexcept {
         "mr",  "mrs", "ms",  "dr",  "prof", "st",   "vs",   "fig", "vol", "etc",  "hr",  "fr",  "bzw",
         "usw", "ca",  "nr",  "mme", "mlle", "sr",   "sra",  "srta","dott","sig",  "ecc", "bijv",
     };
-    for (const std::string_view abbr : kKeepPeriodAbbrs) {
-        if (detail::eq_utf8_ci(st, abbr))
-            return false;
+    if (st.size() <= 4) {
+        for (const std::string_view abbr : kKeepPeriodAbbrs) {
+            if (detail::eq_utf8_ci(st, abbr))
+                return false;
+        }
     }
     return true;
 }

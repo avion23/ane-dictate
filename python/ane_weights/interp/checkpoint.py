@@ -53,7 +53,10 @@ def _portable_path_str(path: Path, base: Path) -> str:
 def sanitize_portable_paths(obj: Any) -> Any:
     """Recursively replace machine-specific home/scratch absolute paths with basenames."""
     if isinstance(obj, Mapping):
-        return {k: sanitize_portable_paths(v) for k, v in obj.items()}
+        return {
+            (Path(k).name if isinstance(k, str) and is_non_portable_path(k) else k): sanitize_portable_paths(v)
+            for k, v in obj.items()
+        }
     if isinstance(obj, list):
         return [sanitize_portable_paths(v) for v in obj]
     if isinstance(obj, tuple):
@@ -96,7 +99,7 @@ def validate_weight_edit_manifest(
         by_mode = eval_info.get("heldout_ns_by_mode")
         if isinstance(by_mode, Mapping):
             for mode_name, cnt in sorted(by_mode.items()):
-                if isinstance(cnt, (int, float)) and not isinstance(cnt, bool) and int(cnt) == 0:
+                if isinstance(cnt, (int, float)) and not isinstance(cnt, bool) and int(cnt) <= 0:
                     violations.append(f"heldout_ns_mode_empty:{mode_name}")
 
     tensors = manifest.get("tensors")

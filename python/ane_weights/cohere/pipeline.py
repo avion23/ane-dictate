@@ -925,6 +925,7 @@ def run_cohere_pipeline(
             "stock_sha256": audit.sha256,
             "verify_manifest_sha256": False,
             "emit_weight_receipt": False,
+            "run_weight_guard": False,
         }
         if multifunction:
             export_kwargs["multifunction"] = True

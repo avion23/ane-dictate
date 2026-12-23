@@ -403,6 +403,7 @@ def export_cohere_bundle(
     stock_sha256: str | None = None,
     verify_manifest_sha256: bool = True,
     emit_weight_receipt: bool = True,
+    run_weight_guard: bool = True,
 ) -> dict[str, object]:
     """Exports a complete Cohere Transcribe 2.0 (2.0B 48L) CoreML ANE bundle + CPU Matrix8 head."""
     buckets = tuple(int(b) for b in buckets)
@@ -425,15 +426,22 @@ def export_cohere_bundle(
             raise ValueError(f"--gptq-w4 requires precision='q4', got {precision!r}")
         if calib_dir is None and not calib_clips:
             raise FileNotFoundError("Calibration corpus required for --gptq-w4 (pass --calib-dir or --calib-clips)")
-        if calib_dir is not None:
+        if calib_dir is not None or calib_clips:
             from ane_weights.corpus_audit import audit_calibration_against_eval
             from ane_weights.interp.checkpoint import sanitize_portable_paths
 
-            default_eval_dir = Path.home() / ".cache" / "ane-dictate" / "eval_quality_v1"
-            eval_dirs_to_check = (default_eval_dir,) if default_eval_dir.is_dir() else ()
+            cache_root = Path.home() / ".cache" / "ane-dictate"
+            candidate_eval_dirs = (
+                cache_root / "eval_quality_v1",
+                cache_root / "corpora" / "locked_human_mde050_v1",
+            )
+            eval_dirs_to_check = tuple(p for p in candidate_eval_dirs if p.is_dir())
+            audit_target: Path | Sequence[Path] = (
+                calib_dir if calib_dir is not None else tuple(Path(p) for p in calib_clips or ())
+            )
             calib_leakage_audit = sanitize_portable_paths(
                 audit_calibration_against_eval(
-                    calib_dir,
+                    audit_target,
                     eval_dirs=eval_dirs_to_check,
                     check_builtin_eval=True,
                 )
@@ -989,9 +997,10 @@ def export_cohere_bundle(
     report["jetsam_budget"] = validate_bundle_jetsam_budget(
         cfg, precision=precision, cpu_head_bytes=cpu_head_bytes, stage_bytes_by_bucket=stage_bytes_by_bucket
     )
-    report["canonical_weight_guard"] = run_canonical_weight_guard_gate(
-        out_dir, ane_fp16=True, emit_receipt=emit_weight_receipt
-    )
+    if run_weight_guard:
+        report["canonical_weight_guard"] = run_canonical_weight_guard_gate(
+            out_dir, ane_fp16=True, emit_receipt=emit_weight_receipt
+        )
     (out_dir / "plan_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     write_cohere_bundle_manifest(out_dir, precision=precision)
     if verify_manifest_sha256:

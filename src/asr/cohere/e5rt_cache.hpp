@@ -33,11 +33,11 @@ inline constexpr size_t kDefaultMaxWarmStampFiles = 8;
 // when remaining available memory cannot cover max(observed_delta, 24 MiB) + 6 MiB retained + 4 MiB safety margin.
 constexpr bool should_yield_after_cold_prewarm_stage(bool did_cold_compile, size_t next_stage_index, size_t stage_count,
                                                      uint64_t avail_bytes,
-                                                     uint64_t observed_stage_peak_delta_bytes) noexcept {
+                                                     uint64_t observed_stage_live_delta_bytes) noexcept {
     if (!did_cold_compile || next_stage_index >= stage_count)
         return false;
-    const uint64_t base_peak = observed_stage_peak_delta_bytes > kSpeechWorkerPrewarmStageTransientPeakBytes
-                                   ? observed_stage_peak_delta_bytes
+    const uint64_t base_peak = observed_stage_live_delta_bytes > kSpeechWorkerPrewarmStageTransientPeakBytes
+                                   ? observed_stage_live_delta_bytes
                                    : kSpeechWorkerPrewarmStageTransientPeakBytes;
     const uint64_t projected_next_peak =
         base_peak + kSpeechWorkerPrewarmRetainedPerStageBytes + kSpeechWorkerPrewarmSafetyMarginBytes;

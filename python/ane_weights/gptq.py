@@ -229,11 +229,11 @@ def calibration_locale_voice(lang: str, installed: set[str], pick: int = 0) -> s
 
 
 def calibration_prompt_schedule(num_clips: int | None = None) -> list[tuple[str, str | None, int, str]]:
-    """The first `num_clips` calibration prompts (all 38 for None) as (language, voice or None, rate, text).
+    """The first `num_clips` calibration prompts (all 62 for None) as (language, voice or None, rate, text).
 
-    CALIBRATION_PROMPTS (English, each with its own voice) and MULTILINGUAL_CALIBRATION_PROMPTS (voice chosen
-    per language at synthesis) alternate, so any 12 clips or more cover all six languages; what is left of the
-    longer list follows.
+    CALIBRATION_PROMPTS (20 English, each with its own voice) and MULTILINGUAL_CALIBRATION_PROMPTS (42 across all
+    14 Cohere languages, voice chosen per language at synthesis) alternate 1:1, so >= 28 clips cover all 14 languages;
+    what is left of the longer list follows.
     """
     if num_clips is not None and num_clips < 1:
         raise ValueError(f"num_clips must be >= 1, got {num_clips}")

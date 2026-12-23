@@ -36,7 +36,7 @@ double sustained_ac_level(const float *samples, size_t n) {
     if (cells < 7)
         return ac_level(samples, n);
     constexpr size_t kMaxStackCells = 2400; // 24.0 s > window_limit (22.0 s): zero heap allocs on live ticks
-    std::array<double, kMaxStackCells> stack_vars{};
+    std::array<double, kMaxStackCells> stack_vars;
     std::vector<double> heap_vars;
     double *vars = stack_vars.data();
     if (cells > stack_vars.size()) {

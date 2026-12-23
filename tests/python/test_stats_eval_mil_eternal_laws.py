@@ -1062,3 +1062,57 @@ def test_weight_guard_coreml_q8_lut_invariants_and_0644_atomic_permissions(tmp_p
     sealed_pkg = emit_weight_guard_receipt(pkg_dir, audit_report=pkg_rep, ane_fp16=True)
     assert Path(sealed_pkg["receipt_path"]).is_relative_to(tmp_path)
     assert verify_weight_guard_receipt(sealed_pkg["receipt_path"])["valid"] is True
+
+    # 4. Verify statistical weight guards: rank1_spectral_collapse, quant_underflow_collapse, heavy_tailed_kurtosis.
+    from safetensors.numpy import save_file
+
+    r1_st = tmp_path / "rank1_collapse.safetensors"
+    u = np.arange(1, 17, dtype=np.float32)[:, None] * 0.05
+    v = np.arange(1, 33, dtype=np.float32)[None, :] * 0.05
+    save_file({"enc.0.att.weight": u @ v}, str(r1_st))
+    rep_r1_soft = audit_weight_artifact(r1_st, ane_fp16=True, strict_trained=False)
+    assert rep_r1_soft["passed"] is True
+    assert any(i["code"] == "rank1_spectral_collapse" for i in rep_r1_soft["advisory_issues"])
+    rep_r1_strict = audit_weight_artifact(r1_st, ane_fp16=True, strict_trained=True)
+    assert rep_r1_strict["passed"] is False and rep_r1_strict["exit_code"] == 2
+    assert any(i["code"] == "rank1_spectral_collapse" for i in rep_r1_strict["blocking_issues"])
+
+    ht_st = tmp_path / "heavy_tail.safetensors"
+    rng = np.random.default_rng(123)
+    w_ht = (rng.standard_normal((64, 128)) * 0.01).astype(np.float32)
+    for d_i in range(4):
+        w_ht[d_i, d_i] = 0.85  # 4 orthogonal super-Gaussian spikes -> stable_rank > 4.0, kurtosis > 1200
+    save_file({"enc.6.ff2_down.weight": w_ht}, str(ht_st))
+    rep_ht = audit_weight_artifact(ht_st, ane_fp16=True, strict_trained=True)
+    assert rep_ht["passed"] is True
+    assert any(i["code"] == "heavy_tailed_kurtosis" for i in rep_ht["advisory_issues"])
+
+    crush_i8 = tmp_path / "crush_i8.safetensors"
+    q8 = np.zeros((16, 32), dtype=np.int8)
+    q8[0, 0] = 127  # 511/512 = 99.8% zero underflow from outlier scale crush
+    s8 = np.full((16,), 0.5, dtype=np.float32)
+    save_file({"dec.lm_head.q": q8, "dec.lm_head.scale": s8}, str(crush_i8))
+    rep_crush = audit_weight_artifact(crush_i8, ane_fp16=True)
+    assert rep_crush["passed"] is False and rep_crush["exit_code"] == 2
+    assert any(i["code"] == "quant_underflow_collapse" for i in rep_crush["blocking_issues"])
+
+    # Bimodal [K_scales; V_scales] .s4 scale tensors have excess kurtosis ~ -2.0 and must never trigger
+    # strict_trained untrained_uniform_weights.
+    bimodal_kv = tmp_path / "bimodal_kv.safetensors"
+    rng_kv = np.random.default_rng(77)
+    s4_a = np.concatenate([np.full((16, 16), 0.008, dtype=np.float16), np.full((16, 16), 0.002, dtype=np.float16)])
+    s4_b = np.concatenate([np.full((16, 16), 0.009, dtype=np.float16), np.full((16, 16), 0.002, dtype=np.float16)])
+    nibs_lo = rng_kv.integers(1, 16, size=(32, 512), dtype=np.uint8)
+    nibs_hi = rng_kv.integers(1, 16, size=(32, 512), dtype=np.uint8)
+    q4_healthy = nibs_lo | (nibs_hi << np.uint8(4))
+    save_file(
+        {
+            "dec.0.cross.kv.q4": q4_healthy,
+            "dec.0.cross.kv.s4": s4_a,
+            "dec.1.cross.kv.q4": q4_healthy,
+            "dec.1.cross.kv.s4": s4_b,
+        },
+        str(bimodal_kv),
+    )
+    rep_bimodal = audit_weight_artifact(bimodal_kv, ane_fp16=True, strict_trained=True)
+    assert rep_bimodal["passed"] is True, f"bimodal .s4 scales falsely rejected: {rep_bimodal}"

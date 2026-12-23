@@ -68,7 +68,7 @@ def test_validate_weight_edit_manifest_catches_paths_holdout_and_saturation() ->
             "historical_scratch": f"{users_prefix}dev/.gemini/brain/abc/scratch/ckpt",
             "eval": {
                 "heldout_ns_total": 2,
-                "heldout_ns_by_mode": {"en_verbatim": 1, "de_clean": 0},
+                "heldout_ns_by_mode": {"en_verbatim": 1, "de_clean": 0, "fr_clean": -1},
             },
         },
     }
@@ -77,6 +77,7 @@ def test_validate_weight_edit_manifest_catches_paths_holdout_and_saturation() ->
     assert any("non_portable_path:extra.historical_scratch" in v for v in viols)
     assert any("heldout_ns_too_small:2<16" in v for v in viols)
     assert any("heldout_ns_mode_empty:de_clean" in v for v in viols)
+    assert any("heldout_ns_mode_empty:fr_clean" in v for v in viols)
     assert any("trust_region_saturated:dec.layers.5.mlp.down=0.6250" in v for v in viols)
     # Intentional ridge-mode sentinel must NEVER be flagged.
     assert not any("nullspace_rank" in v for v in viols)
@@ -197,6 +198,28 @@ def test_14lang_calibration_manifest_and_leakage_audit(tmp_path: Path) -> None:
     assert audit_txt_dup["passed"] is False
     assert len(audit_txt_dup["transcript_overlaps"]) == 1
     assert audit_txt_dup["transcript_overlaps"][0]["calib_lang"] == "ja"
+
+    # Calibration manifest using "language" key preserves lang tag; direct calib_clips list detects WAV dup.
+    lang_alias_dir = tmp_path / "calib_lang_alias"
+    lang_alias_dir.mkdir()
+    alias_wav = lang_alias_dir / "alias.wav"
+    alias_wav.write_bytes((calib_dir / rows[0]["wav"]).read_bytes())
+    (lang_alias_dir / "manifest.json").write_text(
+        json.dumps([{"id": "a0", "wav": "alias.wav", "language": "ES", "text": "hola mundo"}]),
+        encoding="utf-8",
+    )
+    alias_audit = corpus_audit.audit_calibration_against_eval(
+        lang_alias_dir, eval_dirs=(eval_wav_dir,), check_builtin_eval=False
+    )
+    assert alias_audit["calib_languages"] == ["es"]
+    assert alias_audit["wav_sha256_eval_dirs_checked"] == ["eval_wav_dup"]
+    assert alias_audit["passed"] is False
+
+    direct_clip_audit = corpus_audit.audit_calibration_against_eval(
+        (calib_dir / rows[0]["wav"],), eval_dirs=(eval_wav_dir,), check_builtin_eval=False
+    )
+    assert direct_clip_audit["passed"] is False
+    assert len(direct_clip_audit["wav_sha256_overlaps"]) == 1
 
 
 def test_exporter_gptq_report_fails_loud_on_leakage_and_surfaces_rtn(
