@@ -482,6 +482,33 @@ def test_searchsorted_2d_left_branchless_matches_numpy_exact() -> None:
     assert cents.shape == (3, 16)
     assert np.all(np.isfinite(cents))
     assert np.all(cents[:, 1:] >= cents[:, :-1])
+    # Groups 1 and 2 have >> 16 unique FP16 values, so all 16 LUT slots must be strictly distinct FP16 values.
+    assert np.unique(cents[1].astype(np.float16)).size == 16
+    assert np.unique(cents[2].astype(np.float16)).size == 16
+
+
+def test_batched_greedy_d2_kmeans_1d_fp16_eliminates_sub_ulp_fp16_centroid_collisions() -> None:
+    """When two float64 Lloyd centroids round to the same FP16 bit pattern, all 16 LUT slots remain distinct."""
+    from ane_weights.gptq import batched_greedy_d2_kmeans_1d_fp16
+
+    rng = np.random.default_rng(20261223)
+    # Tight dense spike around 0.125 (FP16 ULP ~ 6.1e-5) plus 40 distinct FP16 outliers so >= 16 unique FP16 exist.
+    vals = np.empty((2, 32, 64), dtype=np.float32)
+    vals[0] = (0.125 + rng.normal(0.0, 1.5e-5, size=(32, 64))).astype(np.float32)
+    vals[0, 0, :40] = np.linspace(-0.5, 0.5, 40, dtype=np.float16).astype(np.float32)
+    vals[1] = (0.25 + rng.normal(0.0, 2.0e-5, size=(32, 64))).astype(np.float32)
+    vals[1, 0, :40] = np.linspace(-0.8, 0.8, 40, dtype=np.float16).astype(np.float32)
+
+    for cw, rw in (
+        (np.ones(64, dtype=np.float64), None),
+        (rng.uniform(0.2, 3.0, size=64), rng.uniform(0.5, 2.0, size=(2, 32))),
+    ):
+        cents = batched_greedy_d2_kmeans_1d_fp16(vals, cw, row_weights=rw, n_centroids=16)
+        assert cents.shape == (2, 16)
+        for g in range(2):
+            c16 = cents[g].astype(np.float16)
+            assert np.unique(c16).size == 16
+            assert np.all(np.diff(cents[g]) > 0.0)
 
 
 def test_gptq_sweep_cache_reuses_c_mat_and_r_scaled_bit_identically_across_grid() -> None:

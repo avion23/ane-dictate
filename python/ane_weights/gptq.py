@@ -884,8 +884,32 @@ def batched_greedy_d2_kmeans_1d_fp16(
             cents = new_c
             prev_splits = splits if all_active else None
 
-    c_fp16 = np.clip(cents, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
-    return np.sort(c_fp16, axis=1)
+    c_fp16 = np.sort(np.clip(cents, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64), axis=1)
+    if n_centroids > 1 and bool(np.any(c_fp16[:, 1:] == c_fp16[:, :-1])):
+        base_cw = np.broadcast_to(cw[None, :], (n_rows, n_cols)).ravel() if rw is None else None
+        for gg in np.flatnonzero(np.any(c_fp16[:, 1:] == c_fp16[:, :-1], axis=1)):
+            g_vals_q16 = (
+                np.clip(raw_arr[gg].astype(np.float64, copy=False), -FP16_MAX, FP16_MAX)
+                .astype(np.float16)
+                .astype(np.float64)
+                .ravel()
+            )
+            g_wts = base_cw if base_cw is not None else (rw[gg, :, None] * cw[None, :]).ravel()
+            u_vals, inv = np.unique(g_vals_q16, return_inverse=True)
+            k_eff = min(n_centroids, int(u_vals.size))
+            u_c = np.unique(c_fp16[gg].astype(np.float16)).astype(np.float64)
+            if u_c.size < k_eff:
+                u_wts = np.maximum(np.bincount(inv, weights=g_wts, minlength=u_vals.size), 1e-12)
+                filled = _fill_distinct_weighted_centroids(u_vals, u_wts, u_c, k_eff)
+                filled_q16 = np.sort(
+                    np.unique(np.clip(filled, -FP16_MAX, FP16_MAX).astype(np.float16)).astype(np.float64)
+                )
+                if filled_q16.size == n_centroids:
+                    c_fp16[gg] = filled_q16
+                elif filled_q16.size > 0:
+                    c_fp16[gg, : filled_q16.size] = filled_q16
+                    c_fp16[gg, filled_q16.size :] = filled_q16[-1]
+    return c_fp16
 
 
 def weighted_kmeans_1d_fp16(

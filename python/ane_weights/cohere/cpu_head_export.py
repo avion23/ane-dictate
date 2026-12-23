@@ -509,6 +509,13 @@ def reconcile_derived_cpu_head(
     for hf_key in tensors:
         map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg, policy=policy)
 
+    raw_skipped = vocab_payload.get("skipped_encoder_layers")
+    skipped_layers: list[int] | None = (
+        [int(i) for i in raw_skipped]
+        if isinstance(raw_skipped, Sequence) and not isinstance(raw_skipped, (str, bytes)) and raw_skipped
+        else None
+    )
+
     ckpt_candidates: list[Path] = [model_dir / "model.safetensors"]
     out_ckpt_raw = raw_man.get("output_checkpoint")
     if isinstance(out_ckpt_raw, str) and out_ckpt_raw.strip():
@@ -530,7 +537,13 @@ def reconcile_derived_cpu_head(
             derived_w, derived_m = open_lazy_safetensors_f32(cand_ckpt)
             try:
                 export_cpu_head_and_vocab(
-                    model_dir, derived_w, cfg, out_dir, source_meta=derived_m, decoder_q4_policy=policy
+                    model_dir,
+                    derived_w,
+                    cfg,
+                    out_dir,
+                    source_meta=derived_m,
+                    decoder_q4_policy=policy,
+                    skipped_encoder_layers=skipped_layers,
                 )
                 deltas = {
                     str(k): np.asarray(derived_w[str(k)], dtype=np.float32)
@@ -545,6 +558,60 @@ def reconcile_derived_cpu_head(
                 "stage": stage,
                 "edited_keys": sorted(str(k) for k in tensors),
             }, deltas
+
+    deltas_ckpt_raw = raw_man.get("deltas_checkpoint")
+    expected_deltas_sha = str(raw_man.get("deltas_sha256", "")).strip()
+    if isinstance(deltas_ckpt_raw, str) and deltas_ckpt_raw.strip():
+        d_cand = Path(deltas_ckpt_raw.strip())
+        if not d_cand.is_absolute():
+            d_cand = model_dir / d_cand
+        if not d_cand.is_file():
+            raise ValueError(f"{manifest_path}: declared deltas_checkpoint {d_cand} does not exist")
+        d_hdr, _ = read_safetensors_header(d_cand)
+        d_raw_m = d_hdr.get("__metadata__")
+        d_meta = {str(k): str(v) for k, v in d_raw_m.items()} if isinstance(d_raw_m, dict) else {}
+        if (
+            d_meta.get(DERIVED_META_KEY) != "1"
+            or d_meta.get(SOURCE_SHA_META_KEY) != stock_sha
+            or d_meta.get(STAGE_META_KEY) != stage
+        ):
+            raise ValueError(f"{d_cand}: provenance metadata mismatch vs {manifest_path}: {d_meta}")
+        if expected_deltas_sha and sha256_file(d_cand) != expected_deltas_sha:
+            raise ValueError(f"{d_cand}: sha256 disagrees with {manifest_path} deltas_sha256")
+        expected_edit_keys = frozenset(str(k) for k in tensors)
+        actual_edit_keys = frozenset(str(k) for k in d_hdr if k != "__metadata__")
+        if actual_edit_keys != expected_edit_keys:
+            raise ValueError(
+                f"{d_cand}: tensor keys {sorted(actual_edit_keys)} != manifest keys {sorted(expected_edit_keys)}"
+            )
+        sidecar_w, sidecar_m = open_lazy_safetensors_f32(d_cand)
+        try:
+            overrides_sc: dict[str, np.ndarray] = {}
+            deltas_sc: dict[str, np.ndarray] = {}
+            for k in sorted(expected_edit_keys):
+                w_ed = np.asarray(sidecar_w[k], dtype=np.float32)
+                w_st = np.asarray(stock_weights[k], dtype=np.float32)
+                if w_ed.shape != w_st.shape:
+                    raise ValueError(f"{d_cand}: shape mismatch for {k!r}: {w_ed.shape} != {w_st.shape}")
+                overrides_sc[k] = w_ed
+                deltas_sc[k] = w_ed - w_st
+            export_cpu_head_and_vocab(
+                model_dir,
+                OverlayWeights(stock_weights, overrides_sc),
+                cfg,
+                out_dir,
+                source_meta=sidecar_m,
+                decoder_q4_policy=policy,
+                skipped_encoder_layers=skipped_layers,
+            )
+        finally:
+            sidecar_w.close()
+        return {
+            "reconciled": True,
+            "source": str(d_cand),
+            "stage": stage,
+            "edited_keys": sorted(expected_edit_keys),
+        }, deltas_sc
 
     target_schema, _ = cpu_head_schema_for_policy(policy)
     stock_head_path = out_dir / "cpu_head.safetensors"
@@ -608,6 +675,7 @@ def reconcile_derived_cpu_head(
                 out_dir,
                 source_meta=prov_meta,
                 decoder_q4_policy=policy,
+                skipped_encoder_layers=skipped_layers,
             )
         return {
             "reconciled": True,

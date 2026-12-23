@@ -942,3 +942,84 @@ def test_canonical_weight_guard_cli_and_cohere_bundle_receipt(tmp_path: Path) ->
     blob_path.write_bytes(bytes(blob_mut))
     assert verify_weight_guard_receipt(rcpt)["valid"] is False
     assert ane_cli_main(["weight-guard", "verify-receipt", str(rcpt)]) == 1
+
+
+def test_weight_guard_coreml_q8_lut_invariants_and_0644_atomic_permissions(tmp_path: Path) -> None:
+    import stat
+    import struct
+
+    from ane_weights.cohere.hf_bundle import write_cohere_bundle_manifest
+    from ane_weights.cohere.pipeline import record_file_in_bundle_manifest
+    from ane_weights.vocab_learn import atomic_write_vocab_json
+    from ane_weights.weight_guard_cli import audit_weight_artifact, emit_weight_guard_receipt
+
+    # 1. Verify 0o644 world-readable permissions across all atomic tempfile writers (never 0o600).
+    pt = _load_pipeline_test_module()
+    bundle = pt._make_synthetic_cohere_bundle(tmp_path / "perm_bundle", precision="q4", buckets=(112,))
+    write_cohere_bundle_manifest(bundle, precision="q4")
+    extra_rep = bundle / "plan_report.json"
+    extra_rep.write_text('{"precision": "q4"}\n', encoding="utf-8")
+    record_file_in_bundle_manifest(bundle, extra_rep)
+    assert stat.S_IMODE((bundle / "bundle_manifest.json").stat().st_mode) == 0o644
+
+    rcpt_p = tmp_path / "perm_receipt.json"
+    emit_weight_guard_receipt(bundle, ane_fp16=True, receipt_path=rcpt_p)
+    assert stat.S_IMODE(rcpt_p.stat().st_mode) == 0o644
+
+    voc_p = tmp_path / "vocab.json"
+    atomic_write_vocab_json(voc_p, {"boost": 5.0, "hotwords": [], "replacements": {}})
+    assert stat.S_IMODE(voc_p.stat().st_mode) == 0o644
+
+    # 2. Verify _audit_coreml_stage catches Q8 -128, negative scale, zero-scale non-zero quant, and duplicate LUTs.
+    def make_milblob(entries: list[tuple[int, bytes, int]]) -> tuple[bytes, list[int]]:
+        buf = bytearray(64)
+        struct.pack_into("<II", buf, 0, len(entries), 2)
+        offs: list[int] = []
+        for dtype, payload, pad_bits in entries:
+            off = len(buf)
+            offs.append(off)
+            hdr = bytearray(64)
+            struct.pack_into("<IIQQQ", hdr, 0, 0xDEADBEEF, dtype, len(payload), off + 64, pad_bits)
+            buf.extend(hdr)
+            buf.extend(payload)
+            if len(buf) % 64:
+                buf.extend(b"\x00" * (64 - len(buf) % 64))
+        return bytes(buf), offs
+
+    stage_dir = tmp_path / "bad_q8_lut.mlmodelc"
+    (stage_dir / "weights").mkdir(parents=True)
+    q8_data = np.array([[-128, 1], [0, 5]], dtype=np.int8)
+    q8_scale = np.array([-0.5, 0.0], dtype=np.float16).reshape(2, 1, 1, 1)
+    dup_lut = np.array([0.1, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7], dtype=np.float16).reshape(1, 1, 1, 1, 8, 1)
+    idx_u3 = np.zeros((3,), dtype=np.uint8)
+    blob, offs = make_milblob(
+        [
+            (4, q8_data.tobytes(), 0),
+            (1, q8_scale.tobytes(), 0),
+            (12, idx_u3.tobytes(), 0),
+            (1, dup_lut.tobytes(), 0),
+        ]
+    )
+    (stage_dir / "weights" / "weight.bin").write_bytes(blob)
+    bf = "@model_path/weights/weight.bin"
+    (stage_dir / "model.mil").write_text(
+        "program(1.3)\n{\n"
+        "    func main<ios18>(tensor<fp16, [1, 2, 1, 4]> x) {\n"
+        f'        tensor<fp16, [2, 2, 1, 1]> w_q8 = constexpr_blockwise_shift_scale('
+        f'data = tensor<int8, [2, 2, 1, 1]>(BLOBFILE(path = string("{bf}"), offset = uint64({offs[0]}))), '
+        f'scale = tensor<fp16, [2, 1, 1, 1]>(BLOBFILE(path = string("{bf}"), offset = uint64({offs[1]}))))'
+        '[name = string("w_q8")];\n'
+        f'        tensor<fp16, [1, 8, 1, 1]> w_lut = constexpr_lut_to_dense('
+        f'indices = tensor<uint3, [1, 8, 1, 1]>(BLOBFILE(path = string("{bf}"), offset = uint64({offs[2]}))), '
+        f'lut = tensor<fp16, [1, 1, 1, 1, 8, 1]>(BLOBFILE(path = string("{bf}"), offset = uint64({offs[3]}))))'
+        '[name = string("w_lut")];\n'
+        '        tensor<fp16, [1, 2, 1, 4]> y = identity(x = x)[name = string("y")];\n'
+        "    } -> (y);\n}\n",
+        encoding="utf-8",
+    )
+    rep = audit_weight_artifact(stage_dir, ane_fp16=True)
+    assert rep["passed"] is False
+    codes = {i["code"] for i in rep["blocking_issues"]}
+    assert {"negative_quant_scale", "forbidden_int8_neg128", "zero_scale_nonzero_quant"} <= codes
+    adv_codes = {i["code"] for i in rep["advisory_issues"]}
+    assert "duplicate_lut_centroids" in adv_codes

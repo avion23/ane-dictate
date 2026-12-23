@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -314,14 +315,31 @@ def build_cohere_bundle_manifest(bundle_dir: Path, *, precision: str | None = No
 
 
 def write_cohere_bundle_manifest(bundle_dir: Path, *, precision: str | None = None) -> dict[str, Any]:
-    """Computes and atomically writes `bundle_manifest.json` inside `bundle_dir`."""
+    """Computes and atomically writes `bundle_manifest.json` inside `bundle_dir` with mode 0o644."""
     root = Path(bundle_dir)
     manifest = build_cohere_bundle_manifest(root, precision=precision)
     payload = json.dumps(manifest, indent=2) + "\n"
-    tmp_path = root / "bundle_manifest.json.tmp"
     dest_path = root / "bundle_manifest.json"
-    tmp_path.write_text(payload, encoding="utf-8")
-    os.replace(tmp_path, dest_path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=root,
+            prefix=".bundle_manifest.json.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dest_path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
     return manifest
 
 

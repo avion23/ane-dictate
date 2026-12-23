@@ -181,6 +181,7 @@ def _atomic_write_bytes(dest: Path, payload: bytes) -> None:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, dest)
     except BaseException:
         if tmp_path is not None and tmp_path.exists():
@@ -613,19 +614,27 @@ def _audit_safetensors_file(
     return blocking, advisory, len(entries)
 
 
-def _audit_coreml_stage(stage_dir: Path, *, ane_fp16: bool) -> tuple[list[dict[str, Any]], int]:
+def _audit_coreml_stage(
+    stage_dir: Path, *, ane_fp16: bool
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     blocking: list[dict[str, Any]] = []
+    advisory: list[dict[str, Any]] = []
     pair = _resolve_coreml_stage_files(stage_dir)
     if pair is None:
-        return [{"code": "corrupt_coreml_stage", "target": stage_dir.name, "detail": "missing model.mil/weight.bin"}], 0
+        return (
+            [{"code": "corrupt_coreml_stage", "target": stage_dir.name, "detail": "missing model.mil/weight.bin"}],
+            [],
+            0,
+        )
     mil_path, blob_path = pair
     try:
         funcs = parse_mil_functions(mil_path)
+        seen_lut_offsets: set[int] = set()
         with blob_path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             records = index_milblob_v2(mm, blob_path)
             checked_blobs = 0
             for fn_name, (_params, ops_by_name, _vars, _ret) in sorted(funcs.items()):
-                for op_name, (_var, _op, args, attrs) in sorted(ops_by_name.items()):
+                for op_name, (op_type, _var, args, attrs) in sorted(ops_by_name.items()):
                     combined = f"{args}, {attrs}"
                     if "BLOBFILE" not in combined:
                         continue
@@ -639,6 +648,7 @@ def _audit_coreml_stage(stage_dir: Path, *, ane_fp16: bool) -> tuple[list[dict[s
                             }
                         )
                         continue
+                    decoded_by_key: dict[str, tuple[np.ndarray, int]] = {}
                     for bm in matches:
                         b_key = bm.group("key")
                         mil_dt = bm.group("dtype")
@@ -649,6 +659,7 @@ def _audit_coreml_stage(stage_dir: Path, *, ane_fp16: bool) -> tuple[list[dict[s
                             records, mil_dt, shape, off, f"{stage_dir.name}:{op_name}.{b_key}"
                         )
                         arr = decode_milblob_tensor(mm, records, off, shape)
+                        decoded_by_key[b_key] = (arr, off)
                         checked_blobs += 1
                         # LUT_IDX (rec_dt in 8, 11, 12) stores ordinal palette indices where 0 -> lut[0] != 0.
                         if rec_dt in (1, 2, 4) and arr.size > 0:
@@ -675,6 +686,51 @@ def _audit_coreml_stage(stage_dir: Path, *, ane_fp16: bool) -> tuple[list[dict[s
                                         "max_abs": round(max_abs, 3),
                                     }
                                 )
+                    if op_type == "constexpr_blockwise_shift_scale":
+                        if "scale" in decoded_by_key:
+                            sc_arr, _ = decoded_by_key["scale"]
+                            if sc_arr.size > 0 and bool(np.any(sc_arr < 0.0)):
+                                blocking.append(
+                                    {"code": "negative_quant_scale", "target": f"{stage_dir.name}:{op_name}.scale"}
+                                )
+                        if "data" in decoded_by_key:
+                            dt_arr, _ = decoded_by_key["data"]
+                            if dt_arr.dtype == np.int8 and bool(np.any(dt_arr == -128)):
+                                blocking.append(
+                                    {"code": "forbidden_int8_neg128", "target": f"{stage_dir.name}:{op_name}.data"}
+                                )
+                            if "scale" in decoded_by_key:
+                                sc_arr, _ = decoded_by_key["scale"]
+                                sc_1d = sc_arr.reshape(-1)
+                                if dt_arr.ndim >= 1 and sc_1d.shape == (dt_arr.shape[0],):
+                                    z_rows = sc_1d == 0.0
+                                    if bool(np.any(z_rows)) and bool(
+                                        np.any(dt_arr.reshape(dt_arr.shape[0], -1)[z_rows] != 0)
+                                    ):
+                                        blocking.append(
+                                            {
+                                                "code": "zero_scale_nonzero_quant",
+                                                "target": f"{stage_dir.name}:{op_name}.data",
+                                            }
+                                        )
+                    elif op_type == "constexpr_lut_to_dense" and "lut" in decoded_by_key:
+                        lut_arr, lut_off = decoded_by_key["lut"]
+                        if lut_off not in seen_lut_offsets and lut_arr.ndim >= 1 and lut_arr.shape[0] > 0:
+                            seen_lut_offsets.add(lut_off)
+                            n_g = int(lut_arr.shape[0])
+                            k_lut = int(lut_arr.size // n_g)
+                            if k_lut in (8, 16) and float(np.max(np.abs(lut_arr))) > 0.0:
+                                lut_2d = lut_arr.reshape(n_g, k_lut)
+                                dup_g = sum(1 for g_i in range(n_g) if np.unique(lut_2d[g_i]).size < k_lut)
+                                if dup_g > 0:
+                                    advisory.append(
+                                        {
+                                            "code": "duplicate_lut_centroids",
+                                            "target": f"{stage_dir.name}:{op_name}.lut",
+                                            "duplicate_groups": dup_g,
+                                            "total_groups": n_g,
+                                        }
+                                    )
             if checked_blobs == 0:
                 blocking.append(
                     {
@@ -685,8 +741,8 @@ def _audit_coreml_stage(stage_dir: Path, *, ane_fp16: bool) -> tuple[list[dict[s
                 )
     except (OSError, ValueError, struct.error) as exc:
         blocking.append({"code": "corrupt_coreml_stage", "target": stage_dir.name, "detail": str(exc)})
-        return blocking, 0
-    return blocking, checked_blobs
+        return blocking, [], 0
+    return blocking, advisory, checked_blobs
 
 
 def audit_weight_artifact(
@@ -718,8 +774,9 @@ def audit_weight_artifact(
         advisory.extend(a_st)
         tensors_checked += n_st
     elif target.is_dir() and _resolve_coreml_stage_files(target) is not None:
-        b_cm, n_cm = _audit_coreml_stage(target, ane_fp16=ane_fp16)
+        b_cm, a_cm, n_cm = _audit_coreml_stage(target, ane_fp16=ane_fp16)
         blocking.extend(b_cm)
+        advisory.extend(a_cm)
         tensors_checked += n_cm
     elif target.is_dir():
         found_any = False
@@ -732,8 +789,9 @@ def audit_weight_artifact(
                 tensors_checked += n_st
             elif child.is_dir() and child.suffix in (".mlmodelc", ".mlpackage"):
                 found_any = True
-                b_cm, n_cm = _audit_coreml_stage(child, ane_fp16=ane_fp16)
+                b_cm, a_cm, n_cm = _audit_coreml_stage(child, ane_fp16=ane_fp16)
                 blocking.extend(b_cm)
+                advisory.extend(a_cm)
                 tensors_checked += n_cm
         if not found_any:
             blocking.append({"code": "no_weight_artifacts_found", "target": str(target)})

@@ -23,6 +23,7 @@ from ane_weights.cohere.spec import (
     CohereConfig,
     ane_rmsnorm_exponent_gauge,
     cohere_ane_residual_scale,
+    cohere_uses_rmsnorm_peak_guard,
     qk_subnormal_lift_scale,
 )
 
@@ -126,7 +127,7 @@ def build_stage_mil_program(
     cos_tbl, sin_tbl = rope_cos_sin_tables(t_frames, cfg.enc_head_dim, cfg.rope_theta)
     half_d = cfg.enc_head_dim // 2
 
-    use_peak_guard = cfg.enc_layers >= 48
+    use_peak_guard = cohere_uses_rmsnorm_peak_guard(cfg)
     valid_ops = expected_encoder_linear_ops(cfg)
     if override_linear_ops is not None:
         unknown_ops = sorted(set(override_linear_ops) - valid_ops)

@@ -340,6 +340,7 @@ def record_file_in_bundle_manifest(bundle_dir: Path, file_path: Path) -> None:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, manifest_path)
     except BaseException:
         if tmp_path is not None and tmp_path.exists():

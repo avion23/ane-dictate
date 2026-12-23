@@ -37,6 +37,7 @@ from ane_weights.cohere.spec import (
     PrecisionTier,
     ane_rmsnorm_exponent_gauge,
     cohere_ane_residual_scale,
+    cohere_uses_rmsnorm_peak_guard,
     cpu_head_schema_for_policy,
     decoder_q4_policy_for_schema,
     expected_cpu_head_keys_for_policy,
@@ -609,7 +610,7 @@ def audit_cohere_mlmodelc_stage(
     expected_eps = float(np.float16(max(lifted_eps, 9.536743e-7)))
     expected_inv_gauge = float(np.float16(1.0 / SWIGLU_DOWN_GAUGE))
     expected_inv_pw2_gauge = float(np.float16(1.0 / PW2_DOWN_GAUGE))
-    expect_peak_guard = cfg.enc_layers >= 48
+    expect_peak_guard = cohere_uses_rmsnorm_peak_guard(cfg)
 
     op_tiers: dict[str, PrecisionTier] = {}
     verified_linear_weight_vars: set[str] = set()
@@ -683,7 +684,8 @@ def audit_cohere_mlmodelc_stage(
                 peak_guarded_rms_norms += 1
             elif expect_peak_guard:
                 raise ValueError(
-                    f"{mlmodelc_dir.name}: 48L RMSNorm {prefix} missing peak-guard ({guard_name}/{scaled_name})"
+                    f"{mlmodelc_dir.name}: {cfg.enc_layers}L RMSNorm {prefix} "
+                    f"missing peak-guard ({guard_name}/{scaled_name})"
                 )
 
             eps_args = mil_arg_vars(ops_by_name[eps_name][2])

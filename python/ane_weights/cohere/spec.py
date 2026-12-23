@@ -527,6 +527,17 @@ def remap_fp8_scales(fp8_scales: Mapping[str, float], kept_layers: Sequence[int]
     return out
 
 
+def cohere_uses_rmsnorm_peak_guard(cfg: CohereConfig) -> bool:
+    """Returns True when ANE residual-stream sink peaks require peak-guarded scale-invariant RMSNorm.
+
+    All 2.0B encoders (48L stock and 40..47L layer-pruned derivatives) produce massive activation-sink
+    frames (|h| ~ 1,000..21,000 >> sqrt(FP16_MAX) = 255.94), so unguarded `h * h` overflows FP16 to +Inf
+    and `rsqrt(+Inf) = 0.0` zeroes the entire sink frame. Shares the exact `enc_layers >= 40` domain
+    boundary with `cohere_ane_residual_scale` and `plan_runtime_ane_stages`.
+    """
+    return cfg.enc_layers >= 40
+
+
 def cohere_ane_residual_scale(cfg: CohereConfig) -> float:
     """Safe power-of-two ANE residual-stream gauge scale.
 
@@ -535,7 +546,7 @@ def cohere_ane_residual_scale(cfg: CohereConfig) -> float:
     while res_scale = 2.0 keeps peaks <= ~21,000 (3x margin) and L0 h^2 ~ 0.02 (>300x FP16 min normal).
     Shallower configs (< 40L) keep `cfg.residual_stream_scale`.
     """
-    if cfg.enc_layers >= 40:
+    if cohere_uses_rmsnorm_peak_guard(cfg):
         return float(min(cfg.residual_stream_scale, COHERE_ANE_RESIDUAL_SCALE))
     return float(cfg.residual_stream_scale)
 

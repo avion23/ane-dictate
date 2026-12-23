@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import struct
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -199,8 +200,10 @@ def export_edited_checkpoint(
                     "rel_frob_norm": 0.0 if applied_delta_frob == 0.0 else applied_delta_frob / max(stock_frob, 1e-30),
                     "max_abs_applied_delta": float(np.max(np.abs(applied_diff))) if applied_diff.size else 0.0,
                 }
+            dst_f.flush()
+            os.fsync(dst_f.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, out_path)
-        os.chmod(out_path, 0o644)
         committed = True
     finally:
         if not committed and tmp_path.exists():
@@ -236,7 +239,27 @@ def export_edited_checkpoint(
         manifest["extra"] = dict(manifest_extra)
 
     manifest_path = out_base / "weight_edit_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    manifest_payload = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    tmp_man: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=out_base,
+            prefix=".weight_edit_manifest.json.",
+            suffix=".tmp",
+            delete=False,
+        ) as m_fh:
+            tmp_man = Path(m_fh.name)
+            m_fh.write(manifest_payload)
+            m_fh.flush()
+            os.fsync(m_fh.fileno())
+        os.chmod(tmp_man, 0o644)
+        os.replace(tmp_man, manifest_path)
+    except BaseException:
+        if tmp_man is not None and tmp_man.exists():
+            tmp_man.unlink(missing_ok=True)
+        raise
     return out_path, manifest_path
 
 

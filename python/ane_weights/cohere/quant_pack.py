@@ -20,6 +20,7 @@ from ane_weights.cohere.spec import (
     CohereConfig,
     ane_rmsnorm_exponent_gauge,
     cohere_ane_residual_scale,
+    cohere_uses_rmsnorm_peak_guard,
     qk_subnormal_lift_scale,
 )
 
@@ -597,7 +598,7 @@ def build_ane_encoder_gauge_context(
     """Constructs the shared ANE gauge and RoPE context matching exported encoder MIL ops."""
     res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
     eps_f16 = float(np.float16(max(lifted_eps, 9.536743e-7)))
-    guarded = (cfg.enc_layers >= 48) if use_peak_guard is None else bool(use_peak_guard)
+    guarded = cohere_uses_rmsnorm_peak_guard(cfg) if use_peak_guard is None else bool(use_peak_guard)
     ff_res_scale = float(cfg.ffn_residual_scale) * float(res_scale)
     att_res_scale = float(res_scale)
     conv_res_scale = float(res_scale)

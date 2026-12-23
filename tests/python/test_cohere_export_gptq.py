@@ -1576,8 +1576,10 @@ def test_exact_q3_lut_fn_and_pack_q4_lut_tensor_8_centroids() -> None:
 
 
 def test_remapped_weights_stages_and_residual_scale_42_44() -> None:
+    from ane_weights.cohere.quant_pack import build_ane_encoder_gauge_context
     from ane_weights.cohere.spec import (
         RemappedWeights,
+        cohere_uses_rmsnorm_peak_guard,
         plan_runtime_ane_stages,
         remap_fp8_scales,
     )
@@ -1637,6 +1639,8 @@ def test_remapped_weights_stages_and_residual_scale_42_44() -> None:
         assert all((end - start) <= 16 for start, end in stages)
         assert stages[0][0] == 0 and stages[-1][1] == n_layers
         assert cohere_ane_residual_scale(cfg) == 2.0
+        assert cohere_uses_rmsnorm_peak_guard(cfg) is True
+        assert build_ane_encoder_gauge_context(cfg, 32).guarded is True
 
 
 def test_encoder_layer_vjp_finite_difference() -> None:
@@ -1855,3 +1859,160 @@ def test_audit_recognizes_w3_lut_uint3_stage(tmp_path: Path) -> None:
     rep = audit_cohere_mlmodelc_stage(enc_dir, cfg, layer_start=0, layer_end=1, t_cap=cap, is_last_stage=True)
     assert rep["tier_counts"]["w3_lut"] == len(COHERE_ENCODER_MIL_LINEAR_SUFFIXES)
     assert all(tier == PrecisionTier.W3_LUT for tier in rep["op_tiers"].values())
+
+    # A 44L layer-pruned 2.0B config MUST require peak-guarded RMSNorms and reject this unguarded stage.
+    from dataclasses import replace
+
+    cfg_44 = replace(cfg, enc_layers=44)
+    with pytest.raises(ValueError, match="44L RMSNorm l0_n1 missing peak-guard"):
+        audit_cohere_mlmodelc_stage(enc_dir, cfg_44, layer_start=0, layer_end=1, t_cap=cap, is_last_stage=True)
+
+
+def test_reconcile_deltas_checkpoint_sidecar_and_skipped_layers_preservation(tmp_path: Path) -> None:
+    """Reconciles from compact deltas_checkpoint sidecar with pre_existing_heads=[] and keeps skipped_encoder_layers."""
+    import json
+
+    from safetensors.numpy import save_file
+
+    from ane_weights.cohere.spec import COHERE_SUPPORTED_LANGUAGES, DecoderQ4Policy
+    from ane_weights.safetensors_io import derived_safetensors_metadata, save_safetensors_numpy, sha256_file
+
+    exp = _load_cohere_exporter()
+    cfg, weights = _make_synthetic_cohere_encoder(enc_hidden=64, enc_layers=2, enc_heads=4, enc_ffn=128, seed=91)
+    rng = np.random.default_rng(91)
+    p_dec = "transf_decoder._decoder."
+    emb = rng.normal(0.0, 0.12, size=(cfg.dec_vocab, cfg.dec_hidden)).astype(np.float32)
+    unused_dir = np.ones((cfg.dec_hidden,), dtype=np.float32) / np.sqrt(float(cfg.dec_hidden))
+    for i in range(48, 56):
+        emb[i] = unused_dir * 0.04
+    req_tokens = [
+        "▁",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|endoftext|>",
+        "<|nospeech|>",
+        "<|pnc|>",
+        "<|nopnc|>",
+        "<|clean|>",
+        "<|verbatim|>",
+        "<|unklang|>",
+        *(f"<|{lang}|>" for lang in sorted(COHERE_SUPPORTED_LANGUAGES)),
+    ]
+    vocab_map = {f"tok_{i}": i for i in range(cfg.dec_vocab)}
+    for idx, tok in enumerate(req_tokens):
+        vocab_map.pop(f"tok_{idx}")
+        vocab_map[tok] = idx
+        v = rng.normal(0.0, 0.1, size=(cfg.dec_hidden,)).astype(np.float32)
+        v -= np.dot(v, unused_dir) * unused_dir
+        emb[idx] = v / np.linalg.norm(v) * 0.35
+    for i in range(48, 56):
+        vocab_map.pop(f"tok_{i}")
+        vocab_map[f"<|spltoken{i}|>"] = i
+
+    weights[p_dec + "embedding.token_embedding.weight"] = emb
+    weights[p_dec + "final_norm.weight"] = np.ones(cfg.dec_hidden, dtype=np.float32)
+    weights[p_dec + "encoder_bridge.weight"] = rng.normal(0.0, 0.1, (cfg.dec_hidden, cfg.enc_hidden)).astype(np.float32)
+    lp = p_dec + "layers.0."
+    hd = cfg.dec_head_dim
+    q_dim = cfg.dec_q_heads * hd
+    kv_dim = cfg.dec_kv_heads * hd
+    weights[lp + "self_norm.weight"] = np.ones(cfg.dec_hidden, dtype=np.float32)
+    weights[lp + "self_attention.q_proj.weight"] = rng.normal(0.0, 0.1, (q_dim, cfg.dec_hidden)).astype(np.float32)
+    weights[lp + "self_attention.k_proj.weight"] = rng.normal(0.0, 0.1, (kv_dim, cfg.dec_hidden)).astype(np.float32)
+    weights[lp + "self_attention.v_proj.weight"] = rng.normal(0.0, 0.1, (kv_dim, cfg.dec_hidden)).astype(np.float32)
+    weights[lp + "self_attention.o_proj.weight"] = rng.normal(0.0, 0.1, (cfg.dec_hidden, q_dim)).astype(np.float32)
+    weights[lp + "self_attention.q_norm.weight"] = np.ones(hd, dtype=np.float32)
+    weights[lp + "self_attention.k_norm.weight"] = np.ones(hd, dtype=np.float32)
+    weights[lp + "cross_norm.weight"] = np.ones(cfg.dec_hidden, dtype=np.float32)
+    weights[lp + "cross_attention.q_proj.weight"] = rng.normal(0.0, 0.1, (q_dim, cfg.dec_hidden)).astype(np.float32)
+    weights[lp + "cross_attention.k_proj.weight"] = rng.normal(0.0, 0.1, (q_dim, cfg.enc_hidden)).astype(np.float32)
+    weights[lp + "cross_attention.v_proj.weight"] = rng.normal(0.0, 0.1, (q_dim, cfg.enc_hidden)).astype(np.float32)
+    weights[lp + "cross_attention.o_proj.weight"] = rng.normal(0.0, 0.1, (cfg.dec_hidden, q_dim)).astype(np.float32)
+    weights[lp + "cross_attention.q_norm.weight"] = np.ones(hd, dtype=np.float32)
+    weights[lp + "cross_attention.k_norm.weight"] = np.ones(hd, dtype=np.float32)
+    weights[lp + "ffn_norm.weight"] = np.ones(cfg.dec_hidden, dtype=np.float32)
+    weights[lp + "ffn.gate_proj.weight"] = rng.normal(0.0, 0.1, (cfg.dec_ffn, cfg.dec_hidden)).astype(np.float32)
+    weights[lp + "ffn.up_proj.weight"] = rng.normal(0.0, 0.1, (cfg.dec_ffn, cfg.dec_hidden)).astype(np.float32)
+    weights[lp + "ffn.down_proj.weight"] = rng.normal(0.0, 0.1, (cfg.dec_hidden, cfg.dec_ffn)).astype(np.float32)
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "tokenizer.json").write_text(
+        json.dumps({"model": {"vocab": vocab_map}, "added_tokens": []}), encoding="utf-8"
+    )
+    stock_st = model_dir / "model.stock.safetensors"
+    save_file(weights, str(stock_st), metadata={"residual_stream_scale": "64"})
+    stock_sha = sha256_file(stock_st)
+
+    edit_key = lp + "ffn.down_proj.weight"
+    stage_name = "cohere_sidecar_vjp_L0"
+    edited_tensor = (weights[edit_key] + 0.04).astype(np.float32)
+    deltas_sha = save_safetensors_numpy(
+        model_dir / "weight_edit_deltas.safetensors",
+        {edit_key: edited_tensor},
+        metadata=derived_safetensors_metadata(stage_name, stock_sha),
+    )
+    (model_dir / "weight_edit_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": "cohere_weight_edit_v1",
+                "stage": stage_name,
+                "source_sha256": stock_sha,
+                "deltas_checkpoint": "weight_edit_deltas.safetensors",
+                "deltas_sha256": deltas_sha,
+                "tensors": {edit_key: {"applied_delta_frob_norm": 0.20}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out_q4_skipped"
+    out_dir.mkdir()
+    vp, _ = exp.export_cpu_head_and_vocab(
+        model_dir,
+        weights,
+        cfg,
+        out_dir,
+        decoder_q4_policy=DecoderQ4Policy.ALL,
+        skipped_encoder_layers=[17, 19],
+    )
+    rec_rep, deltas = exp.reconcile_derived_cpu_head(
+        model_dir,
+        out_dir,
+        stock_path=stock_st,
+        stock_weights=weights,
+        cfg=cfg,
+        vocab_payload=vp,
+        pre_existing_heads=[],
+        decoder_q4_policy=DecoderQ4Policy.ALL,
+    )
+    assert rec_rep["reconciled"] is True
+    assert edit_key in deltas and np.allclose(deltas[edit_key], 0.04, atol=1e-6)
+    saved_vocab = json.loads((out_dir / "cohere_vocab.json").read_text(encoding="utf-8"))
+    assert saved_vocab["skipped_encoder_layers"] == [17, 19]
+
+    # Tampered deltas_sha256 fails closed.
+    (model_dir / "weight_edit_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": "cohere_weight_edit_v1",
+                "stage": stage_name,
+                "source_sha256": stock_sha,
+                "deltas_checkpoint": "weight_edit_deltas.safetensors",
+                "deltas_sha256": "0" * 64,
+                "tensors": {edit_key: {"applied_delta_frob_norm": 0.20}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="deltas_sha256"):
+        exp.reconcile_derived_cpu_head(
+            model_dir,
+            out_dir,
+            stock_path=stock_st,
+            stock_weights=weights,
+            cfg=cfg,
+            vocab_payload=vp,
+            pre_existing_heads=[],
+            decoder_q4_policy=DecoderQ4Policy.ALL,
+        )
