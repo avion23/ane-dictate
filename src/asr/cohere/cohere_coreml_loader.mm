@@ -617,6 +617,7 @@ bool prewarm_cohere_stages(const std::vector<fs::path> &stage_paths, const char 
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
         const size_t stage_before_e5 = count_compiled_e5_bundles(ios_env.os_ver);
         const uint64_t stage_before_fp = darwin_phys_footprint_bytes();
+        uint64_t observed_stage_delta = 0;
 #endif
         bool fell_back = false;
         bool did_cold_compile = false;
@@ -629,6 +630,7 @@ bool prewarm_cohere_stages(const std::vector<fs::path> &stage_paths, const char 
 #if !TARGET_OS_SIMULATOR
                 const size_t stage_after_e5 = count_compiled_e5_bundles(ios_env.os_ver);
                 const uint64_t stage_loaded_fp = darwin_phys_footprint_bytes();
+                observed_stage_delta = (stage_loaded_fp > stage_before_fp) ? (stage_loaded_fp - stage_before_fp) : 0;
                 did_cold_compile = (stage_after_e5 > stage_before_e5);
                 fell_back = e5rt::did_stage_fall_back_to_cpu(stage_before_e5, stage_after_e5, stage_before_fp,
                                                              stage_loaded_fp);
@@ -666,7 +668,9 @@ bool prewarm_cohere_stages(const std::vector<fs::path> &stage_paths, const char 
             sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/false, ios_env.os_ver, ios_env.vault_root);
             throw_ane_cpu_fallback_error();
         }
-        if (did_cold_compile && (k + 1) < k_cnt && os_proc_available_memory() < (32ULL << 20)) {
+        if (e5rt::should_yield_after_cold_prewarm_stage(did_cold_compile, k + 1, k_cnt,
+                                                         static_cast<uint64_t>(os_proc_available_memory()),
+                                                         observed_stage_delta)) {
             // Low-RAM (< 64 MiB) iOS app extensions retain ~5-8 MiB of CoreML/MIL compiler singletons per cold
             // stage compile (~27 MiB peak against RunningBoard's 35 MiB per-process Jetsam ceiling). Yield
             // cleanly after persisting 1 newly compiled stage so the host recycles the AppExtensionProcess and
@@ -1220,7 +1224,8 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         // and weight mmap overlap behind ANECompilerService's global serial queue (saving ~1.8-2 s and ~40 MB peak
         // on macOS vs serial, and dropping synchronous F_RDADVISE's ~1.02 s iOS stall). Low-RAM appex workers
         // remain strictly serialized stage-by-stage ahead of cpu_head.safetensors.
-        if (!large_e5_warm || avail_bytes < (12ULL << 20)) {
+        if (e5rt::should_force_serial_cold_load(large_e5_warm, static_cast<uint64_t>(avail_bytes),
+                                                e5rt::kWarmStageLoadProjectedDeltaBytes)) {
             bool load_small_now = load_small;
             bool t32_skipped_cold = false;
             std::optional<PrecheckedIosE5State> prechecked_small;

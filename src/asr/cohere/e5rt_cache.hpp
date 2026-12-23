@@ -22,8 +22,47 @@ inline constexpr uint64_t kMaxVaultSubBundleBytes = (4ULL << 20);
 inline constexpr size_t kDefaultMaxE5Entries = 128;
 static_assert(kDefaultMaxE5Entries >= 128);
 inline constexpr uint64_t kIosDualBucketMinAvailBytes = (512ULL << 20);
+inline constexpr uint64_t kSpeechWorkerPrewarmStageTransientPeakBytes = (24ULL << 20);
+inline constexpr uint64_t kSpeechWorkerPrewarmRetainedPerStageBytes = (6ULL << 20);
+inline constexpr uint64_t kSpeechWorkerPrewarmSafetyMarginBytes = (4ULL << 20);
+inline constexpr uint64_t kWarmStageLoadProjectedDeltaBytes = (12ULL << 20);
 inline constexpr size_t kDefaultMaxPlanCacheFiles = 8;
 inline constexpr size_t kDefaultMaxWarmStampFiles = 8;
+
+// Projected-peak yield gate for low-RAM SpeechWorker cold prewarm: yields after persisting a newly compiled stage
+// when remaining available memory cannot cover max(observed_delta, 24 MiB) + 6 MiB retained + 4 MiB safety margin.
+constexpr bool should_yield_after_cold_prewarm_stage(bool did_cold_compile, size_t next_stage_index, size_t stage_count,
+                                                     uint64_t avail_bytes,
+                                                     uint64_t observed_stage_peak_delta_bytes) noexcept {
+    if (!did_cold_compile || next_stage_index >= stage_count)
+        return false;
+    const uint64_t base_peak = observed_stage_peak_delta_bytes > kSpeechWorkerPrewarmStageTransientPeakBytes
+                                   ? observed_stage_peak_delta_bytes
+                                   : kSpeechWorkerPrewarmStageTransientPeakBytes;
+    const uint64_t projected_next_peak =
+        base_peak + kSpeechWorkerPrewarmRetainedPerStageBytes + kSpeechWorkerPrewarmSafetyMarginBytes;
+    return avail_bytes < projected_next_peak;
+}
+
+static_assert(!should_yield_after_cold_prewarm_stage(false, 1, 3, 0, 0));
+static_assert(!should_yield_after_cold_prewarm_stage(true, 3, 3, 0, 0));
+static_assert(!should_yield_after_cold_prewarm_stage(true, 4, 3, 0, 0));
+static_assert(should_yield_after_cold_prewarm_stage(true, 1, 3, (34ULL << 20) - 1, 0));
+static_assert(!should_yield_after_cold_prewarm_stage(true, 1, 3, 34ULL << 20, 0));
+static_assert(should_yield_after_cold_prewarm_stage(true, 1, 3, 36ULL << 20, 30ULL << 20));
+static_assert(!should_yield_after_cold_prewarm_stage(true, 1, 3, 40ULL << 20, 30ULL << 20));
+
+// Forces serial cold load path when the large bucket E5 cache is cold or available memory is below projected delta.
+constexpr bool should_force_serial_cold_load(bool large_e5_warm, uint64_t avail_bytes,
+                                             uint64_t projected_load_delta_bytes) noexcept {
+    return !large_e5_warm || avail_bytes < projected_load_delta_bytes;
+}
+
+static_assert(should_force_serial_cold_load(false, 1024ULL << 20, kWarmStageLoadProjectedDeltaBytes));
+static_assert(should_force_serial_cold_load(true, kWarmStageLoadProjectedDeltaBytes - 1,
+                                            kWarmStageLoadProjectedDeltaBytes));
+static_assert(!should_force_serial_cold_load(true, kWarmStageLoadProjectedDeltaBytes,
+                                             kWarmStageLoadProjectedDeltaBytes));
 
 // On iOS, secondary t32 loading is safe only for shared-weight MultiFunction stages when
 // os_proc_available_memory() has >= 512 MiB headroom (preventing Jetsam OOM in low-RAM extensions

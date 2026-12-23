@@ -39,8 +39,20 @@ _MIL_DTYPE_TO_BLOB: dict[str, tuple[int, int]] = {
     "uint8": (3, 8),
     "int8": (4, 8),
     "int4": (8, 4),
+    "uint1": (9, 1),
+    "uint2": (10, 2),
     "uint4": (11, 4),
     "uint3": (12, 3),
+    "uint6": (13, 6),
+}
+
+_SUBBYTE_BLOB_BITS: dict[int, int] = {
+    8: 4,
+    9: 1,
+    10: 2,
+    11: 4,
+    12: 3,
+    13: 6,
 }
 
 
@@ -156,7 +168,7 @@ def index_milblob_v2(mm: mmap.mmap, blob_path: Path) -> dict[int, tuple[int, int
                 f"{blob_path}: invalid MILBlob extent at offset {off} "
                 f"(data_start={data_start}, payload_bytes={payload_bytes}, file_size={size})"
             )
-        if dtype not in (8, 11, 12) and padding_bits:
+        if dtype not in _SUBBYTE_BLOB_BITS and padding_bits:
             raise ValueError(f"{blob_path}: invalid padding_bits={padding_bits} at offset {off}")
         if dtype == 1:
             if payload_bytes % 2 != 0:
@@ -172,16 +184,14 @@ def index_milblob_v2(mm: mmap.mmap, blob_path: Path) -> dict[int, tuple[int, int
                 scratch_u32 = np.empty(_FINITE_CHUNK_ELEMS, dtype=np.uint32)
             if not _is_fp32_buffer_all_finite(mm, data_start, payload_bytes // 4, scratch_u32):
                 raise ValueError(f"{blob_path}: non-finite FP32 weight record at offset {off}")
-        elif dtype in (8, 11):
-            if padding_bits >= 8 or padding_bits % 4 != 0 or payload_bytes * 8 <= padding_bits:
-                raise ValueError(f"{blob_path}: invalid 4-bit padding_bits={padding_bits} at offset {off}")
-        elif dtype == 12:
+        elif dtype in _SUBBYTE_BLOB_BITS:
+            elem_bits = _SUBBYTE_BLOB_BITS[dtype]
             if (
                 padding_bits >= 8
                 or payload_bytes * 8 <= padding_bits
-                or (payload_bytes * 8 - padding_bits) % 3 != 0
+                or (payload_bytes * 8 - padding_bits) % elem_bits != 0
             ):
-                raise ValueError(f"{blob_path}: invalid 3-bit padding_bits={padding_bits} at offset {off}")
+                raise ValueError(f"{blob_path}: invalid {elem_bits}-bit padding_bits={padding_bits} at offset {off}")
         elif dtype not in (3, 4):
             raise ValueError(f"{blob_path}: unsupported MILBlob dtype {dtype} at offset {off}")
         records[off] = (dtype, payload_bytes, data_start, padding_bits)
@@ -226,14 +236,20 @@ def decode_milblob_tensor(
         arr = unpacked[:n_elems]
         if dtype == 8:
             arr = ((arr.astype(np.int8) ^ np.int8(8)) - np.int8(8)).astype(np.int8)
-    elif dtype == 12:
+    elif dtype in (9, 10, 12, 13):
+        elem_bits = _SUBBYTE_BLOB_BITS[dtype]
         raw = np.frombuffer(mm, dtype=np.uint8, count=payload_bytes, offset=data_start)
         bits = np.unpackbits(raw, bitorder="little")
         n_bits = payload_bytes * 8 - padding_bits
-        if n_bits % 3 != 0:
-            raise ValueError(f"MILBlob offset {offset}: 3-bit payload has {n_bits} bits (not divisible by 3)")
-        b3 = bits[:n_bits].reshape(-1, 3)
-        arr = (b3[:, 0] | (b3[:, 1] << 1) | (b3[:, 2] << 2)).astype(np.uint8)
+        if n_bits % elem_bits != 0:
+            raise ValueError(
+                f"MILBlob offset {offset}: {elem_bits}-bit payload has {n_bits} bits (not divisible by {elem_bits})"
+            )
+        bg = bits[:n_bits].reshape(-1, elem_bits)
+        acc = np.zeros(bg.shape[0], dtype=np.uint8)
+        for bit_i in range(elem_bits):
+            acc |= bg[:, bit_i] << np.uint8(bit_i)
+        arr = acc
     else:
         raise ValueError(f"Unsupported MILBlob dtype {dtype} at offset {offset}")
     if arr.size != numel:

@@ -3175,6 +3175,28 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
               "e5rt: warm load uses dedicated full-overlap path, not cold final-stage hook");
         check(!e5rt::should_overlap_head_on_cold_final_stage(false, 0, 4ULL << 30),
               "e5rt: zero-stage cold load never overlaps head");
+
+        // Item #16: projected-peak yield gate for low-RAM cold prewarm & serial cold load gate.
+        check(!e5rt::should_yield_after_cold_prewarm_stage(false, 1, 3, 0, 0),
+              "e5rt: yield gate false when no cold compile occurred");
+        check(!e5rt::should_yield_after_cold_prewarm_stage(true, 3, 3, 0, 0),
+              "e5rt: yield gate false on final stage");
+        check(e5rt::should_yield_after_cold_prewarm_stage(true, 1, 3, (34ULL << 20) - 1, 0),
+              "e5rt: yield gate triggers below default 24+6+4 = 34 MiB projected peak");
+        check(!e5rt::should_yield_after_cold_prewarm_stage(true, 1, 3, 34ULL << 20, 0),
+              "e5rt: yield gate allows continuation at exact 34 MiB projected peak");
+        check(e5rt::should_yield_after_cold_prewarm_stage(true, 1, 3, 36ULL << 20, 30ULL << 20),
+              "e5rt: yield gate raises threshold when observed stage delta exceeds 24 MiB");
+        check(!e5rt::should_yield_after_cold_prewarm_stage(true, 1, 3, 40ULL << 20, 30ULL << 20),
+              "e5rt: yield gate passes when avail meets observed 30+6+4 = 40 MiB projected peak");
+        check(e5rt::should_force_serial_cold_load(false, 2ULL << 30, e5rt::kWarmStageLoadProjectedDeltaBytes),
+              "e5rt: forces serial cold load when large E5 cache is cold");
+        check(e5rt::should_force_serial_cold_load(true, e5rt::kWarmStageLoadProjectedDeltaBytes - 1,
+                                                  e5rt::kWarmStageLoadProjectedDeltaBytes),
+              "e5rt: forces serial cold load when avail is below projected warm load delta");
+        check(!e5rt::should_force_serial_cold_load(true, e5rt::kWarmStageLoadProjectedDeltaBytes,
+                                                   e5rt::kWarmStageLoadProjectedDeltaBytes),
+              "e5rt: permits warm load path when avail meets projected warm load delta");
     }
 
     // 5. Cold storage preflight threshold checks & CPU fallback footprint detector.

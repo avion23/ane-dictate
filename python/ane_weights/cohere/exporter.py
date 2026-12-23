@@ -402,6 +402,7 @@ def export_cohere_bundle(
     skip_enc_layers: Sequence[int] | None = None,
     stock_sha256: str | None = None,
     verify_manifest_sha256: bool = True,
+    emit_weight_receipt: bool = True,
 ) -> dict[str, object]:
     """Exports a complete Cohere Transcribe 2.0 (2.0B 48L) CoreML ANE bundle + CPU Matrix8 head."""
     buckets = tuple(int(b) for b in buckets)
@@ -417,12 +418,32 @@ def export_cohere_bundle(
     clean_calib_audio: list[np.ndarray] | None = None
     loaded_calib_audio: list[np.ndarray] | None = None
     calib_clip_weights: list[float] | None = None
+    calib_leakage_audit: dict[str, object] | None = None
     raw_calib_count = 0
     if gptq_w4:
         if precision != "q4":
             raise ValueError(f"--gptq-w4 requires precision='q4', got {precision!r}")
         if calib_dir is None and not calib_clips:
             raise FileNotFoundError("Calibration corpus required for --gptq-w4 (pass --calib-dir or --calib-clips)")
+        if calib_dir is not None:
+            from ane_weights.corpus_audit import audit_calibration_against_eval
+            from ane_weights.interp.checkpoint import sanitize_portable_paths
+
+            default_eval_dir = Path.home() / ".cache" / "ane-dictate" / "eval_quality_v1"
+            eval_dirs_to_check = (default_eval_dir,) if default_eval_dir.is_dir() else ()
+            calib_leakage_audit = sanitize_portable_paths(
+                audit_calibration_against_eval(
+                    calib_dir,
+                    eval_dirs=eval_dirs_to_check,
+                    check_builtin_eval=True,
+                )
+            )
+            if not calib_leakage_audit["passed"]:
+                raise ValueError(
+                    "Calibration corpus failed leakage audit against eval sets: "
+                    f"wav_overlaps={len(calib_leakage_audit['wav_sha256_overlaps'])}, "
+                    f"transcript_overlaps={len(calib_leakage_audit['transcript_overlaps'])}"
+                )
         from ane_weights.gptq import load_calibration_clips
 
         clean_calib_audio = load_calibration_clips(
@@ -755,6 +776,17 @@ def export_cohere_bundle(
             "buckets": {},
         }
         if gptq_report is not None:
+            if calib_leakage_audit is not None:
+                from ane_weights.interp.checkpoint import sanitize_portable_paths
+
+                gptq_report = sanitize_portable_paths(
+                    {
+                        **gptq_report,
+                        "calib_clip_hashes": list(calib_leakage_audit["calib_clip_hashes"]),
+                        "calib_languages": list(calib_leakage_audit["calib_languages"]),
+                        "leakage_audit": calib_leakage_audit,
+                    }
+                )
             report["gptq_w4"] = gptq_report
         stage_bytes_by_bucket: dict[int, list[int]] = {t_cap: [] for t_cap in buckets}
         if multifunction:
@@ -957,7 +989,9 @@ def export_cohere_bundle(
     report["jetsam_budget"] = validate_bundle_jetsam_budget(
         cfg, precision=precision, cpu_head_bytes=cpu_head_bytes, stage_bytes_by_bucket=stage_bytes_by_bucket
     )
-    report["canonical_weight_guard"] = run_canonical_weight_guard_gate(out_dir, ane_fp16=True, emit_receipt=True)
+    report["canonical_weight_guard"] = run_canonical_weight_guard_gate(
+        out_dir, ane_fp16=True, emit_receipt=emit_weight_receipt
+    )
     (out_dir / "plan_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     write_cohere_bundle_manifest(out_dir, precision=precision)
     if verify_manifest_sha256:

@@ -196,10 +196,15 @@ def _resolve_coreml_stage_files(stage_dir: Path) -> tuple[Path, Path] | None:
     direct_blob = stage_dir / "weights" / "weight.bin"
     if direct_mil.is_file() and direct_blob.is_file():
         return direct_mil, direct_blob
-    pkg_mil = stage_dir / "Data" / "com.apple.CoreML" / "model.mil"
-    pkg_blob = stage_dir / "Data" / "com.apple.CoreML" / "weights" / "weight.bin"
-    if pkg_mil.is_file() and pkg_blob.is_file():
-        return pkg_mil, pkg_blob
+    pkg_root = stage_dir / "Data" / "com.apple.CoreML"
+    pkg_blob = pkg_root / "weights" / "weight.bin"
+    if pkg_blob.is_file():
+        pkg_mil = pkg_root / "model.mil"
+        if pkg_mil.is_file():
+            return pkg_mil, pkg_blob
+        pkg_spec = pkg_root / "model.mlmodel"
+        if pkg_spec.is_file():
+            return pkg_spec, pkg_blob
     return None
 
 
@@ -629,6 +634,53 @@ def _audit_coreml_stage(
             0,
         )
     mil_path, blob_path = pair
+    if mil_path.name == "model.mlmodel":
+        try:
+            if mil_path.stat().st_size < 16:
+                return (
+                    [{"code": "corrupt_coreml_stage", "target": stage_dir.name, "detail": "truncated model.mlmodel"}],
+                    [],
+                    0,
+                )
+            with blob_path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                records = index_milblob_v2(mm, blob_path)
+                checked_blobs = 0
+                non_zero_records = 0
+                for off, (rec_dt, pbytes, dstart, _pad) in sorted(records.items()):
+                    checked_blobs += 1
+                    if rec_dt == 1:
+                        arr = np.frombuffer(mm, dtype="<f2", count=pbytes // 2, offset=dstart).astype(np.float32)
+                        amax = float(np.max(np.abs(arr))) if arr.size > 0 else 0.0
+                        if amax > 0.0:
+                            non_zero_records += 1
+                        if ane_fp16 and amax > ANE_FP16_SAFE_MAX:
+                            blocking.append(
+                                {
+                                    "code": "ane_fp16_mac_overflow",
+                                    "target": f"{stage_dir.name}:off={off}",
+                                    "max_abs": round(amax, 3),
+                                }
+                            )
+                    elif rec_dt == 2:
+                        arr32 = np.frombuffer(mm, dtype="<f4", count=pbytes // 4, offset=dstart)
+                        if arr32.size > 0 and float(np.max(np.abs(arr32))) > 0.0:
+                            non_zero_records += 1
+                    elif rec_dt == 4:
+                        q_i8 = np.frombuffer(mm, dtype=np.int8, count=pbytes, offset=dstart)
+                        if bool(np.any(q_i8 == -128)):
+                            blocking.append(
+                                {"code": "forbidden_int8_neg128", "target": f"{stage_dir.name}:off={off}"}
+                            )
+                        if bool(np.any(q_i8 != 0)):
+                            non_zero_records += 1
+                    else:
+                        non_zero_records += 1
+                if checked_blobs > 0 and non_zero_records == 0:
+                    blocking.append({"code": "dead_zero_tensor", "target": f"{stage_dir.name}:weight.bin"})
+        except (OSError, ValueError, struct.error) as exc:
+            blocking.append({"code": "corrupt_coreml_stage", "target": stage_dir.name, "detail": str(exc)})
+            return blocking, [], 0
+        return blocking, advisory, checked_blobs
     try:
         funcs = parse_mil_functions(mil_path)
         seen_lut_offsets: set[int] = set()
@@ -721,7 +773,7 @@ def _audit_coreml_stage(
                             seen_lut_offsets.add(lut_off)
                             n_g = int(lut_arr.shape[0])
                             k_lut = int(lut_arr.size // n_g)
-                            if k_lut in (8, 16) and float(np.max(np.abs(lut_arr))) > 0.0:
+                            if k_lut in (2, 4, 8, 16, 64) and float(np.max(np.abs(lut_arr))) > 0.0:
                                 lut_2d = lut_arr.reshape(n_g, k_lut)
                                 dup_g = sum(1 for g_i in range(n_g) if np.unique(lut_2d[g_i]).size < k_lut)
                                 if dup_g > 0:
@@ -1031,8 +1083,16 @@ def _compute_receipt_seal(body: Mapping[str, Any]) -> str:
 
 
 def _default_receipt_path(target: Path, artifact_sha256: str) -> Path:
+    fname = f"{target.name}.{artifact_sha256[:12]}.receipt.json"
+    env_override = os.environ.get("ANE_WEIGHT_RECEIPTS_DIR", "").strip()
+    if env_override:
+        return Path(env_override).expanduser().resolve() / fname
+    tmp_roots = (Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve())
+    resolved = target.expanduser().resolve()
+    if any(resolved.is_relative_to(r) for r in tmp_roots):
+        return resolved.parent / ".weight-receipts" / fname
     cache_dir = Path.home() / "Library" / "Caches" / "ane-dictate" / "weight-receipts"
-    return cache_dir / f"{target.name}.{artifact_sha256[:12]}.receipt.json"
+    return cache_dir / fname
 
 
 def emit_weight_guard_receipt(

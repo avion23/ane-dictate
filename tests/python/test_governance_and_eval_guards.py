@@ -110,3 +110,133 @@ def test_select_voices_strict_and_paired_cluster_id() -> None:
     row_a = {"cluster_id": "de:Anna"}
     row_b = {"cluster_id": "de:Anna"}
     assert asr_stats.paired_cluster_id(row_a, row_b, "lang_de_00") == "cluster_id:de:Anna"
+
+
+def test_14lang_calibration_manifest_and_leakage_audit(tmp_path: Path) -> None:
+    import hashlib
+    import json
+    from collections import Counter
+
+    import numpy as np
+
+    from ane_weights import corpus_audit, gptq
+    from ane_weights.audio import write_wav_f32
+    from ane_weights.cohere.spec import COHERE_SUPPORTED_LANGUAGES
+
+    assert set(gptq.CALIBRATION_LANGUAGES) == set(COHERE_SUPPORTED_LANGUAGES)
+    assert len(gptq.CALIBRATION_LANGUAGES) == 14
+    assert len(gptq.CALIBRATION_PROMPTS) == 20
+    assert len(gptq.MULTILINGUAL_CALIBRATION_PROMPTS) == 42
+    lang_counts = Counter(lang for lang, _, _ in gptq.MULTILINGUAL_CALIBRATION_PROMPTS)
+    assert all(lang_counts[lang] == 3 for lang in COHERE_SUPPORTED_LANGUAGES)
+    assert set(gptq.CALIBRATION_LOCALE_VOICES.keys()) == set(COHERE_SUPPORTED_LANGUAGES)
+
+    full_sched = gptq.calibration_prompt_schedule()
+    assert len(full_sched) == 62
+    assert {lang for lang, _, _, _ in full_sched} == set(COHERE_SUPPORTED_LANGUAGES)
+
+    # Generate all 62 clips (covers all 14 languages) with a synthetic stub and verify manifest.json SHA-256.
+    calib_dir = tmp_path / "calib_14lang"
+
+    def _stub_synth(text: str, wav_path: Path, voice: str | None, rate: int) -> np.ndarray:
+        t = np.linspace(0.0, 0.5, 8000, dtype=np.float32)
+        freq = 180.0 + (int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:6], 16) % 600)
+        return (0.15 * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
+
+    gptq.generate_calibration_clips(calib_dir, num_clips=None, seed=123, synthesizer=_stub_synth)
+    manifest_p = calib_dir / "manifest.json"
+    assert manifest_p.is_file()
+    rows = json.loads(manifest_p.read_text(encoding="utf-8"))
+    assert len(rows) == 62
+    assert {r["lang"] for r in rows} == set(COHERE_SUPPORTED_LANGUAGES)
+    for row in rows:
+        wav_p = calib_dir / row["wav"]
+        assert not Path(row["wav"]).is_absolute()
+        assert row["split"] == "calib"
+        assert row["sha256"] == hashlib.sha256(wav_p.read_bytes()).hexdigest()
+
+    # Clean audit against built-in eval splits passes with zero overlaps and portable keys only.
+    audit_ok = corpus_audit.audit_calibration_against_eval(calib_dir, check_builtin_eval=True)
+    assert audit_ok["passed"] is True
+    assert audit_ok["calib_clip_count"] == 62
+    assert set(audit_ok["calib_languages"]) == set(COHERE_SUPPORTED_LANGUAGES)
+    assert len(audit_ok["calib_clip_hashes"]) == 62
+    assert audit_ok["wav_sha256_overlaps"] == []
+    assert audit_ok["transcript_overlaps"] == []
+    users_prefix = "/" + "Users" + "/"
+    assert users_prefix not in json.dumps(audit_ok)
+
+    # Inject a WAV SHA-256 collision into a synthetic eval dir and verify detection.
+    eval_wav_dir = tmp_path / "eval_wav_dup"
+    eval_wav_dir.mkdir()
+    dup_wav = eval_wav_dir / "dup.wav"
+    dup_wav.write_bytes((calib_dir / rows[0]["wav"]).read_bytes())
+    (eval_wav_dir / "manifest.json").write_text(
+        json.dumps([{"id": "dup_0", "wav": "dup.wav", "lang": "en", "ref": "unrelated sentence"}]),
+        encoding="utf-8",
+    )
+    audit_wav_dup = corpus_audit.audit_calibration_against_eval(
+        calib_dir, eval_dirs=(eval_wav_dir,), check_builtin_eval=False
+    )
+    assert audit_wav_dup["passed"] is False
+    assert len(audit_wav_dup["wav_sha256_overlaps"]) == 1
+
+    # Inject a non-Latin transcript collision (ja) with differing punctuation and verify detection.
+    ja_row = next(r for r in rows if r["lang"] == "ja")
+    eval_txt_dir = tmp_path / "eval_txt_dup"
+    eval_txt_dir.mkdir()
+    other_wav = eval_txt_dir / "other.wav"
+    write_wav_f32(other_wav, np.full(4000, 0.05, dtype=np.float32))
+    (eval_txt_dir / "manifest.json").write_text(
+        json.dumps([{"id": "ja_dup", "wav": "other.wav", "lang": "ja", "ref": ja_row["text"].rstrip("。")}]),
+        encoding="utf-8",
+    )
+    audit_txt_dup = corpus_audit.audit_calibration_against_eval(
+        calib_dir, eval_dirs=(eval_txt_dir,), check_builtin_eval=False
+    )
+    assert audit_txt_dup["passed"] is False
+    assert len(audit_txt_dup["transcript_overlaps"]) == 1
+    assert audit_txt_dup["transcript_overlaps"][0]["calib_lang"] == "ja"
+
+
+def test_exporter_gptq_report_fails_loud_on_leakage_and_surfaces_rtn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    import numpy as np
+
+    from ane_weights import corpus_audit, gptq
+    from ane_weights.cohere import exporter
+
+    calib_dir = tmp_path / "calib_leak"
+    gptq.generate_calibration_clips(
+        calib_dir,
+        num_clips=2,
+        seed=7,
+        synthesizer=lambda *_: np.linspace(-0.1, 0.1, 4000, dtype=np.float32),
+    )
+    # Fail-loud check: when audit_calibration_against_eval returns passed=False, exporter raises ValueError.
+    monkeypatch.setattr(
+        corpus_audit,
+        "audit_calibration_against_eval",
+        lambda *a, **kw: {
+            "passed": False,
+            "calib_clip_count": 2,
+            "calib_languages": ["en"],
+            "calib_clip_hashes": ["deadbeef"],
+            "wav_sha256_overlaps": [{"calib_id": "calib_00"}],
+            "transcript_overlaps": [],
+        },
+    )
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps({}), encoding="utf-8")
+    with pytest.raises(ValueError, match="leakage audit"):
+        exporter.export_cohere_bundle(
+            model_dir,
+            tmp_path / "out",
+            precision="q4",
+            gptq_w4=True,
+            calib_dir=calib_dir,
+        )

@@ -130,8 +130,9 @@ CALIBRATION_PROMPTS: tuple[tuple[str, int, str], ...] = (
 )
 
 
-# Calibration prompts in the six languages the health gates hold a WER ceiling for, three each. Disjoint from
-# CALIBRATION_PROMPTS, tts_corpus, bench/latency.py and every evaluation set
+# Calibration prompts in all 14 Cohere-supported languages, three each (42 total; 62 with CALIBRATION_PROMPTS).
+# First six stay EN/DE/FR/ES/IT/NL so calibration_prompt_schedule(12) still covers the six EU gate languages.
+# Disjoint from CALIBRATION_PROMPTS, tts_corpus, bench/latency.py and every evaluation set
 # (eval/quality.py, eval/multilingual.py, eval/health_gates.py): (language, words per minute, text).
 MULTILINGUAL_CALIBRATION_PROMPTS: tuple[tuple[str, int, str], ...] = (
     ("en", 175, "The lighthouse keeper logged seventeen passing freighters before the fog rolled in."),
@@ -152,8 +153,48 @@ MULTILINGUAL_CALIBRATION_PROMPTS: tuple[tuple[str, int, str], ...] = (
     ("es", 165, "Los pescadores regresan al puerto cuando empieza a soplar el viento del norte."),
     ("it", 160, "I pescatori rientrano in porto quando il vento comincia a soffiare da nord."),
     ("nl", 160, "De vissers keren terug naar de haven zodra de wind uit het noorden opsteekt."),
+    # Additional 8 Cohere languages (ar, el, ja, ko, pl, pt, vi, zh), 3 disjoint prompts each.
+    ("ar", 170, "سجل مراقب المنارة سبع سفن شحن قبل نزول الضباب الكثيف على الميناء."),
+    ("ar", 180, "يرجى إرسال التقرير المحدث إلى المهندس قبل مساء يوم الخميس."),
+    ("ar", 165, "يجمع الباحثون عينات المياه من النهر الجبلي كل صباح مبكر."),
+    ("el", 170, "Ο φάρος στο λιμάνι φωτίζει τα καράβια όταν πέφτει πυκνή ομίχλη."),
+    ("el", 180, "Παρακαλώ στείλτε τα διορθωμένα σχέδια στον αρχιτέκτονα πριν την Παρασκευή."),
+    ("el", 165, "Οι ψαράδες επιστρέφουν στο λιμάνι μόλις αρχίζει να φυσάει βοριάς."),
+    ("ja", 170, "港の灯台守は霧が降りる前に七隻の貨物船を記録しました。"),
+    ("ja", 180, "木曜日の夕方までに修正された図面を担当者へ送ってください。"),
+    ("ja", 165, "研究員は早朝に山の川から水質の標本を採取します。"),
+    ("ko", 170, "등대지기는 안개가 끼기 전에 화물선 일곱 척을 기록했습니다."),
+    ("ko", 180, "목요일 저녁까지 수정된 설계 도면을 담당자에게 보내 주세요."),
+    ("ko", 165, "연구원들은 이른 아침마다 산골 계곡에서 수질 시료를 채취합니다."),
+    ("pl", 170, "Latarnik zanotował siedem statków towarowych zanim nad portem opadła gęsta mgła."),
+    ("pl", 180, "Proszę wysłać poprawiony projekt do inspektora przed czwartkowym wieczorem."),
+    ("pl", 165, "Rybacy wracają do portu gdy tylko zaczyna wiać silny wiatr z północy."),
+    ("pt", 170, "O faroleiro registou sete navios cargueiros antes de o nevoeiro cobrir o porto."),
+    ("pt", 180, "Poderia enviar a planta revista ao engenheiro até quinta-feira à noite?"),
+    ("pt", 165, "Os pescadores regressam à doca quando o vento do norte começa a soprar."),
+    ("vi", 170, "Người gác hải đăng ghi lại bảy tàu chở hàng trước khi sương mù phủ kín cảng."),
+    ("vi", 180, "Vui lòng gửi bản vẽ đã chỉnh sửa cho kỹ sư trước tối thứ Năm."),
+    ("vi", 165, "Các nhà nghiên cứu lấy mẫu nước suối vào mỗi buổi sáng sớm trên núi."),
+    ("zh", 170, "灯塔守望员在浓雾笼罩港口前记录了七艘货轮的航行时间。"),
+    ("zh", 180, "请在周四傍晚之前将修改后的图纸发送给负责工程师。"),
+    ("zh", 165, "研究人员每天清晨都在高山溪流旁采集水质样本。"),
 )
-CALIBRATION_LANGUAGES: tuple[str, ...] = ("en", "de", "fr", "es", "it", "nl")
+CALIBRATION_LANGUAGES: tuple[str, ...] = (
+    "en",
+    "de",
+    "fr",
+    "es",
+    "it",
+    "nl",
+    "ar",
+    "el",
+    "ja",
+    "ko",
+    "pl",
+    "pt",
+    "vi",
+    "zh",
+)
 
 # macOS `say` voices of each language by the name `installed_say_voices` lists them under, best first. Names shared
 # by several locales (Eddy, Flo, Reed, ...) are left out: `say -v Eddy` picks a locale of its own choosing.
@@ -164,6 +205,14 @@ CALIBRATION_LOCALE_VOICES: dict[str, tuple[str, ...]] = {
     "es": ("Mónica", "Paulina", "Jorge", "Marisol"),
     "it": ("Alice", "Luca", "Federica", "Paola"),
     "nl": ("Xander", "Ellen", "Claire"),
+    "ar": ("Majed",),
+    "el": ("Melina",),
+    "ja": ("Kyoko",),
+    "ko": ("Yuna",),
+    "pl": ("Zosia",),
+    "pt": ("Joana", "Luciana"),
+    "vi": ("Linh",),
+    "zh": ("Tingting", "Meijia", "Sinji"),
 }
 
 
@@ -237,6 +286,7 @@ def generate_calibration_clips(
     synth = synthesizer if synthesizer is not None else synthesize_say
     installed = installed_say_voices() if synthesizer is None else set()
     raw: list[np.ndarray] = []
+    chosen_voices: list[str | None] = []
 
     def _run(work_dir: Path) -> None:
         picks: dict[str, int] = {}
@@ -256,6 +306,7 @@ def generate_calibration_clips(
                         RuntimeWarning,
                         stacklevel=3,
                     )
+            chosen_voices.append(voice)
             raw.append(np.asarray(synth(text, wav_path, voice, rate), dtype=np.float32))
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -265,10 +316,31 @@ def generate_calibration_clips(
         for idx, clip in enumerate(raw)
     ]
     if calib_dir is not None:
+        manifest_entries: list[dict[str, Any]] = []
+        calib_dir = Path(calib_dir)
+        calib_dir.mkdir(parents=True, exist_ok=True)
         for idx, clip in enumerate(clips):
-            path = calib_dir / f"calib_{idx:02d}.wav"
+            wav_name = f"calib_{idx:02d}.wav"
+            path = calib_dir / wav_name
             write_wav_f32(path, clip)
             clips[idx] = read_wav_f32(path)
+            lang, _, rate, text = schedule[idx]
+            manifest_entries.append(
+                {
+                    "id": f"calib_{idx:02d}",
+                    "wav": wav_name,
+                    "lang": lang,
+                    "voice": chosen_voices[idx],
+                    "rate": rate,
+                    "text": text,
+                    "split": "calib",
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+            )
+        (calib_dir / "manifest.json").write_text(
+            json.dumps(manifest_entries, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
     return clips
 
 

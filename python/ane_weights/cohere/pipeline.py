@@ -924,6 +924,7 @@ def run_cohere_pipeline(
             "q4_plan": None if gptq_w4 else q4_plan,
             "stock_sha256": audit.sha256,
             "verify_manifest_sha256": False,
+            "emit_weight_receipt": False,
         }
         if multifunction:
             export_kwargs["multifunction"] = True
@@ -968,6 +969,20 @@ def run_cohere_pipeline(
         ):
             raise ValueError("Source checkpoint changed during export")
         report["export"] = export_report
+        gptq_meta = export_report.get("gptq_w4")
+        if isinstance(gptq_meta, Mapping):
+            from ane_weights.interp.checkpoint import sanitize_portable_paths
+
+            report["gptq_w4"] = sanitize_portable_paths(
+                {
+                    "mean_mse_gptq": gptq_meta.get("mean_mse_gptq"),
+                    "mean_mse_rtn": gptq_meta.get("mean_mse_rtn"),
+                    "mse_ratio": gptq_meta.get("mse_ratio"),
+                    "calib_clip_hashes": gptq_meta.get("calib_clip_hashes"),
+                    "calib_languages": gptq_meta.get("calib_languages"),
+                    "leakage_audit": gptq_meta.get("leakage_audit"),
+                }
+            )
         rss.mark("exported")
 
         # Step 3b: Direct disk audit of staged `.mlmodelc` + `cpu_head_v2` bundle before eval/promotion.
@@ -979,7 +994,7 @@ def run_cohere_pipeline(
             verify_sha256=True,
         )
         report["canonical_weight_guard"] = run_canonical_weight_guard_gate(
-            staging_bundle, ane_fp16=True, emit_receipt=True
+            staging_bundle, ane_fp16=True, emit_receipt=False
         )
         rss.mark("bundle_verified")
         fsm.dispatch(CoherePipelineEvent.EXPORT_OK)
@@ -1081,6 +1096,10 @@ def run_cohere_pipeline(
                 pub_result = _atomic_promote_dir(staging_bundle, resolved_out)
             report["promoted"] = bool(pub_result["committed"])
             report["publication"] = pub_result
+            if pub_result["committed"]:
+                report["canonical_weight_guard"] = run_canonical_weight_guard_gate(
+                    resolved_out, ane_fp16=True, emit_receipt=True
+                )
             if pub_result["cleanup_error"] is not None:
                 report["cleanup_error"] = pub_result["cleanup_error"]
         else:

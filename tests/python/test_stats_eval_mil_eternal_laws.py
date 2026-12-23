@@ -1023,3 +1023,42 @@ def test_weight_guard_coreml_q8_lut_invariants_and_0644_atomic_permissions(tmp_p
     assert {"negative_quant_scale", "forbidden_int8_neg128", "zero_scale_nonzero_quant"} <= codes
     adv_codes = {i["code"] for i in rep["advisory_issues"]}
     assert "duplicate_lut_centroids" in adv_codes
+
+    # 3. Verify uncompiled .mlpackage (Data/com.apple.CoreML/model.mlmodel + weights/weight.bin),
+    #    1/2/6-bit sub-byte MILBlob dtypes (9, 10, 13), and temp-dir receipt cache isolation.
+    from ane_weights.mil_audit import decode_milblob_tensor, index_milblob_v2
+    from ane_weights.weight_guard_cli import _default_receipt_path, verify_weight_guard_receipt
+
+    pkg_dir = tmp_path / "touch_slm.mlpackage"
+    pkg_core = pkg_dir / "Data" / "com.apple.CoreML"
+    (pkg_core / "weights").mkdir(parents=True)
+    (pkg_core / "model.mlmodel").write_bytes(b"\x08\x0c" + b"coreml_mlprogram_spec_placeholder")
+    u1_payload = np.array([0b10100101], dtype=np.uint8).tobytes()
+    u2_payload = np.array([0b11_10_01_00], dtype=np.uint8).tobytes()
+    u6_payload = np.array([0xFF, 0x0F, 0x00], dtype=np.uint8).tobytes()  # 4 x 6-bit = 24 bits
+    fp16_lut = np.linspace(-0.5, 0.5, 16, dtype=np.float16).tobytes()
+    pkg_blob, pkg_offs = make_milblob(
+        [
+            (9, u1_payload, 0),
+            (10, u2_payload, 0),
+            (13, u6_payload, 0),
+            (1, fp16_lut, 0),
+        ]
+    )
+    pkg_blob_path = pkg_core / "weights" / "weight.bin"
+    pkg_blob_path.write_bytes(pkg_blob)
+    import mmap
+
+    with pkg_blob_path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        recs = index_milblob_v2(mm, pkg_blob_path)
+        assert decode_milblob_tensor(mm, recs, pkg_offs[0], (8,)).tolist() == [1, 0, 1, 0, 0, 1, 0, 1]
+        assert decode_milblob_tensor(mm, recs, pkg_offs[1], (4,)).tolist() == [0, 1, 2, 3]
+        assert decode_milblob_tensor(mm, recs, pkg_offs[2], (4,)).tolist() == [63, 63, 0, 0]
+
+    pkg_rep = audit_weight_artifact(pkg_dir, ane_fp16=True)
+    assert pkg_rep["passed"] is True and pkg_rep["tensors_checked"] == 4
+    def_rcpt = _default_receipt_path(pkg_dir, pkg_rep["artifact_sha256"])
+    assert def_rcpt.is_relative_to(tmp_path)
+    sealed_pkg = emit_weight_guard_receipt(pkg_dir, audit_report=pkg_rep, ane_fp16=True)
+    assert Path(sealed_pkg["receipt_path"]).is_relative_to(tmp_path)
+    assert verify_weight_guard_receipt(sealed_pkg["receipt_path"])["valid"] is True
