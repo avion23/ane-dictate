@@ -19,6 +19,7 @@ include(GNUInstallDirs)
 # Homebrew configures with CMAKE_BUILD_TYPE=None, which carries no optimization flags; the decoder is several times
 # slower unoptimized.
 set(release_flags $<$<OR:$<CONFIG:None>,$<CONFIG:>>:-O3 -DNDEBUG>)
+include(CheckCCompilerFlag)
 include(CheckCXXCompilerFlag)
 include(CheckOBJCXXCompilerFlag)
 check_cxx_compiler_flag("-Wfunction-effects" ANE_HAS_WFUNCTION_EFFECTS)
@@ -36,6 +37,8 @@ check_cxx_compiler_flag("-Woverloaded-virtual" ANE_HAS_WOVERLOADED_VIRTUAL)
 check_cxx_compiler_flag("-Wextra-semi" ANE_HAS_WEXTRA_SEMI)
 check_objcxx_compiler_flag("-Warc-repeated-use-of-weak" ANE_HAS_WARC_REPEATED_USE_OF_WEAK)
 check_objcxx_compiler_flag("-Wimplicit-retain-self" ANE_HAS_WIMPLICIT_RETAIN_SELF)
+check_c_compiler_flag("-Wstrict-prototypes" ANE_HAS_WSTRICT_PROTOTYPES)
+check_c_compiler_flag("-Wmissing-prototypes" ANE_HAS_WMISSING_PROTOTYPES)
 set(realtime_effect_flags $<$<BOOL:${ANE_HAS_WFUNCTION_EFFECTS}>:-Wfunction-effects>)
 set(unreachable_code_flags $<$<BOOL:${ANE_HAS_WUNREACHABLE_CODE}>:-Wunreachable-code>)
 set(covered_switch_flags $<$<BOOL:${ANE_HAS_WCOVERED_SWITCH_DEFAULT}>:-Wcovered-switch-default>)
@@ -54,7 +57,9 @@ set(extra_safety_flags
   $<$<BOOL:${ANE_HAS_WFORMAT2}>:-Wformat=2>
   $<$<BOOL:${ANE_HAS_WEXTRA_SEMI}>:-Wextra-semi>
   $<$<AND:$<COMPILE_LANGUAGE:CXX,OBJCXX>,$<BOOL:${ANE_HAS_WNON_VIRTUAL_DTOR}>>:-Wnon-virtual-dtor>
-  $<$<AND:$<COMPILE_LANGUAGE:CXX,OBJCXX>,$<BOOL:${ANE_HAS_WOVERLOADED_VIRTUAL}>>:-Woverloaded-virtual>)
+  $<$<AND:$<COMPILE_LANGUAGE:CXX,OBJCXX>,$<BOOL:${ANE_HAS_WOVERLOADED_VIRTUAL}>>:-Woverloaded-virtual>
+  $<$<AND:$<COMPILE_LANGUAGE:C>,$<BOOL:${ANE_HAS_WSTRICT_PROTOTYPES}>>:-Wstrict-prototypes>
+  $<$<AND:$<COMPILE_LANGUAGE:C>,$<BOOL:${ANE_HAS_WMISSING_PROTOTYPES}>>:-Wmissing-prototypes>)
 set(compile_firewall_flags -include ${CMAKE_CURRENT_SOURCE_DIR}/src/core/compile_firewall.h)
 set(strict_flags
   -Wall -Wextra -Wpedantic -Wshadow -Werror
@@ -66,6 +71,8 @@ set(strict_flags
   ${global_ctor_flags}
   ${objcxx_arc_flags}
   ${release_flags})
+
+add_link_options("LINKER:-fatal_warnings")
 
 option(ANE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 if(ANE_SANITIZERS)
@@ -234,16 +241,16 @@ add_dictate_unit_test(TARGET spsc-queue-test       TEST spsc_queue       SOURCES
 add_dictate_unit_test(TARGET long-audio-test       TEST long_audio       SOURCES tests/unit/long_audio_test.cpp LIBS dictate_asr)
 add_dictate_unit_test(TARGET coverage-test         TEST coverage
   SOURCES tests/unit/coverage_test.cpp
-  LIBS dictate_cohere_core dictate_asr dictate_core)
+  LIBS dictate_cohere_core)
 add_dictate_unit_test(TARGET cohere-core-test      TEST cohere_core
   SOURCES tests/unit/cohere_core_test.cpp tests/unit/coreml_runtime_check.mm
   INCLUDES src
-  DEFS ACCELERATE_NEW_LAPACK LIBS dictate_cohere_coreml dictate_cohere_core dictate_asr "-framework CoreML" "-framework Foundation")
+  DEFS ACCELERATE_NEW_LAPACK LIBS dictate_cohere_coreml dictate_cohere_core "-framework CoreML" "-framework Foundation")
 # Real-bundle 2.0B Cohere decode passes exceed 60 s under ThreadSanitizer -j4 contention.
 set_tests_properties(long_audio cohere_core PROPERTIES TIMEOUT 180)
 add_dictate_unit_test(TARGET cohere-sanitizer-test TEST cohere_sanitizer SOURCES tests/unit/cohere_sanitizer_test.cpp
-  DEFS ACCELERATE_NEW_LAPACK LIBS dictate_cohere_coreml dictate_cohere_core dictate_asr)
-add_dictate_unit_test(TARGET ffi-test              TEST ffi              SOURCES tests/unit/ffi_test.cpp tests/unit/ffi_c11_abi_check.c LIBS dictate_ffi dictate_asr)
+  DEFS ACCELERATE_NEW_LAPACK LIBS dictate_cohere_coreml dictate_cohere_core)
+add_dictate_unit_test(TARGET ffi-test              TEST ffi              SOURCES tests/unit/ffi_test.cpp tests/unit/ffi_c11_abi_check.c LIBS dictate_ffi)
 add_dictate_unit_test(TARGET batch-test            TEST batch            SOURCES tests/unit/batch_test.cpp src/cli/batch.cpp INCLUDES src LIBS dictate_asr dictate_platform)
 add_dictate_unit_test(TARGET voice-commands-test   TEST voice_commands   SOURCES tests/unit/voice_commands_test.cpp LIBS dictate_core)
 add_dictate_unit_test(TARGET diag-trace-test       TEST diag_trace       SOURCES tests/unit/diag_trace_test.cpp LIBS dictate_core)
@@ -252,7 +259,7 @@ add_dictate_unit_test(TARGET daemon-reactor-test   TEST daemon_reactor   SOURCES
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)
 target_compile_options(eval-stream PRIVATE ${strict_flags} ${fsm_switch_flags})
-target_link_libraries(eval-stream PRIVATE dictate_asr dictate_cohere_coreml)
+target_link_libraries(eval-stream PRIVATE dictate_cohere_coreml)
 
 find_package(Python3 3.11 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
@@ -266,6 +273,11 @@ if(Python3_Interpreter_FOUND)
     "${CMAKE_CURRENT_SOURCE_DIR}/export/*.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/scripts/*.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/scripts/*.sh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/bench/*.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/.githooks/*"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/*.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/*.mm"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_coding_rules.py")
   set(DICTATE_RULES_STAMP "${CMAKE_BINARY_DIR}/CMakeFiles/dictate_coding_rules.stamp")
   add_custom_command(
