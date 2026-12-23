@@ -973,63 +973,103 @@ void test_subsampling_fused_neon_and_fp16_out_parity() {
     }
 }
 
+struct SyntheticTensorSpec {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    std::vector<uint8_t> bytes;
+};
+
+std::vector<uint8_t> make_f32_tensor_bytes(size_t n, float val) {
+    std::vector<float> v(n, val);
+    std::vector<uint8_t> b(n * sizeof(float));
+    std::memcpy(b.data(), v.data(), b.size());
+    return b;
+}
+
+std::vector<uint8_t> make_f16_tensor_bytes(size_t n, float val) {
+    std::vector<float16_t> v(n, float16_t(val));
+    std::vector<uint8_t> b(n * sizeof(float16_t));
+    std::memcpy(b.data(), v.data(), b.size());
+    return b;
+}
+
+std::vector<uint8_t> make_u16_tensor_bytes(const std::vector<uint16_t> &v) {
+    std::vector<uint8_t> b(v.size() * sizeof(uint16_t));
+    std::memcpy(b.data(), v.data(), b.size());
+    return b;
+}
+
+void push_f32_tensor(std::vector<SyntheticTensorSpec> &ts, const std::string &name, std::vector<int64_t> sh,
+                     float val) {
+    size_t n = 1;
+    for (auto d : sh)
+        n *= size_t(d);
+    ts.push_back({name, "F32", std::move(sh), make_f32_tensor_bytes(n, val)});
+}
+
+void append_minimal_frontend_tensors(std::vector<SyntheticTensorSpec> &ts, int enc_hidden, bool nan_out_w = false) {
+    using namespace dictate::cohere;
+    push_f32_tensor(ts, "mel.filters", {mels, bins}, 0.01f);
+    push_f32_tensor(ts, "mel.window", {win_length}, 1.0f);
+    push_f32_tensor(ts, "sub.conv0.w", {sub_channels, 1, 3, 3}, 0.001f);
+    push_f32_tensor(ts, "sub.conv0.b", {sub_channels}, 0.f);
+    push_f32_tensor(ts, "sub.dw1.w", {sub_channels, 1, 3, 3}, 0.001f);
+    push_f32_tensor(ts, "sub.dw1.b", {sub_channels}, 0.f);
+    push_f32_tensor(ts, "sub.pw1.w", {sub_channels, sub_channels}, 0.001f);
+    push_f32_tensor(ts, "sub.pw1.b", {sub_channels}, 0.f);
+    push_f32_tensor(ts, "sub.dw2.w", {sub_channels, 1, 3, 3}, 0.001f);
+    push_f32_tensor(ts, "sub.dw2.b", {sub_channels}, 0.f);
+    push_f32_tensor(ts, "sub.pw2.w", {sub_channels, sub_channels}, 0.001f);
+    push_f32_tensor(ts, "sub.pw2.b", {sub_channels}, 0.f);
+    auto out_w_b = make_f16_tensor_bytes(size_t(enc_hidden) * size_t(sub_channels * sub_freq), 0.001f);
+    if (nan_out_w) {
+        const uint16_t f16_nan = 0x7E00u;
+        std::memcpy(out_w_b.data(), &f16_nan, sizeof(f16_nan));
+    }
+    ts.push_back({"sub.out.w", "F16", {enc_hidden, sub_channels * sub_freq}, std::move(out_w_b)});
+    push_f32_tensor(ts, "sub.out.b", {enc_hidden}, 0.f);
+}
+
+void write_synthetic_safetensors(const fs::path &path, const std::vector<SyntheticTensorSpec> &tensors,
+                                 size_t extra_hdr_spaces = 0, const char *schema_version = nullptr) {
+    std::ostringstream hdr;
+    hdr << "{";
+    bool first = true;
+    if (schema_version != nullptr) {
+        hdr << "\"__metadata__\":{\"schema_version\":\"" << schema_version << "\"}";
+        first = false;
+    }
+    size_t off = 0;
+    for (const auto &t : tensors) {
+        if (!first)
+            hdr << ",";
+        first = false;
+        hdr << "\"" << t.name << "\":{\"dtype\":\"" << t.dtype << "\",\"shape\":[";
+        for (size_t d = 0; d < t.shape.size(); ++d) {
+            if (d > 0)
+                hdr << ",";
+            hdr << t.shape[d];
+        }
+        hdr << "],\"data_offsets\":[" << off << "," << (off + t.bytes.size()) << "]}";
+        off += t.bytes.size();
+    }
+    for (size_t s = 0; s < extra_hdr_spaces; ++s)
+        hdr << ' ';
+    hdr << "}";
+    const std::string hstr = hdr.str();
+    const uint64_t hlen = uint64_t(hstr.size());
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
+    out.write(hstr.data(), std::streamsize(hstr.size()));
+    for (const auto &t : tensors)
+        out.write(reinterpret_cast<const char *>(t.bytes.data()), std::streamsize(t.bytes.size()));
+}
+
 void test_mmap_v2_alignment_and_corruption() {
     using namespace dictate::cohere;
-    struct TensorSpec {
-        std::string name;
-        std::string dtype;
-        std::vector<int64_t> shape;
-        std::vector<uint8_t> bytes;
-    };
-    auto write_safetensors = [](const fs::path &path, const std::vector<TensorSpec> &tensors, size_t extra_hdr_spaces) {
-        std::ostringstream hdr;
-        hdr << "{";
-        size_t off = 0;
-        for (size_t i = 0; i < tensors.size(); ++i) {
-            if (i > 0)
-                hdr << ",";
-            const auto &t = tensors[i];
-            hdr << "\"" << t.name << "\":{\"dtype\":\"" << t.dtype << "\",\"shape\":[";
-            for (size_t d = 0; d < t.shape.size(); ++d) {
-                if (d > 0)
-                    hdr << ",";
-                hdr << t.shape[d];
-            }
-            hdr << "],\"data_offsets\":[" << off << "," << (off + t.bytes.size()) << "]}";
-            off += t.bytes.size();
-        }
-        for (size_t s = 0; s < extra_hdr_spaces; ++s)
-            hdr << ' ';
-        hdr << "}";
-        const std::string hstr = hdr.str();
-        const uint64_t hlen = uint64_t(hstr.size());
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
-        out.write(hstr.data(), std::streamsize(hstr.size()));
-        for (const auto &t : tensors)
-            out.write(reinterpret_cast<const char *>(t.bytes.data()), std::streamsize(t.bytes.size()));
-    };
-
-    auto make_f32_bytes = [](size_t n, float val) {
-        std::vector<float> v(n, val);
-        std::vector<uint8_t> b(n * sizeof(float));
-        std::memcpy(b.data(), v.data(), b.size());
-        return b;
-    };
-    auto make_f16_bytes = [](size_t n, float val) {
-        std::vector<float16_t> v(n, float16_t(val));
-        std::vector<uint8_t> b(n * sizeof(float16_t));
-        std::memcpy(b.data(), v.data(), b.size());
-        return b;
-    };
     auto make_i8_bytes = [](size_t n, int8_t val) {
-        std::vector<uint8_t> b(n, uint8_t(val));
-        return b;
-    };
-    auto make_u16_bytes = [](const std::vector<uint16_t> &v) {
-        std::vector<uint8_t> b(v.size() * sizeof(uint16_t));
-        std::memcpy(b.data(), v.data(), b.size());
-        return b;
+        return std::vector<uint8_t>(n, uint8_t(val));
     };
 
     auto make_vocab = []() {
@@ -1062,44 +1102,23 @@ void test_mmap_v2_alignment_and_corruption() {
     };
 
     auto build_v2_tensors = [&](bool bad_scale, bool nan_out_w) {
-        std::vector<TensorSpec> ts;
+        std::vector<SyntheticTensorSpec> ts;
         auto add_f32 = [&](const std::string &name, std::vector<int64_t> sh, float val) {
-            size_t elems = 1;
-            for (auto d : sh)
-                elems *= size_t(d);
-            ts.push_back({name, "F32", std::move(sh), make_f32_bytes(elems, val)});
+            push_f32_tensor(ts, name, std::move(sh), val);
         };
         auto add_m8 = [&](const std::string &base, int rows, int cols, int8_t qv, float sv) {
             ts.push_back({base + ".q", "I8", {rows, cols}, make_i8_bytes(size_t(rows) * size_t(cols), qv)});
-            ts.push_back({base + ".scale", "F32", {rows}, make_f32_bytes(size_t(rows), sv)});
+            ts.push_back({base + ".scale", "F32", {rows}, make_f32_tensor_bytes(size_t(rows), sv)});
         };
-        add_f32("mel.filters", {mels, bins}, 0.01f);
-        add_f32("mel.window", {win_length}, 1.0f);
-        add_f32("sub.conv0.w", {sub_channels, 1, 3, 3}, 0.001f);
-        add_f32("sub.conv0.b", {sub_channels}, 0.f);
-        add_f32("sub.dw1.w", {sub_channels, 1, 3, 3}, 0.001f);
-        add_f32("sub.dw1.b", {sub_channels}, 0.f);
-        add_f32("sub.pw1.w", {sub_channels, sub_channels}, 0.001f);
-        add_f32("sub.pw1.b", {sub_channels}, 0.f);
-        add_f32("sub.dw2.w", {sub_channels, 1, 3, 3}, 0.001f);
-        add_f32("sub.dw2.b", {sub_channels}, 0.f);
-        add_f32("sub.pw2.w", {sub_channels, sub_channels}, 0.001f);
-        add_f32("sub.pw2.b", {sub_channels}, 0.f);
-        auto out_w_b = make_f16_bytes(size_t(16) * size_t(sub_channels * sub_freq), 0.001f);
-        if (nan_out_w) {
-            const uint16_t f16_nan = 0x7E00u;
-            std::memcpy(out_w_b.data(), &f16_nan, sizeof(f16_nan));
-        }
-        ts.push_back({"sub.out.w", "F16", {16, sub_channels * sub_freq}, std::move(out_w_b)});
-        add_f32("sub.out.b", {16}, 0.f);
+        append_minimal_frontend_tensors(ts, 16, nan_out_w);
 
         // Put a strong positive row 3 (EOS) in lm_head so decode stops immediately after 1 step.
         std::vector<uint8_t> lm_q(16 * 16, uint8_t(int8_t(1)));
         for (size_t c = 0; c < 16; ++c)
             lm_q[3 * 16 + c] = uint8_t(int8_t(100));
         ts.push_back({"dec.lm_head.q", "I8", {16, 16}, std::move(lm_q)});
-        ts.push_back({"dec.lm_head.scale", "F32", {16}, make_f32_bytes(16, bad_scale ? -0.5f : 0.01f)});
-        ts.push_back({"dec.embed_special.ids", "U16", {2}, make_u16_bytes({3, 11})});
+        ts.push_back({"dec.lm_head.scale", "F32", {16}, make_f32_tensor_bytes(16, bad_scale ? -0.5f : 0.01f)});
+        ts.push_back({"dec.embed_special.ids", "U16", {2}, make_u16_tensor_bytes({3, 11})});
         {
             std::vector<float> sp_v(2 * 16, 0.1f);
             std::fill_n(sp_v.data(), 16, 1.0f); // id=3 matches lm_head row 3 (100 * 0.01)
@@ -1132,7 +1151,7 @@ void test_mmap_v2_alignment_and_corruption() {
     // 1. Test ALL 4 header alignment residues (0, 1, 2, 3 mod 4) under ASan + UBSan!
     bool saw_aligned = false, saw_unaligned = false;
     for (size_t pad = 0; pad < 4; ++pad) {
-        write_safetensors(tmp_st, ts, pad);
+        write_synthetic_safetensors(tmp_st, ts, pad);
         auto head = load_cohere_cpu_head(tmp_st.string(), make_vocab());
         check(head.mapped_file != nullptr && !head.mapped_file->empty(), "v2 load attaches MappedFile");
         check(head.decoder.lm_head.is_mapped_weights(), "INT8 lm_head stays zero-copy mmap'd for all header alignments");
@@ -1177,14 +1196,14 @@ void test_mmap_v2_alignment_and_corruption() {
     }
     expect_load_fail(tmp_st, "0-byte empty file fails loudly");
     {
-        write_safetensors(tmp_st, ts, 0);
+        write_synthetic_safetensors(tmp_st, ts, 0);
         const auto full_sz = fs::file_size(tmp_st);
         fs::resize_file(tmp_st, full_sz - 16); // truncate payload
     }
     expect_load_fail(tmp_st, "truncated tensor payload fails loudly");
-    write_safetensors(tmp_st, build_v2_tensors(true, false), 0);
+    write_synthetic_safetensors(tmp_st, build_v2_tensors(true, false), 0);
     expect_load_fail(tmp_st, "negative Matrix8 scale fails loudly");
-    write_safetensors(tmp_st, build_v2_tensors(false, true), 0);
+    write_synthetic_safetensors(tmp_st, build_v2_tensors(false, true), 0);
     expect_load_fail(tmp_st, "NaN in FP16 sub.out.w fails loudly");
     fs::remove(tmp_st);
 }
@@ -2046,51 +2065,17 @@ void test_cohere_decoder_eternal_laws() {
         const fs::path tmp_voc = fs::temp_directory_path() / "cohere_p24_vocab_test.json";
 
         auto make_v2_head_file = [&](int d_dec, int qh, int kvh, int hd, int ffn, int n_voc) {
-            struct TSpec {
-                std::string name, dtype;
-                std::vector<int64_t> shape;
-                std::vector<uint8_t> bytes;
-            };
-            std::vector<TSpec> ts;
+            std::vector<SyntheticTensorSpec> ts;
             auto add_f32 = [&](const std::string &name, std::vector<int64_t> sh, float val) {
-                size_t n = 1;
-                for (auto d : sh)
-                    n *= size_t(d);
-                std::vector<float> v(n, val);
-                std::vector<uint8_t> b(n * sizeof(float));
-                std::memcpy(b.data(), v.data(), b.size());
-                ts.push_back({name, "F32", std::move(sh), std::move(b)});
+                push_f32_tensor(ts, name, std::move(sh), val);
             };
             auto add_m8 = [&](const std::string &base, int rows, int cols) {
                 ts.push_back({base + ".q", "I8", {rows, cols}, std::vector<uint8_t>(size_t(rows) * size_t(cols), 0u)});
                 add_f32(base + ".scale", {rows}, 0.01f);
             };
-            add_f32("mel.filters", {mels, bins}, 0.01f);
-            add_f32("mel.window", {win_length}, 1.0f);
-            add_f32("sub.conv0.w", {sub_channels, 1, 3, 3}, 0.001f);
-            add_f32("sub.conv0.b", {sub_channels}, 0.f);
-            add_f32("sub.dw1.w", {sub_channels, 1, 3, 3}, 0.001f);
-            add_f32("sub.dw1.b", {sub_channels}, 0.f);
-            add_f32("sub.pw1.w", {sub_channels, sub_channels}, 0.001f);
-            add_f32("sub.pw1.b", {sub_channels}, 0.f);
-            add_f32("sub.dw2.w", {sub_channels, 1, 3, 3}, 0.001f);
-            add_f32("sub.dw2.b", {sub_channels}, 0.f);
-            add_f32("sub.pw2.w", {sub_channels, sub_channels}, 0.001f);
-            add_f32("sub.pw2.b", {sub_channels}, 0.f);
-            {
-                std::vector<float16_t> ow(size_t(16) * size_t(sub_channels * sub_freq), float16_t(0.001f));
-                std::vector<uint8_t> ob(ow.size() * sizeof(float16_t));
-                std::memcpy(ob.data(), ow.data(), ob.size());
-                ts.push_back({"sub.out.w", "F16", {16, sub_channels * sub_freq}, std::move(ob)});
-            }
-            add_f32("sub.out.b", {16}, 0.f);
+            append_minimal_frontend_tensors(ts, 16);
             add_m8("dec.lm_head", n_voc, d_dec);
-            {
-                std::vector<uint16_t> ids{3, 11};
-                std::vector<uint8_t> idb(ids.size() * sizeof(uint16_t));
-                std::memcpy(idb.data(), ids.data(), idb.size());
-                ts.push_back({"dec.embed_special.ids", "U16", {2}, std::move(idb)});
-            }
+            ts.push_back({"dec.embed_special.ids", "U16", {2}, make_u16_tensor_bytes({3, 11})});
             add_f32("dec.embed_special.vecs", {2, d_dec}, 0.01f);
             add_f32("dec.final_norm", {d_dec}, 1.0f);
             add_f32("dec.0.self_norm", {d_dec}, 1.0f);
@@ -2108,29 +2093,7 @@ void test_cohere_decoder_eternal_laws() {
             add_m8("dec.0.ffn.gu", 2 * ffn, d_dec);
             add_m8("dec.0.ffn.down", d_dec, ffn);
 
-            std::ostringstream hdr;
-            hdr << "{";
-            size_t off = 0;
-            for (size_t i = 0; i < ts.size(); ++i) {
-                if (i > 0)
-                    hdr << ",";
-                hdr << "\"" << ts[i].name << "\":{\"dtype\":\"" << ts[i].dtype << "\",\"shape\":[";
-                for (size_t d = 0; d < ts[i].shape.size(); ++d) {
-                    if (d > 0)
-                        hdr << ",";
-                    hdr << ts[i].shape[d];
-                }
-                hdr << "],\"data_offsets\":[" << off << "," << (off + ts[i].bytes.size()) << "]}";
-                off += ts[i].bytes.size();
-            }
-            hdr << "}";
-            const std::string hstr = hdr.str();
-            const uint64_t hlen = uint64_t(hstr.size());
-            std::ofstream out(tmp_st, std::ios::binary | std::ios::trunc);
-            out.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
-            out.write(hstr.data(), std::streamsize(hstr.size()));
-            for (const auto &t : ts)
-                out.write(reinterpret_cast<const char *>(t.bytes.data()), std::streamsize(t.bytes.size()));
+            write_synthetic_safetensors(tmp_st, ts);
         };
 
         make_v2_head_file(128, 1, 1, 128, 128, 16);
@@ -4449,20 +4412,9 @@ void test_luoke_cross_kv_l0_prompt_receptive_field_and_hybrid_v3() {
         v.decoded_bytes[0] = " ";
         v.decoded_bytes[2] = " hybrid";
 
-        struct TSpec {
-            std::string name, dtype;
-            std::vector<int64_t> shape;
-            std::vector<uint8_t> bytes;
-        };
-        std::vector<TSpec> ts;
+        std::vector<SyntheticTensorSpec> ts;
         auto add_f32 = [&](const std::string &name, std::vector<int64_t> sh, float val) {
-            size_t n = 1;
-            for (auto d : sh)
-                n *= size_t(d);
-            std::vector<float> vec(n, val);
-            std::vector<uint8_t> b(n * sizeof(float));
-            std::memcpy(b.data(), vec.data(), b.size());
-            ts.push_back({name, "F32", std::move(sh), std::move(b)});
+            push_f32_tensor(ts, name, std::move(sh), val);
         };
         auto add_m8 = [&](const std::string &base, int rows, int cols, float phase) {
             std::vector<float> wf(size_t(rows) * size_t(cols));
@@ -4487,32 +4439,9 @@ void test_luoke_cross_kv_l0_prompt_receptive_field_and_hybrid_v3() {
             ts.push_back({base + ".s4", "F16", {rows, cols / 64}, std::move(sb)});
         };
 
-        add_f32("mel.filters", {mels, bins}, 0.01f);
-        add_f32("mel.window", {win_length}, 1.0f);
-        add_f32("sub.conv0.w", {sub_channels, 1, 3, 3}, 0.001f);
-        add_f32("sub.conv0.b", {sub_channels}, 0.f);
-        add_f32("sub.dw1.w", {sub_channels, 1, 3, 3}, 0.001f);
-        add_f32("sub.dw1.b", {sub_channels}, 0.f);
-        add_f32("sub.pw1.w", {sub_channels, sub_channels}, 0.001f);
-        add_f32("sub.pw1.b", {sub_channels}, 0.f);
-        add_f32("sub.dw2.w", {sub_channels, 1, 3, 3}, 0.001f);
-        add_f32("sub.dw2.b", {sub_channels}, 0.f);
-        add_f32("sub.pw2.w", {sub_channels, sub_channels}, 0.001f);
-        add_f32("sub.pw2.b", {sub_channels}, 0.f);
-        {
-            std::vector<float16_t> ow(size_t(64) * size_t(sub_channels * sub_freq), float16_t(0.001f));
-            std::vector<uint8_t> ob(ow.size() * sizeof(float16_t));
-            std::memcpy(ob.data(), ow.data(), ob.size());
-            ts.push_back({"sub.out.w", "F16", {64, sub_channels * sub_freq}, std::move(ob)});
-        }
-        add_f32("sub.out.b", {64}, 0.f);
+        append_minimal_frontend_tensors(ts, 64);
         add_m8("dec.lm_head", 16, 64, 0.1f);
-        {
-            std::vector<uint16_t> ids{3, 11};
-            std::vector<uint8_t> idb(ids.size() * sizeof(uint16_t));
-            std::memcpy(idb.data(), ids.data(), idb.size());
-            ts.push_back({"dec.embed_special.ids", "U16", {2}, std::move(idb)});
-        }
+        ts.push_back({"dec.embed_special.ids", "U16", {2}, make_u16_tensor_bytes({3, 11})});
         add_f32("dec.embed_special.vecs", {2, 64}, 0.25f);
         add_f32("dec.final_norm", {64}, 1.0f);
         for (int l = 0; l < 2; ++l) {
@@ -4532,29 +4461,7 @@ void test_luoke_cross_kv_l0_prompt_receptive_field_and_hybrid_v3() {
             add_q4(p + ".ffn.gu", 256, 64, float(l) + 0.6f);
             add_m8(p + ".ffn.down", 64, 128, float(l) + 0.7f);
         }
-        std::ostringstream hdr;
-        hdr << "{\"__metadata__\":{\"schema_version\":\"cohere_cpu_head_v3_hybrid\"}";
-        size_t off = 0;
-        for (const auto &t : ts) {
-            hdr << ",\"" << t.name << "\":{\"dtype\":\"" << t.dtype << "\",\"shape\":[";
-            for (size_t d = 0; d < t.shape.size(); ++d) {
-                if (d > 0)
-                    hdr << ",";
-                hdr << t.shape[d];
-            }
-            hdr << "],\"data_offsets\":[" << off << "," << (off + t.bytes.size()) << "]}";
-            off += t.bytes.size();
-        }
-        hdr << "}";
-        const std::string hstr = hdr.str();
-        const uint64_t hlen = uint64_t(hstr.size());
-        {
-            std::ofstream out(tmp_st, std::ios::binary | std::ios::trunc);
-            out.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
-            out.write(hstr.data(), std::streamsize(hstr.size()));
-            for (const auto &t : ts)
-                out.write(reinterpret_cast<const char *>(t.bytes.data()), std::streamsize(t.bytes.size()));
-        }
+        write_synthetic_safetensors(tmp_st, ts, 0, "cohere_cpu_head_v3_hybrid");
         auto head = load_cohere_cpu_head(tmp_st.string(), v);
         for (int l = 0; l < 2; ++l) {
             check(head.decoder.layers[size_t(l)].self_qkv.kind == CohereLinear::Kind::q4 &&

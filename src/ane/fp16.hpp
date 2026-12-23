@@ -37,10 +37,15 @@ inline void f16_bits_to_f32(const uint16_t *src, float *dst, size_t n) {
 }
 
 // Planar FP16 `src` [channels][src_stride] (row c starts at src + c * src_stride, src_stride >= valid_t) widened and
-// transposed to row-major `dst` [valid_t][channels] in 4x4 NEON register blocks. Returns false when any of the
+// transposed to row-major `dst` [valid_t][channels] in 8x8 NEON register blocks. Returns false when any of the
 // channels * valid_t values read is NaN or +-Inf; columns at or past valid_t are neither read nor checked.
 bool transpose_planar_f16_to_row_checked(const float16_t *src, size_t src_stride, size_t channels, size_t valid_t,
                                          float *dst);
+
+// Planar FP16 `src` [channels][src_stride] transposed directly into row-major FP16 `dst` [valid_t][channels] in 8x8
+// NEON register blocks without intermediate FP32 widening. Returns false iff any read element is NaN or +-Inf.
+bool transpose_planar_f16_to_row_f16_checked(const float16_t *src, size_t src_stride, size_t channels, size_t valid_t,
+                                             float16_t *dst) noexcept;
 
 inline bool transpose_planar_f16_bits_to_row_checked(const uint16_t *src, size_t src_stride, size_t channels,
                                                      size_t valid_t, float *dst) {

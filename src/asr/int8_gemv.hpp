@@ -74,9 +74,6 @@ void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, f
 // Runtime ISA selector for batched block-64 GEMM kernels (enables exact 0-ULP parity tests and shape microbenchmarks).
 enum class GemmIsa : uint8_t { auto_dispatch, sdot, i8mm };
 
-// Queries hw.optional.arm.FEAT_I8MM without static/global state (zero __cxa_guard_acquire).
-bool cpu_has_i8mm() noexcept;
-
 // Canonical row-tile granularity guaranteed when a non-null RowChunkHook is supplied: every dispatched [r_start, r_end)
 // chunk has r_start % hook_row_tile == 0 and (r_end == m.rows || r_end % hook_row_tile == 0) across GEMV and GEMM.
 inline constexpr size_t hook_row_tile = 128u;

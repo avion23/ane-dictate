@@ -25,90 +25,6 @@
 #include <vector>
 
 namespace dictate {
-namespace detail {
-
-// Transposes planar FP16 `src` [channels][stride] (stride >= valid_t) directly into row-major FP16 `dst`
-// [valid_t][channels] in 8x8 NEON register tiles without intermediate FP32 doubling. Returns false iff any read
-// element in [0..channels) x [0..valid_t) is NaN or +-Inf; alignment padding columns [valid_t..stride) are untouched.
-bool transpose_planar_f16_to_row_f16_checked(const float16_t *src, size_t stride, size_t channels, size_t valid_t,
-                                             float16_t *dst) noexcept {
-    const size_t c8 = channels & ~size_t(7), t8 = valid_t & ~size_t(7);
-    const uint16x8_t exp_mask = vdupq_n_u16(ane_io::f16_exponent_mask);
-    uint16x8_t bad = vdupq_n_u16(0);
-    const auto non_finite_f16 = [](float16_t v) noexcept -> bool {
-        uint16_t bits = 0;
-        std::memcpy(&bits, &v, sizeof(bits));
-        return (bits & ane_io::f16_exponent_mask) == ane_io::f16_exponent_mask;
-    };
-    const auto finish_row_f16 = [&](float32x4_t a, float32x4_t b, bool high_half, float16_t *out) noexcept {
-        const float16x8_t hv = vreinterpretq_f16_f32(
-            high_half ? vcombine_f32(vget_high_f32(a), vget_high_f32(b))
-                      : vcombine_f32(vget_low_f32(a), vget_low_f32(b)));
-        bad = vorrq_u16(bad, vceqq_u16(vandq_u16(vreinterpretq_u16_f16(hv), exp_mask), exp_mask));
-        vst1q_f16(out, hv);
-    };
-    bool scalar_bad = false;
-    size_t t = 0;
-    for (; t < t8; t += 8) {
-        float16_t *d0 = dst + t * channels, *d1 = d0 + channels, *d2 = d1 + channels, *d3 = d2 + channels;
-        float16_t *d4 = d3 + channels, *d5 = d4 + channels, *d6 = d5 + channels, *d7 = d6 + channels;
-        size_t c = 0;
-        for (; c < c8; c += 8) {
-            const float16_t *col = src + c * stride + t;
-            const float16x8_t h0 = vld1q_f16(col);
-            const float16x8_t h1 = vld1q_f16(col + stride);
-            const float16x8_t h2 = vld1q_f16(col + 2 * stride);
-            const float16x8_t h3 = vld1q_f16(col + 3 * stride);
-            const float16x8_t h4 = vld1q_f16(col + 4 * stride);
-            const float16x8_t h5 = vld1q_f16(col + 5 * stride);
-            const float16x8_t h6 = vld1q_f16(col + 6 * stride);
-            const float16x8_t h7 = vld1q_f16(col + 7 * stride);
-
-            const float16x8x2_t p01 = vtrnq_f16(h0, h1);
-            const float16x8x2_t p23 = vtrnq_f16(h2, h3);
-            const float16x8x2_t p45 = vtrnq_f16(h4, h5);
-            const float16x8x2_t p67 = vtrnq_f16(h6, h7);
-
-            const float32x4x2_t q02_a =
-                vtrnq_f32(vreinterpretq_f32_f16(p01.val[0]), vreinterpretq_f32_f16(p23.val[0]));
-            const float32x4x2_t q02_b =
-                vtrnq_f32(vreinterpretq_f32_f16(p01.val[1]), vreinterpretq_f32_f16(p23.val[1]));
-            const float32x4x2_t q46_a =
-                vtrnq_f32(vreinterpretq_f32_f16(p45.val[0]), vreinterpretq_f32_f16(p67.val[0]));
-            const float32x4x2_t q46_b =
-                vtrnq_f32(vreinterpretq_f32_f16(p45.val[1]), vreinterpretq_f32_f16(p67.val[1]));
-
-            finish_row_f16(q02_a.val[0], q46_a.val[0], false, d0 + c);
-            finish_row_f16(q02_b.val[0], q46_b.val[0], false, d1 + c);
-            finish_row_f16(q02_a.val[1], q46_a.val[1], false, d2 + c);
-            finish_row_f16(q02_b.val[1], q46_b.val[1], false, d3 + c);
-            finish_row_f16(q02_a.val[0], q46_a.val[0], true, d4 + c);
-            finish_row_f16(q02_b.val[0], q46_b.val[0], true, d5 + c);
-            finish_row_f16(q02_a.val[1], q46_a.val[1], true, d6 + c);
-            finish_row_f16(q02_b.val[1], q46_b.val[1], true, d7 + c);
-        }
-        for (; c < channels; ++c) {
-            const float16_t *col = src + c * stride + t;
-            for (size_t k = 0; k < 8; ++k) {
-                const float16_t v = col[k];
-                scalar_bad |= non_finite_f16(v);
-                dst[(t + k) * channels + c] = v;
-            }
-        }
-    }
-    for (; t < valid_t; ++t) {
-        float16_t *row = dst + t * channels;
-        for (size_t c = 0; c < channels; ++c) {
-            const float16_t v = src[c * stride + t];
-            scalar_bad |= non_finite_f16(v);
-            row[c] = v;
-        }
-    }
-    return !scalar_bad && vmaxvq_u16(bad) == 0;
-}
-
-} // namespace detail
-
 namespace {
 using namespace cohere;
 using namespace cohere::loader;
@@ -137,7 +53,7 @@ void read_planar_f16_output_to_row_f16(MLMultiArray *arr, int channels, int vali
         bool finite = false;
         if (w_stride == 1) {
             finite =
-                detail::transpose_planar_f16_to_row_f16_checked(src, c_stride, size_t(channels), size_t(valid_t), dst);
+                ane_io::transpose_planar_f16_to_row_f16_checked(src, c_stride, size_t(channels), size_t(valid_t), dst);
         } else {
             for (int c = 0; c < channels; ++c) {
                 const size_t row = size_t(c) * c_stride;

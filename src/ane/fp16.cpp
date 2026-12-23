@@ -1,6 +1,6 @@
 #include "ane/fp16.hpp"
 
-#include <algorithm>
+#include <type_traits>
 #include <cstring>
 
 namespace dictate::ane_io {
@@ -94,29 +94,37 @@ void f16_to_f32(const float16_t *src, float *dst, size_t n) {
         dst[i] = float(src[i]);
 }
 
-bool transpose_planar_f16_to_row_checked(const float16_t *src, size_t stride, size_t channels, size_t valid_t,
-                                         float *dst) {
+namespace {
+
+inline bool non_finite_f16(float16_t v) noexcept {
+    uint16_t bits;
+    std::memcpy(&bits, &v, sizeof bits);
+    return (bits & f16_exponent_mask) == f16_exponent_mask;
+}
+
+template <class Dst>
+bool transpose_planar_f16_to_row_impl(const float16_t *src, size_t stride, size_t channels, size_t valid_t,
+                                      Dst *dst) noexcept {
     const size_t c8 = channels & ~size_t(7), t8 = valid_t & ~size_t(7);
-    const uint32x4_t mask = vdupq_n_u32(f32_exponent_mask);
-    uint32x4_t bad = vdupq_n_u32(0);
-    const auto exponent_set = [&](float32x4_t v) noexcept {
-        return vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), mask), mask);
-    };
-    const auto finish_row = [&](float32x4_t a, float32x4_t b, bool high_half, float *out) noexcept {
+    const uint16x8_t exp_mask = vdupq_n_u16(f16_exponent_mask);
+    uint16x8_t bad = vdupq_n_u16(0);
+    const auto finish_row = [&](float32x4_t a, float32x4_t b, bool high_half, Dst *out) noexcept {
         const float16x8_t hv = vreinterpretq_f16_f32(
             high_half ? vcombine_f32(vget_high_f32(a), vget_high_f32(b))
                       : vcombine_f32(vget_low_f32(a), vget_low_f32(b)));
-        const float32x4_t f0 = vcvt_f32_f16(vget_low_f16(hv));
-        const float32x4_t f1 = vcvt_high_f32_f16(hv);
-        bad = vorrq_u32(bad, vorrq_u32(exponent_set(f0), exponent_set(f1)));
-        vst1q_f32(out, f0);
-        vst1q_f32(out + 4, f1);
+        bad = vorrq_u16(bad, vceqq_u16(vandq_u16(vreinterpretq_u16_f16(hv), exp_mask), exp_mask));
+        if constexpr (std::is_same_v<Dst, float>) {
+            vst1q_f32(out, vcvt_f32_f16(vget_low_f16(hv)));
+            vst1q_f32(out + 4, vcvt_high_f32_f16(hv));
+        } else {
+            vst1q_f16(out, hv);
+        }
     };
     bool scalar_bad = false;
     size_t t = 0;
     for (; t < t8; t += 8) {
-        float *d0 = dst + t * channels, *d1 = d0 + channels, *d2 = d1 + channels, *d3 = d2 + channels;
-        float *d4 = d3 + channels, *d5 = d4 + channels, *d6 = d5 + channels, *d7 = d6 + channels;
+        Dst *d0 = dst + t * channels, *d1 = d0 + channels, *d2 = d1 + channels, *d3 = d2 + channels;
+        Dst *d4 = d3 + channels, *d5 = d4 + channels, *d6 = d5 + channels, *d7 = d6 + channels;
         size_t c = 0;
         for (; c < c8; c += 8) {
             const float16_t *col = src + c * stride + t;
@@ -151,21 +159,33 @@ bool transpose_planar_f16_to_row_checked(const float16_t *src, size_t stride, si
         for (; c < channels; ++c) {
             const float16_t *col = src + c * stride + t;
             for (size_t k = 0; k < 8; ++k) {
-                const float v = float(col[k]);
-                scalar_bad |= non_finite_f32(v);
-                dst[(t + k) * channels + c] = v;
+                const float16_t v = col[k];
+                scalar_bad |= non_finite_f16(v);
+                dst[(t + k) * channels + c] = static_cast<Dst>(v);
             }
         }
     }
     for (; t < valid_t; ++t) {
-        float *row = dst + t * channels;
+        Dst *row = dst + t * channels;
         for (size_t c = 0; c < channels; ++c) {
-            const float v = float(src[c * stride + t]);
-            scalar_bad |= non_finite_f32(v);
-            row[c] = v;
+            const float16_t v = src[c * stride + t];
+            scalar_bad |= non_finite_f16(v);
+            row[c] = static_cast<Dst>(v);
         }
     }
-    return !scalar_bad && vmaxvq_u32(bad) == 0;
+    return !scalar_bad && vmaxvq_u16(bad) == 0;
+}
+
+} // namespace
+
+bool transpose_planar_f16_to_row_checked(const float16_t *src, size_t stride, size_t channels, size_t valid_t,
+                                         float *dst) {
+    return transpose_planar_f16_to_row_impl(src, stride, channels, valid_t, dst);
+}
+
+bool transpose_planar_f16_to_row_f16_checked(const float16_t *src, size_t stride, size_t channels, size_t valid_t,
+                                             float16_t *dst) noexcept {
+    return transpose_planar_f16_to_row_impl(src, stride, channels, valid_t, dst);
 }
 
 } // namespace dictate::ane_io

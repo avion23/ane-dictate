@@ -103,6 +103,31 @@ inline void load_sw4x8_f16(const float16_t *sw0, const float16_t *sw1, const flo
     out[3] = vreinterpretq_f16_u32(vzip2q_u32(vreinterpretq_u32_f16(t01_hi), vreinterpretq_u32_f16(t23_hi)));
 }
 
+struct Q4ScaleStream4 {
+    const float16_t *sw0, *sw1, *sw2, *sw3;
+    size_t nb8;
+    alignas(16) float16x4_t sw_buf[8];
+
+    Q4ScaleStream4(const float16_t *sw, size_t n_blocks) noexcept
+        : sw0(sw), sw1(sw + n_blocks), sw2(sw1 + n_blocks), sw3(sw2 + n_blocks), nb8(n_blocks & ~size_t(7u)) {}
+
+    __attribute__((always_inline)) float32x4_t at(size_t b) noexcept {
+        if (b < nb8) {
+            const size_t k = b & 7u;
+            if (k == 0u) {
+                float16x8_t sw_h[4];
+                load_sw4x8_f16(sw0, sw1, sw2, sw3, b, sw_h);
+                for (int i = 0; i < 4; ++i) {
+                    sw_buf[2 * i] = vget_low_f16(sw_h[i]);
+                    sw_buf[2 * i + 1] = vget_high_f16(sw_h[i]);
+                }
+            }
+            return vcvt_f32_f16(sw_buf[k]);
+        }
+        return float32x4_t{float(sw0[b]), float(sw1[b]), float(sw2[b]), float(sw3[b])};
+    }
+};
+
 // 2-row x 128-col unrolled zero-vsub Q4_b64 NEON SDOT kernel for wide matrices (cols >= 1024):
 // caps active memory streams per core at 4 (2 weights + 2 scales) so M-series L2/DRAM stream prefetchers stay locked
 // across cold 2.0B decoder weights while keeping exact sequential block-64 FMA order.
@@ -170,7 +195,6 @@ void dot_rows4_q4_b64(const uint8_t *__restrict__ w, const float16_t *__restrict
     const size_t stride = cols >> 1;
     const size_t nb = cols / q4_block_size;
     const uint8_t *p0 = w, *p1 = p0 + stride, *p2 = p1 + stride, *p3 = p2 + stride;
-    const float16_t *sw0 = sw, *sw1 = sw0 + nb, *sw2 = sw1 + nb, *sw3 = sw2 + nb;
     float32x4_t acc = vdupq_n_f32(0.f);
     const auto step64 = [&](size_t c, size_t b, float32x4_t sw_f) noexcept {
         const size_t o = c >> 1;
@@ -208,26 +232,9 @@ void dot_rows4_q4_b64(const uint8_t *__restrict__ w, const float16_t *__restrict
         const float32x4_t eff_s = vmulq_n_f32(sw_f, x_scales[b]);
         acc = vfmaq_f32(acc, vcvtq_f32_s32(adj), eff_s);
     };
-    alignas(16) float16x4_t sw_buf[8];
-    const size_t nb8 = nb & ~size_t(7u);
-    for (size_t c = 0, b = 0; c < cols; c += q4_block_size, ++b) {
-        float32x4_t sw_f;
-        if (b < nb8) {
-            const size_t k = b & 7u;
-            if (k == 0u) {
-                float16x8_t sw_h[4];
-                load_sw4x8_f16(sw0, sw1, sw2, sw3, b, sw_h);
-                for (int i = 0; i < 4; ++i) {
-                    sw_buf[2 * i] = vget_low_f16(sw_h[i]);
-                    sw_buf[2 * i + 1] = vget_high_f16(sw_h[i]);
-                }
-            }
-            sw_f = vcvt_f32_f16(sw_buf[k]);
-        } else {
-            sw_f = float32x4_t{float(sw0[b]), float(sw1[b]), float(sw2[b]), float(sw3[b])};
-        }
-        step64(c, b, sw_f);
-    }
+    Q4ScaleStream4 scales(sw, nb);
+    for (size_t c = 0, b = 0; c < cols; c += q4_block_size, ++b)
+        step64(c, b, scales.at(b));
     if constexpr (HasBias)
         acc = vaddq_f32(vld1q_f32(bias), acc);
     vst1q_f32(y, acc);
@@ -249,7 +256,6 @@ __attribute__((noinline)) void dot_tile_4xT_q4_b64(const uint8_t *__restrict__ w
     }
     const size_t stride = cols >> 1;
     const uint8_t *p0 = w, *p1 = p0 + stride, *p2 = p1 + stride, *p3 = p2 + stride;
-    const float16_t *sw0 = sw, *sw1 = sw0 + n_blocks, *sw2 = sw1 + n_blocks, *sw3 = sw2 + n_blocks;
 
     const auto step64 = [&](size_t c, size_t b, float32x4_t sw_f) noexcept {
         int32x4_t s0[T], s1[T], s2[T], s3[T];
@@ -298,26 +304,9 @@ __attribute__((noinline)) void dot_tile_4xT_q4_b64(const uint8_t *__restrict__ w
             acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(adj), eff_s);
         }
     };
-    alignas(16) float16x4_t sw_buf[8];
-    const size_t nb8 = n_blocks & ~size_t(7u);
-    for (size_t c = 0, b = 0; c < cols; c += q4_block_size, ++b) {
-        float32x4_t sw_f;
-        if (b < nb8) {
-            const size_t k = b & 7u;
-            if (k == 0u) {
-                float16x8_t sw_h[4];
-                load_sw4x8_f16(sw0, sw1, sw2, sw3, b, sw_h);
-                for (int i = 0; i < 4; ++i) {
-                    sw_buf[2 * i] = vget_low_f16(sw_h[i]);
-                    sw_buf[2 * i + 1] = vget_high_f16(sw_h[i]);
-                }
-            }
-            sw_f = vcvt_f32_f16(sw_buf[k]);
-        } else {
-            sw_f = float32x4_t{float(sw0[b]), float(sw1[b]), float(sw2[b]), float(sw3[b])};
-        }
-        step64(c, b, sw_f);
-    }
+    Q4ScaleStream4 scales(sw, n_blocks);
+    for (size_t c = 0, b = 0; c < cols; c += q4_block_size, ++b)
+        step64(c, b, scales.at(b));
     float32x4_t vbias = vdupq_n_f32(0.f);
     if constexpr (HasBias)
         vbias = vld1q_f32(bias);
@@ -447,26 +436,10 @@ __attribute__((noinline, target("i8mm"))) void dot_tile_4xP_q4_b64_i8mm_xp(
         acc[t] = vdupq_n_f32(0.f);
     const size_t stride = cols >> 1;
     const uint8_t *p0 = w, *p1 = p0 + stride, *p2 = p1 + stride, *p3 = p2 + stride;
-    const float16_t *sw0 = sw, *sw1 = sw0 + n_blocks, *sw2 = sw1 + n_blocks, *sw3 = sw2 + n_blocks;
 
-    alignas(16) float16x4_t sw_buf[8];
-    const size_t nb8 = n_blocks & ~size_t(7u);
+    Q4ScaleStream4 scales(sw, n_blocks);
     for (size_t c = 0, b = 0; c < cols; c += q4_block_size, ++b) {
-        float32x4_t sw_f;
-        if (b < nb8) {
-            const size_t k = b & 7u;
-            if (k == 0u) {
-                float16x8_t sw_h[4];
-                load_sw4x8_f16(sw0, sw1, sw2, sw3, b, sw_h);
-                for (int i = 0; i < 4; ++i) {
-                    sw_buf[2 * i] = vget_low_f16(sw_h[i]);
-                    sw_buf[2 * i + 1] = vget_high_f16(sw_h[i]);
-                }
-            }
-            sw_f = vcvt_f32_f16(sw_buf[k]);
-        } else {
-            sw_f = float32x4_t{float(sw0[b]), float(sw1[b]), float(sw2[b]), float(sw3[b])};
-        }
+        const float32x4_t sw_f = scales.at(b);
         int32x4_t c0[P], c1[P];
         for (size_t p = 0; p < P; ++p) {
             c0[p] = vdupq_n_s32(0);
@@ -519,11 +492,7 @@ __attribute__((noinline, target("i8mm"))) void dot_tile_4xP_q4_b64_i8mm_xp(
             const int32x4_t adj0 = vsubq_s32(s_even, vdupq_n_s32(x_bias8[t0 * n_blocks + b]));
             acc[t0] = vfmaq_f32(acc[t0], vcvtq_f32_s32(adj0), vmulq_n_f32(sw_f, x_scales[t0 * n_blocks + b]));
             const size_t t1 = t0 + 1u;
-            if constexpr (!OddTail) {
-                const int32x4_t s_odd = vuzp2q_s32(c0[p], c1[p]);
-                const int32x4_t adj1 = vsubq_s32(s_odd, vdupq_n_s32(x_bias8[t1 * n_blocks + b]));
-                acc[t1] = vfmaq_f32(acc[t1], vcvtq_f32_s32(adj1), vmulq_n_f32(sw_f, x_scales[t1 * n_blocks + b]));
-            } else if (t1 < kRem) {
+            if (!OddTail || t1 < kRem) {
                 const int32x4_t s_odd = vuzp2q_s32(c0[p], c1[p]);
                 const int32x4_t adj1 = vsubq_s32(s_odd, vdupq_n_s32(x_bias8[t1 * n_blocks + b]));
                 acc[t1] = vfmaq_f32(acc[t1], vcvtq_f32_s32(adj1), vmulq_n_f32(sw_f, x_scales[t1 * n_blocks + b]));

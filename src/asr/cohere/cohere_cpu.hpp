@@ -27,21 +27,21 @@ namespace dictate::cohere {
 
 using MappedFile = ane_io::MappedFile;
 
-// Per-row symmetric INT8 matrix [rows][cols] supporting both zero-copy mmap views (owned_w empty, w_ptr into
-// MappedFile) and heap-owned matrices (synthetic tests / legacy v1 bundles). Always 100% exact INT8.
-struct CohereMatrix8 {
-    std::vector<int8_t> owned_w;
-    const int8_t *w_ptr = nullptr;
-    std::vector<float> scale;         // owned scales (synthetic / v1 / unaligned mmap fallback)
-    const float *scale_ptr = nullptr; // zero-copy 4B-aligned mmap scales when scale is empty
+// Symmetric quantized matrix [rows][cols] supporting both zero-copy mmap views (owned_w empty, w_ptr into
+// MappedFile) and heap-owned matrices (synthetic tests / legacy v1 bundles).
+template <class TWeight, class TScale, class TMatrix, class TView> struct CohereMatrix {
+    std::vector<TWeight> owned_w;
+    const TWeight *w_ptr = nullptr;
+    std::vector<TScale> scale;         // owned scales (synthetic / v1 / unaligned mmap fallback)
+    const TScale *scale_ptr = nullptr; // zero-copy aligned mmap scales when scale is empty
     std::vector<float> bias;
     size_t rows = 0, cols = 0;
 
-    CohereMatrix8() = default;
-    CohereMatrix8(simd::Matrix8 m)
+    CohereMatrix() = default;
+    CohereMatrix(TMatrix m)
         : owned_w(std::move(m.w)), w_ptr(nullptr), scale(std::move(m.scale)), scale_ptr(nullptr),
           bias(std::move(m.bias)), rows(m.rows), cols(m.cols) {}
-    CohereMatrix8 &operator=(simd::Matrix8 m) {
+    CohereMatrix &operator=(TMatrix m) {
         owned_w = std::move(m.w);
         w_ptr = nullptr;
         scale = std::move(m.scale);
@@ -52,46 +52,16 @@ struct CohereMatrix8 {
         return *this;
     }
 
-    const int8_t *weights() const noexcept { return owned_w.empty() ? w_ptr : owned_w.data(); }
-    const float *scales() const noexcept { return scale.empty() ? scale_ptr : scale.data(); }
+    const TWeight *weights() const noexcept { return owned_w.empty() ? w_ptr : owned_w.data(); }
+    const TScale *scales() const noexcept { return scale.empty() ? scale_ptr : scale.data(); }
     bool is_mapped_weights() const noexcept { return owned_w.empty() && w_ptr != nullptr; }
-    simd::Matrix8View view() const noexcept {
-        return simd::Matrix8View(weights(), scales(), bias.empty() ? nullptr : bias.data(), rows, cols);
+    TView view() const noexcept {
+        return TView(weights(), scales(), bias.empty() ? nullptr : bias.data(), rows, cols);
     }
 };
 
-// Per-block-64 symmetric 4-bit matrix [rows][cols] supporting both zero-copy mmap views (owned_w empty, w_ptr into
-// MappedFile) and heap-owned matrices. Scales are IEEE binary16 [rows][cols / 64].
-struct CohereMatrix4 {
-    std::vector<uint8_t> owned_w;
-    const uint8_t *w_ptr = nullptr;
-    std::vector<float16_t> scale;
-    const float16_t *scale_ptr = nullptr;
-    std::vector<float> bias;
-    size_t rows = 0, cols = 0;
-
-    CohereMatrix4() = default;
-    CohereMatrix4(simd::Matrix4 m)
-        : owned_w(std::move(m.w)), w_ptr(nullptr), scale(std::move(m.scale)), scale_ptr(nullptr),
-          bias(std::move(m.bias)), rows(m.rows), cols(m.cols) {}
-    CohereMatrix4 &operator=(simd::Matrix4 m) {
-        owned_w = std::move(m.w);
-        w_ptr = nullptr;
-        scale = std::move(m.scale);
-        scale_ptr = nullptr;
-        bias = std::move(m.bias);
-        rows = m.rows;
-        cols = m.cols;
-        return *this;
-    }
-
-    const uint8_t *weights() const noexcept { return owned_w.empty() ? w_ptr : owned_w.data(); }
-    const float16_t *scales() const noexcept { return scale.empty() ? scale_ptr : scale.data(); }
-    bool is_mapped_weights() const noexcept { return owned_w.empty() && w_ptr != nullptr; }
-    simd::Matrix4View view() const noexcept {
-        return simd::Matrix4View(weights(), scales(), bias.empty() ? nullptr : bias.data(), rows, cols);
-    }
-};
+using CohereMatrix8 = CohereMatrix<int8_t, float, simd::Matrix8, simd::Matrix8View>;
+using CohereMatrix4 = CohereMatrix<uint8_t, float16_t, simd::Matrix4, simd::Matrix4View>;
 
 // Exhaustive tagged linear weight matrix (I8 per-row or Q4 block-64) with zero virtual dispatch.
 struct CohereLinear {

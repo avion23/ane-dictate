@@ -124,7 +124,6 @@ inline int8_t *align128_xp_scratch(int8_t *xp_scratch, size_t xp_scratch_bytes, 
 
 Aligned128Buf alloc_aligned128(size_t bytes);
 bool probe_i8mm() noexcept;
-void pack_x8_panels(const int8_t *__restrict__ x, size_t cols, size_t n_panels, int8_t *__restrict__ out) noexcept;
 void pack_x_panels_i8mm(const int8_t *__restrict__ x, size_t cols, size_t batch, int8_t *__restrict__ out) noexcept;
 bool is_homogeneous_pcore_team(size_t n_lanes) noexcept;
 

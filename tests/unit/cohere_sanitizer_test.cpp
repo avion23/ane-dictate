@@ -1,3 +1,4 @@
+#include "ane/fp16.hpp"
 #include "asr/cohere/cohere_cpu.hpp"
 #include "asr/cohere/e5rt_cache.hpp"
 #include <unistd.h>
@@ -13,11 +14,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-
-namespace dictate::detail {
-bool transpose_planar_f16_to_row_f16_checked(const float16_t *src, size_t stride, size_t channels, size_t valid_t,
-                                             float16_t *dst) noexcept;
-} // namespace dictate::detail
 
 namespace {
 namespace fs = std::filesystem;
@@ -531,7 +527,7 @@ void test_fp16_handoff_transpose_parity_and_nan_guard() {
         check(ref_ok, "reference FP32 planar->row transpose succeeds on finite active window with NaN stride pad");
 
         dictate::cohere::ScratchVec<float16_t> handoff_f16(sh.valid_t * sh.channels);
-        const bool f16_ok = dictate::detail::transpose_planar_f16_to_row_f16_checked(
+        const bool f16_ok = dictate::ane_io::transpose_planar_f16_to_row_f16_checked(
             src_f16, sh.stride, sh.channels, sh.valid_t, handoff_f16.data());
         check(f16_ok, "FP16 planar->row transpose succeeds without reading [valid_t..stride) NaN padding");
 
@@ -546,7 +542,7 @@ void test_fp16_handoff_transpose_parity_and_nan_guard() {
                                         std::pair<size_t, size_t>{sh.channels - 1, sh.valid_t - 1}}) {
                 const uint16_t saved = planar_bits[pc * sh.stride + pt];
                 planar_bits[pc * sh.stride + pt] = poison;
-                const bool accepted = dictate::detail::transpose_planar_f16_to_row_f16_checked(
+                const bool accepted = dictate::ane_io::transpose_planar_f16_to_row_f16_checked(
                     src_f16, sh.stride, sh.channels, sh.valid_t, handoff_f16.data());
                 planar_bits[pc * sh.stride + pt] = saved;
                 check(!accepted, "FP16 planar->row transpose rejects NaN/+-Inf inside active [0..valid_t) window");

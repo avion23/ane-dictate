@@ -1086,13 +1086,6 @@ __attribute__((target("i8mm"))) inline void pack_x_tail_panel(const int8_t *__re
     }
 }
 
-__attribute__((noinline, target("i8mm"))) void pack_x8_panels(const int8_t *__restrict__ x, size_t cols,
-                                                              size_t n_panels, int8_t *__restrict__ out) noexcept {
-    const size_t panel_bytes = 8u * cols;
-    for (size_t panel = 0; panel < n_panels; ++panel)
-        pack_x8_panel(x + panel * panel_bytes, cols, out + panel * panel_bytes);
-}
-
 __attribute__((noinline, target("i8mm"))) void pack_x_panels_i8mm(const int8_t *__restrict__ x, size_t cols,
                                                                   size_t batch, int8_t *__restrict__ out) noexcept {
     const size_t n_full = batch >> 3u;
@@ -1369,8 +1362,6 @@ void dequantize_row(Matrix8View m, size_t row, float *out) {
 
 // Standalone GCD dispatch threshold: waking GCD workers costs ~12-14 us, so matrices below 2 MiB stay inline.
 // Autoregressive decoders amortize barriers via LaneTeam (~0.2 us/barrier), which parallelizes down to 16 KiB.
-
-bool cpu_has_i8mm() noexcept { return detail::probe_i8mm(); }
 
 void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t lanes) {
     gemv8_impl(m, x, x_scale, y, std::clamp<size_t>(lanes, 1, kMaxLanes), kParallelMinWeights,

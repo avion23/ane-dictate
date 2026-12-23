@@ -612,25 +612,6 @@ def live_frontier_condition_pair(
     return student, teacher, crop_len
 
 
-def live_frontier_pairs(
-    rng: np.random.Generator,
-    clips: Sequence[np.ndarray],
-    *,
-    stride: int = 2,
-    fs: int = RATE,
-) -> list[tuple[np.ndarray, np.ndarray, int]]:
-    """Generates (student_live_window, full_clean_teacher, valid_samples) for every stride-th clip."""
-    if stride < 1:
-        raise ValueError(f"stride must be >= 1, got {stride}")
-    if not clips:
-        return []
-    pairs: list[tuple[np.ndarray, np.ndarray, int]] = []
-    for idx in range(0, len(clips), stride):
-        pool = [clip for j, clip in enumerate(clips) if j != idx] if len(clips) >= 2 else []
-        pairs.append(live_frontier_condition_pair(rng, clips[idx], pool, fs=fs))
-    return pairs
-
-
 __all__ = [
     "CAFE_SNR_DB_RANGE",
     "CONDITION_CYCLE",
@@ -653,7 +634,6 @@ __all__ = [
     "conditioned_live_window",
     "eyring_reflection",
     "live_frontier_condition_pair",
-    "live_frontier_pairs",
     "make_breath",
     "make_click",
     "make_nasal_murmur",

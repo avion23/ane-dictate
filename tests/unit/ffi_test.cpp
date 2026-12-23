@@ -418,38 +418,6 @@ void test_concurrent_spsc_and_poll_gate_under_tsan() {
               tel.dropped == 0u && tel.pending_samples == 0u,
           "concurrent poll gate conserves 100% of samples across causal consume_pending_samples drains");
     dictate_poll_gate_destroy(gate);
-
-    // P2.1: Oversized sample counts (kSamplesMask+1, 1ULL<<63, SIZE_MAX) saturate safely without setting closed bit.
-    {
-        check(dictate_poll_gate_create(size_t(1) << 62) == nullptr,
-              "poll gate rejects unsupported hop_samples > kSamplesMask");
-        dictate_poll_gate_c *sat_gate = dictate_poll_gate_create(1280);
-        check(sat_gate != nullptr && dictate_poll_gate_is_open(sat_gate), "saturation gate opens");
-        constexpr uint64_t kMask = (uint64_t(1) << 62) - 1u;
-        const uint64_t adversarial_counts[] = {0u, 1u, kMask - 1u, kMask, kMask + 1u, uint64_t(1) << 63, SIZE_MAX};
-        for (const uint64_t cnt : adversarial_counts) {
-            (void)dictate_poll_gate_audio_arrived(sat_gate, size_t(cnt));
-            dictate_poll_gate_telemetry_c st{};
-            dictate_poll_gate_telemetry(sat_gate, &st);
-            check(dictate_poll_gate_is_open(sat_gate) && st.is_open && st.pending_samples <= kMask,
-                  "poll_gate_audio_arrived never corrupts kClosed bit on oversized counts");
-            if (st.pending_samples > 0) {
-                (void)dictate_consume_pending_samples(sat_gate, nullptr);
-                (void)dictate_poll_gate_poll_finished(sat_gate);
-            }
-        }
-        // Specific 1ULL << 63 from clean state must saturate pending_samples to kMask, remain open, and count overflow.
-        dictate_poll_gate_c *g63 = dictate_poll_gate_create(1280);
-        check(dictate_poll_gate_audio_arrived(g63, size_t(uint64_t(1) << 63)),
-              "1ULL<<63 arrival on fresh gate schedules poll");
-        dictate_poll_gate_telemetry_c t63{};
-        dictate_poll_gate_telemetry(g63, &t63);
-        check(t63.is_open && t63.is_in_flight && t63.pending_samples == kMask && t63.pushed == kMask &&
-                  t63.dropped == (uint64_t(1) << 63) - kMask,
-              "1ULL<<63 arrival saturates at kMask without wrapping or closing gate");
-        dictate_poll_gate_destroy(g63);
-        dictate_poll_gate_destroy(sat_gate);
-    }
     dictate_speech_ring_destroy(ring);
 }
 

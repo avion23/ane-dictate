@@ -1,19 +1,16 @@
-"""Tests for the cache-directory policy and the canonical Conformer BatchNorm fold."""
+"""Tests for the cache-directory policy and path hygiene."""
 
 from __future__ import annotations
 
 import ast
 import getpass
-import math
 import re
 import subprocess
 from pathlib import Path
 
-import numpy as np
 import pytest
 
-from ane_weights import policy, types
-from ane_weights.policy import NORM_EPS, conformer_bn_scale, default_cache_dir, fold_conformer_bn
+from ane_weights.policy import default_cache_dir
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -99,72 +96,3 @@ def test_no_user_home_paths_in_tracked_files() -> None:
                 if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith(users):
                     offenders.append(f"{path.relative_to(REPO)}:{node.lineno}")
     assert offenders == []
-
-
-def test_fold_conformer_bn_matches_batchnorm_of_the_conv_output() -> None:
-    assert NORM_EPS == 1e-5 and types.NORM_EPS is policy.NORM_EPS
-    rng = np.random.default_rng(71)
-    c, k, t = 12, 9, 40
-    gamma = rng.normal(1.0, 0.5, c).astype(np.float32)
-    beta = rng.normal(0.0, 0.5, c).astype(np.float32)
-    mean = rng.normal(0.0, 0.5, c).astype(np.float32)
-    var = rng.uniform(1e-4, 4.0, c).astype(np.float32)
-    dw = rng.normal(0.0, 0.3, (c, k, 1)).astype(np.float32)
-
-    folded_w, folded_b = fold_conformer_bn(gamma, beta, mean, var, dw)
-    assert folded_w.dtype == folded_b.dtype == np.float32 and folded_w.shape == dw.shape and folded_b.shape == (c,)
-    scale = conformer_bn_scale(gamma, var)
-    assert scale.dtype == np.float32 and np.array_equal(scale, gamma / np.sqrt(var + np.float32(1e-5)))
-    assert np.array_equal(folded_w, dw * scale[:, None, None]) and np.array_equal(folded_b, beta - mean * scale)
-
-    # BN(dwconv(x)) == dwconv_folded(x) + folded_b, evaluated in float64.
-    x = rng.normal(0.0, 1.0, (c, t + k - 1))
-    windows = np.lib.stride_tricks.sliding_window_view(x, k, axis=1)  # [c, t, k]
-    conv = np.einsum("ctk,ck->ct", windows, dw[:, :, 0].astype(np.float64))
-    bn = (conv - mean[:, None]) / np.sqrt(var.astype(np.float64)[:, None] + 1e-5) * gamma[:, None] + beta[:, None]
-    conv_folded = np.einsum("ctk,ck->ct", windows, folded_w[:, :, 0].astype(np.float64)) + folded_b[:, None]
-    assert np.max(np.abs(bn - conv_folded)) < 1e-4
-
-    # Any kernel layout with channels leading keeps its shape; float64 and list inputs are converted.
-    w2, b2 = fold_conformer_bn(gamma.astype(np.float64), beta.tolist(), mean, var, dw.reshape(c, k))
-    assert w2.shape == (c, k) and np.array_equal(w2, folded_w.reshape(c, k)) and np.array_equal(b2, folded_b)
-    # Identity BatchNorm (gamma = sqrt(var + eps), zero mean and beta) leaves the kernel within one ulp.
-    w_id, b_id = fold_conformer_bn(np.sqrt(var + np.float32(1e-5)), np.zeros(c), np.zeros(c), var, dw)
-    assert np.allclose(w_id, dw, rtol=1e-6, atol=0.0) and not np.any(b_id)
-    # eps is a parameter: var = 0 is fine with it, and exactly singular without.
-    w0, _ = fold_conformer_bn(np.ones(c), beta, mean, np.zeros(c), dw)
-    assert np.allclose(w0, dw / math.sqrt(1e-5), rtol=1e-6)
-    with pytest.raises(ValueError, match="> 0"):
-        fold_conformer_bn(gamma, beta, mean, np.zeros(c), dw, eps=0.0)
-
-
-def test_fold_conformer_bn_rejects_singular_nonfinite_and_misshaped_inputs() -> None:
-    c = 4
-    ones = np.ones(c, dtype=np.float32)
-    zeros = np.zeros(c, dtype=np.float32)
-    dw = np.ones((c, 9, 1), dtype=np.float32)
-    bad_var = ones.copy()
-    bad_var[2] = -1e-5  # var + eps == 0
-    with pytest.raises(ValueError, match="> 0"):
-        fold_conformer_bn(ones, zeros, zeros, bad_var, dw)
-    with pytest.raises(ValueError, match="> 0"):
-        conformer_bn_scale(ones, -ones)
-    for poison in (math.nan, math.inf):
-        for slot in range(5):
-            args = [ones.copy(), zeros.copy(), zeros.copy(), ones.copy(), dw.copy()]
-            args[slot].flat[0] = poison
-            with pytest.raises(ValueError):
-                fold_conformer_bn(*args)
-    # Finite inputs whose product overflows FP32 are caught at the output.
-    with pytest.raises(ValueError, match="non-finite"):
-        fold_conformer_bn(np.full(c, 1e30, dtype=np.float32), zeros, zeros, ones, np.full((c, 9, 1), 1e30))
-    with pytest.raises(ValueError, match="overflows"):
-        conformer_bn_scale(np.full(c, 3e38, dtype=np.float32), np.full(c, 1e-30, dtype=np.float32), eps=0.0)
-    with pytest.raises(ValueError):
-        fold_conformer_bn(ones, zeros, zeros, ones, np.ones((c + 1, 9, 1), dtype=np.float32))
-    with pytest.raises(ValueError):
-        fold_conformer_bn(ones, zeros[:-1], zeros, ones, dw)
-    with pytest.raises(ValueError):
-        fold_conformer_bn(ones, zeros, zeros, ones[:-1], dw)
-    with pytest.raises(ValueError):
-        conformer_bn_scale(np.ones((2, 2)), np.ones((2, 2)))

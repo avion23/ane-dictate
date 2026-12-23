@@ -53,7 +53,7 @@ def swiglu(x: np.ndarray, gate_w: np.ndarray, up_w: np.ndarray, down_w: np.ndarr
     up = x64 @ np.asarray(up_w, dtype=np.float64).T
     if up_b is not None:
         up = up + np.asarray(up_b, dtype=np.float64)
-    silu_gate = gate / (1.0 + np.exp(-np.clip(gate, -60.0, 60.0)))
+    silu_gate = silu_f64(gate)
     out = (silu_gate * up) @ np.asarray(down_w, dtype=np.float64).T
     if down_b is not None:
         out = out + np.asarray(down_b, dtype=np.float64)

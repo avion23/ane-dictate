@@ -7,17 +7,12 @@ via `CohereAsrAdapter` while preserving 100% backward compatibility for Cohere c
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 import numpy as np
 
-from ane_weights.cohere.adapter import (
-    CohereAsrAdapter,
-    tokenizer_contrast_stop_id,
-    tokenizer_is_empty_output,
-    tokenizer_silence_ids,
-)
+from ane_weights.cohere.adapter import CohereAsrAdapter
 from ane_weights.cohere.reference import WeightOverlay, rmsnorm_vjp
 from ane_weights.cohere.spec import PromptSpec
 from ane_weights.interp.attribution import (
@@ -132,14 +127,6 @@ class CohereReferenceProtocol(Protocol):
     ) -> tuple[np.ndarray, np.ndarray]: ...
 
 
-@dataclass(frozen=True)
-class _HeadScaleOverlay:
-    """Fallback weight overlay matching `WeightOverlay(head_scales=..., delta_weights={})`."""
-
-    head_scales: dict[tuple[str, int, int], float]
-    delta_weights: dict[str, np.ndarray] = field(default_factory=dict)
-
-
 def _as_adapter(model: CohereReferenceProtocol | AsrDecoderAdapter | Any) -> AsrDecoderAdapter:
     if isinstance(model, AsrDecoderAdapter):
         return model
@@ -149,63 +136,6 @@ def _as_adapter(model: CohereReferenceProtocol | AsrDecoderAdapter | Any) -> Asr
 def rmsnorm_vjp_local(x: np.ndarray, weight: np.ndarray, grad_out: np.ndarray, eps: float) -> np.ndarray:
     """Exact analytical FP64 VJP of `y = RMSNorm(x; weight, eps)` delegating to `reference.rmsnorm_vjp`."""
     return rmsnorm_vjp(x, weight, grad_out, eps)
-
-
-def _silence_token_ids(tokenizer: TokenizerProtocol) -> frozenset[int]:
-    return tokenizer_silence_ids(tokenizer)
-
-
-def _best_silence_contrast_id(logits0: np.ndarray, tokenizer: TokenizerProtocol) -> int:
-    return tokenizer_contrast_stop_id(logits0, tokenizer)
-
-
-def _is_hallucination_step0(
-    gen_ids: Sequence[int],
-    logits0: np.ndarray,
-    eos_id: int,
-    *,
-    text: str | None = None,
-    silence_ids: frozenset[int] | None = None,
-) -> bool:
-    """Detects true non-speech hallucinations (complement of Cohere's silence basin)."""
-    s_ids = frozenset({int(eos_id)}) if silence_ids is None else silence_ids
-    return not tokenizer_is_empty_output(gen_ids, "" if text is None else text, s_ids, logits0=logits0)
-
-
-def _extract_ffn_inputs(trace: DecoderForwardTraceProtocol, layer: int) -> tuple[np.ndarray, str]:
-    """Extracts per-token SwiGLU `down_proj` inputs via `CohereAsrAdapter` rules; fails loudly if cache is missing."""
-    from ane_weights.cohere.adapter import DIRECT_FFN_MID_KEYS, silu_f64
-
-    caches = getattr(trace, "layer_caches", None)
-    if caches is not None and 0 <= layer < len(caches) and caches[layer] is not None:
-        cache = caches[layer]
-        if isinstance(cache, dict):
-            for key in DIRECT_FFN_MID_KEYS:
-                if key in cache and cache[key] is not None:
-                    return np.asarray(cache[key], dtype=np.float64), "down_proj"
-            if cache.get("ffn_silu_gate") is not None and cache.get("ffn_up") is not None:
-                mid = np.asarray(cache["ffn_silu_gate"], dtype=np.float64) * np.asarray(
-                    cache["ffn_up"], dtype=np.float64
-                )
-                return mid, "down_proj"
-            for g_key, u_key in (("ffn_gate", "ffn_up"), ("gate", "up")):
-                if cache.get(g_key) is not None and cache.get(u_key) is not None:
-                    return silu_f64(cache[g_key]) * np.asarray(cache[u_key], dtype=np.float64), "down_proj"
-        else:
-            silu_val = getattr(cache, "ffn_silu_gate", None)
-            up_val = getattr(cache, "ffn_up", None)
-            if silu_val is not None and up_val is not None:
-                return np.asarray(silu_val, dtype=np.float64) * np.asarray(up_val, dtype=np.float64), "down_proj"
-            for key in DIRECT_FFN_MID_KEYS:
-                val = getattr(cache, key, None)
-                if val is not None:
-                    return np.asarray(val, dtype=np.float64), "down_proj"
-            for g_key, u_key in (("ffn_gate", "ffn_up"), ("gate", "up")):
-                g_val = getattr(cache, g_key, None)
-                u_val = getattr(cache, u_key, None)
-                if g_val is not None and u_val is not None:
-                    return silu_f64(g_val) * np.asarray(u_val, dtype=np.float64), "down_proj"
-    raise KeyError(f"trace.layer_caches[{layer}] lacks SwiGLU down_proj inputs")
 
 
 def _make_head_ablation_overlay(

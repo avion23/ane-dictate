@@ -24,7 +24,6 @@ from ane_weights.types import (
     WINDOW,
     Command,
     EvalCommand,
-    MagMode,
 )
 
 __version__ = "0.10.2"
@@ -52,5 +51,4 @@ __all__ = [
     "WINDOW",
     "Command",
     "EvalCommand",
-    "MagMode",
 ]

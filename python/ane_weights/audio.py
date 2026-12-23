@@ -1,11 +1,9 @@
-"""Audio I/O, Slaney log-mel preprocessor, acoustic trigger bank, and M2 stress clips."""
+"""Audio I/O, macOS `say` synthesis, and acoustic trigger bank."""
 
 from __future__ import annotations
 
-import json
 import math
 import subprocess
-import tempfile
 import wave
 from pathlib import Path
 from typing import Any
@@ -13,123 +11,7 @@ from typing import Any
 import numpy as np
 from scipy import signal
 
-from ane_weights.types import (
-    BINS,
-    HOP,
-    LOG_GUARD,
-    MELS,
-    N_FFT,
-    NORM_EPS,
-    PREEMPHASIS,
-    RATE,
-    WINDOW,
-    MagMode,
-)
-
-
-def _slaney_edges_hz() -> np.ndarray:
-    """Computes the MELS + 2 Slaney mel filter edge frequencies in Hz."""
-    sp = 200.0 / 3.0
-    min_log_hz = 1000.0
-    min_log_mel = min_log_hz / sp
-    log_step = math.log(6.4) / 27.0
-
-    def to_mel(hz: float) -> float:
-        return min_log_mel + math.log(hz / min_log_hz) / log_step if hz >= min_log_hz else hz / sp
-
-    def to_hz(m: float) -> float:
-        return min_log_hz * math.exp(log_step * (m - min_log_mel)) if m >= min_log_mel else sp * m
-
-    top = to_mel(8000.0)
-    step = top / (MELS + 1)
-    return np.array([to_hz(top if i == MELS + 1 else i * step) for i in range(MELS + 2)], dtype=np.float64)
-
-
-def slaney_filterbank() -> np.ndarray:
-    """Librosa Slaney mel filterbank [128, 257]."""
-    edges = _slaney_edges_hz()
-    freqs = np.arange(BINS, dtype=np.float64) * (16000.0 / N_FFT)
-    bank = np.zeros((MELS, BINS), dtype=np.float32)
-    for m in range(MELS):
-        lo, mid, hi = edges[m], edges[m + 1], edges[m + 2]
-        rising = (freqs - lo) / (mid - lo)
-        falling = (hi - freqs) / (hi - mid)
-        # Round the triangle weight to FP32 before applying the Slaney area normalization.
-        w = np.maximum(0.0, np.minimum(rising, falling)).astype(np.float32).astype(np.float64)
-        bank[m] = (w * (2.0 / (hi - lo))).astype(np.float32)
-    return bank
-
-
-def slaney_center_freqs() -> np.ndarray:
-    """Center frequency (Hz) for each of the 128 Slaney mel bins."""
-    return _slaney_edges_hz()[1:-1].copy()
-
-
-def hann_window() -> np.ndarray:
-    """Periodic Hann window of 400 samples zero-padded to 512."""
-    w = np.zeros(N_FFT, dtype=np.float32)
-    idx = np.arange(WINDOW, dtype=np.float64)
-    w[:WINDOW] = (0.5 - 0.5 * np.cos(2.0 * math.pi * idx / WINDOW)).astype(np.float32)
-    return w
-
-
-def compute_mel(
-    samples: np.ndarray,
-    filterbank: np.ndarray | None = None,
-    win: np.ndarray | None = None,
-    mag_mode: MagMode | str = MagMode.L2,
-) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-    """Normalized log-mel [1, frames, 128] float32 plus raw log-mel diagnostics.
-
-    mag_mode='l2' uses re^2 + im^2 (NeMo standard); 'l1' uses (|re| + |im|)^2.
-    """
-    mode = mag_mode if isinstance(mag_mode, MagMode) else MagMode(mag_mode)
-    x = np.asarray(samples, dtype=np.float32)
-    if x.ndim != 1:
-        raise ValueError(f"Expected mono samples [n], got shape {x.shape}")
-    n = len(x)
-    pad = N_FFT // 2
-    if n <= pad:
-        raise ValueError(f"Audio clip length {n} <= pad {pad}")
-    if not np.all(np.isfinite(x)):
-        raise ValueError("Audio samples must be finite")
-    if filterbank is None:
-        filterbank = slaney_filterbank()
-    if win is None:
-        win = hann_window()
-
-    frames = (n + 2 * pad - WINDOW + HOP) // HOP
-    total = max(n + 2 * pad, (frames - 1) * HOP + N_FFT)
-    padded = np.zeros(total, dtype=np.float32)
-    pre = np.empty(n, dtype=np.float32)
-    pre[0] = x[0]
-    pre[1:] = x[1:] - PREEMPHASIS * x[:-1]
-    padded[: n + 2 * pad] = np.pad(pre, (pad, pad), mode="reflect")
-
-    idx = np.arange(frames)[:, None] * HOP + np.arange(N_FFT)[None, :]
-    framed = padded[idx] * win[None, :]
-    spec = np.fft.rfft(framed, n=N_FFT, axis=-1)
-    if mode is MagMode.L2:
-        mag = (spec.real**2 + spec.imag**2).astype(np.float32)
-    elif mode is MagMode.L1:
-        mag = ((np.abs(spec.real) + np.abs(spec.imag)) ** 2).astype(np.float32)
-    else:
-        raise ValueError(f"Unknown mag_mode: {mode}")
-
-    mel_raw = filterbank @ mag.T  # [128, frames]
-    log_mel = np.log(mel_raw + LOG_GUARD)
-    # common.cpp: FP32 mean, variance accumulated in double around that mean, std rounded back to FP32.
-    mean = np.mean(log_mel, axis=1, keepdims=True, dtype=np.float32)
-    dev = log_mel.astype(np.float64) - mean.astype(np.float64)
-    std = np.sqrt(np.mean(dev * dev, axis=1, keepdims=True).astype(np.float32))
-    inv_std = np.float32(1.0) / (std + np.float32(NORM_EPS))
-    norm_mel = ((log_mel - mean) * inv_std).T[None, ...].astype(np.float32)
-    diag = {
-        "log_mel": log_mel,
-        "mean": mean[:, 0],
-        "std": std[:, 0],
-    }
-    return norm_mel, diag
+from ane_weights.types import RATE
 
 
 def read_wav_pcm16(path: str | Path) -> tuple[np.ndarray, int]:
@@ -245,16 +127,6 @@ def _scale_to_rms_dbfs(y: np.ndarray, rms_dbfs: float) -> np.ndarray:
     cur_rms = float(np.sqrt(np.mean(y**2)) + 1e-12)
     target_rms = 10.0 ** (rms_dbfs / 20.0)
     return (y * (target_rms / cur_rms)).astype(np.float32)
-
-
-# RMS level of the quiet-speech copies used for training augmentation and evaluation: 0.0025 full scale, a
-# soft-spoken talker on a laptop microphone.
-QUIET_SPEECH_RMS_DBFS: float = -52.0
-
-
-def quiet_speech_copy(audio: np.ndarray, rms_dbfs: float = QUIET_SPEECH_RMS_DBFS) -> np.ndarray:
-    """A copy of `audio` scaled to `rms_dbfs` RMS (float32); digital silence stays silence."""
-    return _scale_to_rms_dbfs(np.asarray(audio, dtype=np.float32), rms_dbfs)
 
 
 def _bandpass_noise(rng: np.random.Generator, n: int, lo_hz: float, hi_hz: float, rms_dbfs: float) -> np.ndarray:
@@ -415,70 +287,7 @@ def build_acoustic_trigger_bank(seed: int = 42) -> list[dict[str, Any]]:
     return bank
 
 
-def embed_in_cold_window(
-    trigger: np.ndarray,
-    rng: np.random.Generator,
-    window_s: float = 0.8,
-) -> tuple[np.ndarray, int, int]:
-    """Places trigger inside an isolated 0.8 s cold-start window with -72 dBFS mic floor."""
-    win_n = int(round(window_s * RATE))
-    floor = (rng.standard_normal(win_n) * (10.0 ** (-72.0 / 20.0))).astype(np.float32)
-    if len(trigger) >= win_n:
-        return trigger[:win_n].copy(), 0, win_n
-    start = win_n - len(trigger)
-    buf = floor.copy()
-    buf[start:] += trigger
-    return buf, start, win_n
-
-
-def build_stress_audio_clips(human_dir: str | Path | None = None) -> list[dict[str, Any]]:
-    """Loads real LibriSpeech clips (if present) plus 0 dBFS speech and hard-clipped / impulsive stress audio."""
-    clips: list[dict[str, Any]] = []
-    if human_dir is not None:
-        base_dir = Path(human_dir)
-        manifest_path = base_dir / "manifest.json"
-        if manifest_path.is_file():
-            manifest = json.loads(manifest_path.read_text("utf-8"))
-            for entry in manifest:
-                wav_path = Path(entry["wav"])
-                if not wav_path.is_absolute() and not wav_path.is_file():
-                    wav_path = base_dir / wav_path
-                clips.append(
-                    {
-                        "id": entry["id"],
-                        "category": "librispeech_human",
-                        "audio": read_wav_f32(wav_path),
-                    }
-                )
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        base_speech = synthesize_say(
-            "Testing zero decibel full scale speech and hard clipped digital impulses across all layers.",
-            Path(tmpdir) / "fullscale.wav",
-        )
-    peak = max(float(np.max(np.abs(base_speech))), 1e-9)
-    full_0db = (base_speech / peak).astype(np.float32)
-    clips.append({"id": "stress_0dbfs_speech", "category": "stress_0dbfs_speech", "audio": full_0db})
-
-    clipped = np.clip(full_0db * 16.0, -1.0, 1.0).astype(np.float32)
-    if len(clipped) > 1200:
-        clipped[800:1000] = np.where(np.arange(200) % 2 == 0, 1.0, -1.0).astype(np.float32)
-    for pos in (1600, 3200, 4800, 8000):
-        if pos + 2 < len(clipped):
-            clipped[pos] = 1.0
-            clipped[pos + 1] = -1.0
-    clips.append({"id": "stress_0dbfs_clipped_impulse", "category": "stress_0dbfs_clipped_impulse", "audio": clipped})
-
-    spike = np.zeros(32000, dtype=np.float32)
-    spike[8000] = 1.0
-    spike[8001] = -1.0
-    spike[16000:16010] = 1.0
-    clips.append({"id": "stress_0dbfs_spike_silence", "category": "stress_0dbfs_clipped_impulse", "audio": spike})
-    return clips
-
-
 __all__ = [
-    "QUIET_SPEECH_RMS_DBFS",
     "SAY_BIN",
     "_bandpass_noise",
     "_formant_resonator",
@@ -488,17 +297,10 @@ __all__ = [
     "_sigh",
     "_vocal_fry",
     "build_acoustic_trigger_bank",
-    "build_stress_audio_clips",
-    "compute_mel",
-    "embed_in_cold_window",
-    "hann_window",
     "installed_say_voices",
     "pink_noise",
-    "quiet_speech_copy",
     "read_wav_f32",
     "read_wav_pcm16",
-    "slaney_center_freqs",
-    "slaney_filterbank",
     "synthesize_say",
     "write_wav_f32",
 ]
