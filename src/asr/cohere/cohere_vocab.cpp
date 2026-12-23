@@ -246,6 +246,16 @@ CohereVocab load_cohere_vocab(const std::string &json_path) {
         if (sid >= 0 && sid < voc.dec_vocab)
             voc.is_special[size_t(sid)] = 1;
     }
+    voc.lang_token_ids.fill(-1);
+    for (size_t li = 0; li < language_codes.size(); ++li) {
+        if (Language(li) == Language::detect)
+            continue;
+        std::string key = "<|";
+        key.append(language_codes[li]);
+        key.append("|>");
+        if (const auto it = voc.control_ids.find(key); it != voc.control_ids.end())
+            voc.lang_token_ids[li] = it->second;
+    }
     (void)voc.build_prompt(Language::detect, true, true);
     return voc;
 }
@@ -645,7 +655,7 @@ size_t CohereHotwordTrie::apply_replacements(std::vector<Word> &words) const {
     const auto has_sentence_stop = [](std::string_view w) noexcept {
         while (!w.empty() && (w.back() == '"' || w.back() == '\'' || w.back() == ')' || w.back() == ']'))
             w.remove_suffix(1);
-        return !w.empty() && (w.back() == '.' || w.back() == '!' || w.back() == '?');
+        return ends_with_sentence_terminator(w);
     };
     std::vector<Word> out;
     out.reserve(words.size());

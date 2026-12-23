@@ -125,6 +125,10 @@ class Transcriber {
     virtual std::string transcribe(const float *samples, size_t n, Language language) = 0;
     // The same as words. The default, for a backend without word timestamps, splits transcribe().
     virtual std::vector<Word> transcribe_words(const float *samples, size_t n, Language language);
+    // Called after the caller already confirmed !is_silent(samples, n); backends may skip a duplicate silence scan.
+    virtual std::vector<Word> transcribe_words_non_silent(const float *samples, size_t n, Language language) {
+        return transcribe_words(samples, n, language);
+    }
     struct StreamPieceView {
         const float *samples = nullptr; // valid only during the PullStreamPiece visitor call
         size_t size = 0;

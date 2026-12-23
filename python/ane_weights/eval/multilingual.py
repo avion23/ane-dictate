@@ -200,6 +200,8 @@ def parse_say_voice_table(output: str) -> list[SayVoice]:
 def select_voices_by_language(
     voices: Sequence[SayVoice],
     languages: Sequence[str] = TARGET_LANGUAGES,
+    *,
+    allow_unpreferred_fallback: bool = True,
 ) -> dict[str, str | None]:
     """Selects one best available voice per language, or ``None`` if absent."""
     by_lang: dict[str, list[SayVoice]] = {}
@@ -231,20 +233,33 @@ def select_voices_by_language(
                     break
 
         if picked is None:
+            if not allow_unpreferred_fallback:
+                raise RuntimeError(
+                    f"No preferred voice or locale matched for language '{lang}'; "
+                    f"available: {sorted(v.name for v in pool)}"
+                )
             picked = sorted(v.name for v in pool)[0]
 
         selected[lang] = picked
     return selected
 
 
-def probe_say_voices(languages: Sequence[str] = TARGET_LANGUAGES) -> dict[str, str | None]:
+def probe_say_voices(
+    languages: Sequence[str] = TARGET_LANGUAGES,
+    *,
+    allow_unpreferred_fallback: bool = True,
+) -> dict[str, str | None]:
     """Probes ``/usr/bin/say -v '?'`` and returns ``{lang: voice_or_None}``."""
     if not Path(SAY_BIN).is_file():
         return {lang: None for lang in languages}
     proc = subprocess.run([SAY_BIN, "-v", "?"], capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         return {lang: None for lang in languages}
-    return select_voices_by_language(parse_say_voice_table(proc.stdout), languages=languages)
+    return select_voices_by_language(
+        parse_say_voice_table(proc.stdout),
+        languages=languages,
+        allow_unpreferred_fallback=allow_unpreferred_fallback,
+    )
 
 
 def synthesize_say_16k(text: str, voice: str) -> np.ndarray:
@@ -410,6 +425,8 @@ def build_multilingual_manifest(
                     "lang": lang,
                     "language": lang,
                     "voice": voice,
+                    "speaker_id": voice,
+                    "cluster_id": f"{lang}:{voice}",
                     "wav": str(wav_p),
                     "text": text,
                     "ref": text,
@@ -442,6 +459,8 @@ def build_multilingual_manifest(
                     "lang": "de+en",
                     "language": "de",  # the matrix language: German rules keep "um" and the umlauts
                     "voice": f"{de_voice}+{en_voice}",
+                    "speaker_id": f"{de_voice}+{en_voice}",
+                    "cluster_id": f"de+en:{de_voice}+{en_voice}",
                     "wav": str(wav_p),
                     "text": full_ref,
                     "ref": full_ref,

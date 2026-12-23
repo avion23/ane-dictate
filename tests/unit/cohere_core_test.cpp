@@ -3795,6 +3795,18 @@ void test_cohere_hotwords_and_replacements() {
               rep_words[1].start_sample == 1600 && rep_words[1].end_sample == 4800 &&
               rep_words[2].text == "Z\xC3\xBCrich!",
           "hotword replacements: multi-word & Unicode case-insensitive replacement preserves edge punctuation");
+
+    // Non-ASCII sentence terminators (CJK 。, Arabic ؟) must block multi-word replacement across sentence boundaries.
+    std::vector<dictate::Word> cjk_words{
+        {"core\xE3\x80\x82", 0, 1600, 0.9f, 0.9f},
+        {"ml", 1600, 3200, 0.9f, 0.9f},
+    };
+    std::vector<dictate::Word> ar_words{
+        {"core\xD8\x9F", 0, 1600, 0.9f, 0.9f},
+        {"ml", 1600, 3200, 0.9f, 0.9f},
+    };
+    check(trie.apply_replacements(cjk_words) == 0u && trie.apply_replacements(ar_words) == 0u,
+          "hotword replacements: CJK 。 and Arabic ؟ block cross-sentence replacement");
 }
 
 void test_decoder_q4_b64_parity() {
@@ -4779,6 +4791,9 @@ void test_soft_language_prior_and_cache_invalidation() {
         {"<|pnc|>", 5},               {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
         {"<|verbatim|>", 10},         {"<|en|>", 11},      {"<|de|>", 12},        {"<|it|>", 13},
     };
+    dec.vocab.lang_token_ids[size_t(dictate::Language::en)] = 11;
+    dec.vocab.lang_token_ids[size_t(dictate::Language::de)] = 12;
+    dec.vocab.lang_token_ids[size_t(dictate::Language::it)] = 13;
     dec.vocab.is_special.assign(24, 0);
     for (int id : {1, 2, 3, 5, 7, 8, 9, 10, 11, 12, 13})
         dec.vocab.is_special[size_t(id)] = 1;

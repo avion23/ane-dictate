@@ -807,6 +807,11 @@ def run_cohere_pipeline(
         raise ValueError("Runtime promotion requires the T112 bucket")
     if multifunction and len(set(buckets)) < 2:
         raise ValueError("--multifunction requires at least 2 distinct --buckets (e.g. --buckets 32,112)")
+    if skip_enc_layers and not dry_run and (skip_eval_gates or eval_stream_bin is None):
+        raise ValueError(
+            "Cannot run or promote skip_enc_layers without --eval-stream quality gate "
+            "(skip_eval_gates=True or bench-only promotion is forbidden for layer-skipped candidates)"
+        )
     if not dry_run and eval_stream_bin is None and not skip_eval_gates:
         raise ValueError(
             "Promotion without --eval-stream is blocked by default "
@@ -1055,7 +1060,10 @@ def run_cohere_pipeline(
             rss.mark("ready_to_promote")
             report["rss_hwm"] = rss.summary()
             pipe_report_path = staging_bundle / "cohere_pipeline_report.json"
-            pipe_report_path.write_text(json.dumps({**report, "promoted": True}, indent=2) + "\n", encoding="utf-8")
+            from ane_weights.interp.checkpoint import sanitize_portable_paths
+
+            portable_report = sanitize_portable_paths({**report, "promoted": True})
+            pipe_report_path.write_text(json.dumps(portable_report, indent=2) + "\n", encoding="utf-8")
             record_file_in_bundle_manifest(staging_bundle, pipe_report_path)
             verify_cohere_bundle_manifest(staging_bundle, expected_precision=precision)
             bundle_sha256 = sha256_file(staging_bundle / "bundle_manifest.json")

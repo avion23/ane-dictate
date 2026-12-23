@@ -356,9 +356,13 @@ std::optional<CommitResult> commit_each(Agreement &state, const Transcript &word
     }
     auto text = emit(state, words, from, from + agreed, tail);
     const size_t first = from + agreed;
+    const size_t matched_before = matched;
+    const size_t old_pending_sz = state.pending.size();
+    const size_t new_pending = words.size() - std::min(first, words.size());
+    if (old_pending_sz > 0 && matched_before < old_pending_sz && new_pending > 0)
+        ++state.pending_revisions;
     // A repeated word that stays pending keeps its run; one that is new or follows a changed word starts at 1.
     // Reuse state.pending_runs storage in-place (agreed + k >= k prevents overwriting unread entries).
-    const size_t new_pending = words.size() - std::min(first, words.size());
     const size_t keep_runs = matched > agreed ? (matched - agreed) : 0;
     const size_t old_runs_sz = state.pending_runs.size();
     if (old_runs_sz < new_pending)
@@ -469,6 +473,7 @@ void clear_words(Agreement &state) {
     state.open_tail = false;
     state.open_tail_punct.clear();
     state.open_tail_punct_runs = 0;
+    state.pending_revisions = 0;
 }
 
 

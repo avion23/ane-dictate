@@ -3554,6 +3554,66 @@ int main() {
             es_out += commit(es, es_both, 0, 2);
             expect(es_out, "solo dinero, dinero real.", "genuine adjacent repeat: 'dinero, dinero' preserved intact");
         }
+
+        // Multilingual folding (ẞ, Arabic harakat/tatweel), abbreviations, Unicode case helpers.
+        {
+            static_assert(same_word("STRASSE", "strasse"));
+            static_assert(same_word("GRO\xE1\xBA\x9E", "gro\xC3\x9F")); // GROẞ vs groß
+            static_assert(same_word("\xD8\xB3\xD8\xA7\xD8\xAE\xD9\x86\xD9\x8B\xD8\xA7",
+                                    "\xD8\xB3\xD8\xA7\xD8\xAE\xD9\x86\xD8\xA7")); // ساخنًا vs ساخنا
+            static_assert(same_word("\xD9\x83\xD9\x80\xD8\xAA\xD9\x80\xD8\xA7\xD8\xA8",
+                                    "\xD9\x83\xD8\xAA\xD8\xA7\xD8\xA8")); // كـتـاب vs كتاب
+            static_assert(!same_word("\xD9\x83\xD8\xAA\xD8\xA7\xD8\xA8", "\xD9\x83\xD8\xAA\xD8\xA8"));
+            static_assert(!has_synthetic_boundary_period("usw.") && !has_synthetic_boundary_period("Hr.") &&
+                          !has_synthetic_boundary_period("Sra.") && !has_synthetic_boundary_period("Dott.") &&
+                          !has_synthetic_boundary_period("ecc.") && !has_synthetic_boundary_period("Mme.") &&
+                          !has_synthetic_boundary_period("\xC3\x9C.")); // Ü.
+            static_assert(has_synthetic_boundary_period("Hallo."));
+            static_assert(detail::is_unicode_lower_cp(0x00FCu) && detail::is_unicode_lower_cp(0x00EAu) &&
+                          !detail::is_unicode_lower_cp(0x00DCu) && !detail::is_unicode_lower_cp('A'));
+        }
+
+        // pending_revisions telemetry: increments on non-prefix replacement, stays 0 on monotonic extension.
+        {
+            Agreement ag;
+            (void)commit(ag, std::vector<Word>{{"alpha", 0, 1000, 0.9f}, {"beta", 1000, 2000, 0.9f}}, 2, 2);
+            expect(ag.pending_revisions, 0u, "pending_revisions: initial pending has 0 revisions");
+            (void)commit(ag, std::vector<Word>{{"alpha", 0, 1000, 0.9f}, {"gamma", 1000, 2000, 0.9f}}, 2, 2);
+            expect(ag.pending_revisions, 1u, "pending_revisions: replacing beta->gamma increments count");
+            (void)commit(ag, std::vector<Word>{{"alpha", 0, 1000, 0.9f}, {"gamma", 1000, 2000, 0.9f}, {"delta", 2000, 3000, 0.9f}}, 2, 2);
+            expect(ag.pending_revisions, 1u, "pending_revisions: monotonic extension keeps count unchanged");
+            // Commit "alpha" (agreed=1) while simultaneously revising trailing "gamma" -> "epsilon" (new_pending=1).
+            Agreement ag2;
+            (void)commit(ag2, std::vector<Word>{{"alpha", 0, 1000, 0.9f}, {"beta", 1000, 2000, 0.9f}}, 0, 2);
+            (void)commit(ag2, std::vector<Word>{{"alpha", 0, 1000, 0.9f}, {"gamma", 1000, 2000, 0.9f}}, 1, 2);
+            expect(ag2.pending_revisions, 1u,
+                   "pending_revisions: revising trailing pending word while agreed >= 1 increments count");
+        }
+
+        // Anchor-free last-resort trim fires before 22 s window_limit when anchors have missing/zero timestamps.
+        {
+            constexpr size_t dur = 21 * stream_rate;
+            std::vector<float> stall_audio(dur, 0.f);
+            for (size_t i = 0; i < dur; ++i) {
+                const float t = float(i) / float(stream_rate);
+                // Periodic 300 Hz speech-like bursts with quieter dips so quietest_point finds a valley.
+                const float env = ((i / (stream_rate / 2)) % 2 == 0) ? 0.08f : 0.005f;
+                stall_audio[i] = env * std::sin(2.f * 3.1415926f * 300.f * t);
+            }
+            LiveStream ls;
+            std::string settled;
+            size_t len = 10 * stream_rate;
+            (void)ls.plan_tick(stall_audio.data(), len, settled);
+            // Commit untimed words (end_sample == 0) so inter-word anchor cut cannot fire.
+            (void)ls.apply_words(stall_audio.data(), len, {{"one", 0, 0, 0.9f}, {"two", 0, 0, 0.9f}}, 1);
+            (void)ls.apply_words(stall_audio.data(), len, {{"one", 0, 0, 0.9f}, {"two", 0, 0, 0.9f}}, 1);
+            const size_t offset_before = ls.offset();
+            (void)ls.apply_words(stall_audio.data(), dur, {{"one", 0, 0, 0.9f}, {"two", 0, 0, 0.9f}, {"three", 0, 0, 0.9f}}, 1);
+            expect(ls.offset() > offset_before ? 1 : 0, 1,
+                   "anchor-free trim: advances offset before 22 s run_long_cut stall when timestamps are 0");
+            expect(dur - ls.offset() < window_limit ? 1 : 0, 1,
+                   "anchor-free trim: remaining window stays below 22 s window_limit");
+        }
     }
 
     if (failures)

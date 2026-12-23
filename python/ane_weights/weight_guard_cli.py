@@ -64,6 +64,7 @@ class WeightHealState(StrEnum):
     DIAGNOSED = "diagnosed"
     PLANNED = "planned"
     APPLIED = "applied"
+    DRY_RUN_DONE = "dry_run_done"
     VERIFIED_PASS = "verified_pass"
     BLOCKED_UNREPAIRABLE = "blocked_unrepairable"
     ROLLED_BACK = "rolled_back"
@@ -117,7 +118,7 @@ def weight_heal_step(
         case (WeightHealState.DIAGNOSED, WeightHealEvent.VERIFY_FAILED):
             return WeightHealState.ROLLED_BACK, WeightHealEffect.ROLLBACK_CANDIDATE
         case (WeightHealState.PLANNED, WeightHealEvent.DRY_RUN_COMPLETE):
-            return WeightHealState.VERIFIED_PASS, WeightHealEffect.COMMIT_RECEIPT
+            return WeightHealState.DRY_RUN_DONE, WeightHealEffect.NONE
         case (WeightHealState.PLANNED, WeightHealEvent.OPS_APPLIED):
             return WeightHealState.APPLIED, WeightHealEffect.VERIFY_POST_REPAIR
         case (WeightHealState.PLANNED, WeightHealEvent.VERIFY_FAILED):
@@ -131,6 +132,7 @@ def weight_heal_step(
             | WeightHealState.DIAGNOSED
             | WeightHealState.PLANNED
             | WeightHealState.APPLIED
+            | WeightHealState.DRY_RUN_DONE
             | WeightHealState.VERIFIED_PASS
             | WeightHealState.BLOCKED_UNREPAIRABLE
             | WeightHealState.ROLLED_BACK,

@@ -1915,13 +1915,9 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                             // All 14 languages active with a primary hint: gently tilt <|unklang|> toward the primary
                             // token only (zero 14-way centroid distortion, zero inactive repulsion).
                             constexpr float kAlphaAllPrimary = 0.15f;
-                            std::string tok_key;
-                            tok_key.assign("<|");
-                            tok_key.append(language_codes[size_t(active_languages.primary)]);
-                            tok_key.append("|>");
-                            const auto it = vocab.control_ids.find(tok_key);
-                            if (it != vocab.control_ids.end()) {
-                                lookup_embedding(it->second, tmp);
+                            const int primary_tid = vocab.lang_token_ids[size_t(active_languages.primary)];
+                            if (primary_tid >= 0) {
+                                lookup_embedding(primary_tid, tmp);
                                 const double r_p = l2_norm_d(tmp, d_dec);
                                 if (r_p > 0.0) {
                                     const float w_unk = static_cast<float>(double(1.f - kAlphaAllPrimary) / r_unk);
@@ -1951,18 +1947,14 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                             constexpr float kBetaInactive = 0.45f;
                             size_t matched = 0;
                             size_t inact_matched = 0;
-                            std::string tok_key;
                             for (size_t li = 0; li < language_codes.size(); ++li) {
                                 const Language lang = Language(li);
                                 if (lang == Language::detect)
                                     continue;
-                                tok_key.assign("<|");
-                                tok_key.append(language_codes[li]);
-                                tok_key.append("|>");
-                                const auto it = vocab.control_ids.find(tok_key);
-                                if (it == vocab.control_ids.end())
+                                const int lang_tid = vocab.lang_token_ids[li];
+                                if (lang_tid < 0)
                                     continue;
-                                lookup_embedding(it->second, tmp);
+                                lookup_embedding(lang_tid, tmp);
                                 const double r_l = l2_norm_d(tmp, d_dec);
                                 if (!(r_l > 0.0))
                                     continue;
@@ -2197,8 +2189,17 @@ bool CohereBackend::recover_uncovered_speech(const float *samples, size_t n, siz
 }
 
 std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n, Language language) {
+    return transcribe_words_impl(samples, n, language, /*skip_silence_check=*/false);
+}
+
+std::vector<Word> CohereBackend::transcribe_words_non_silent(const float *samples, size_t n, Language language) {
+    return transcribe_words_impl(samples, n, language, /*skip_silence_check=*/true);
+}
+
+std::vector<Word> CohereBackend::transcribe_words_impl(const float *samples, size_t n, Language language,
+                                                       bool skip_silence_check) {
     const size_t eff_n = trim_trailing_zero_pad(samples, n);
-    if (!samples || eff_n < size_t(2 * hop) || is_silent(samples, eff_n)) {
+    if (!samples || eff_n < size_t(2 * hop) || (!skip_silence_check && is_silent(samples, eff_n))) {
         draft_cache_.clear();
         return {};
     }

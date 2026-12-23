@@ -258,13 +258,17 @@ struct CohereVocab {
     int nospeech_id = -1;
     int max_length = 512;
 
+    std::array<int, language_codes.size()> lang_token_ids; // O(1) lookup for <|xx|> control token IDs (-1 if missing)
     std::unordered_map<std::string, int> control_ids;
     std::vector<uint8_t> is_special;         // [dec_vocab], 1 if special token
     std::array<int, 256> byte_fallback_ids;  // token ID of <0xNN> byte piece, or -1
     PackedStringTable raw_pieces;            // transient validation table (freed after load_cohere_vocab)
     PackedStringTable decoded_bytes;         // [dec_vocab], contiguous UTF-8 byte arena (<0xNN> -> raw byte, U+2581 -> ' ')
 
-    CohereVocab() { byte_fallback_ids.fill(-1); }
+    CohereVocab() {
+        lang_token_ids.fill(-1);
+        byte_fallback_ids.fill(-1);
+    }
 
     // Builds the deterministic 6-token CohereAsrV2Processor prompt prefix.
     std::array<int, 6> build_prompt(Language language, bool clean = true, bool punctuate = true) const;
@@ -730,6 +734,8 @@ class CohereBackend : public Transcriber {
     size_t max_chunk_samples() const override { return ane_max_chunk_samples; }
     std::string transcribe(const float *samples, size_t n, Language language) final;
     std::vector<Word> transcribe_words(const float *samples, size_t n, Language language) final;
+    std::vector<Word> transcribe_words_non_silent(const float *samples, size_t n, Language language) final;
+    std::vector<Word> transcribe_words_impl(const float *samples, size_t n, Language language, bool skip_silence_check);
 
     CohereMelFrontend mel_;
     CohereSubsampling sub_;

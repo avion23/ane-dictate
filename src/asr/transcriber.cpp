@@ -269,7 +269,9 @@ void strip_if_continuous_seam_period(Word &prev, const Word &next) noexcept {
     constexpr size_t kContinuousSeamGap = sample_rate * 4 / 10; // 400 ms
     if (!has_synthetic_boundary_period(prev.text))
         return;
-    const bool next_starts_lower = !next.text.empty() && next.text.front() >= 'a' && next.text.front() <= 'z';
+    size_t first_len = 0;
+    const uint32_t first_cp = next.text.empty() ? 0u : decode_utf8_advance(next.text, first_len);
+    const bool next_starts_lower = !next.text.empty() && detail::is_unicode_lower_cp(first_cp);
     if (next_starts_lower || next.start_sample <= prev.end_sample + kContinuousSeamGap)
         (void)strip_synthetic_boundary_period(prev.text);
 }
@@ -823,7 +825,7 @@ std::vector<Word> Transcriber::words(const float *samples, size_t n, Language la
         // wrapper allocations and skip is_piece_silent_or_bleed()'s full-window 10 ms cell_variance scan (which
         // cannot trigger studio-bleed gating on chunk 0 because running_speech_trimmed == 0.0).
         if (!is_silent(samples, n)) {
-            out = transcribe_words(samples, n, language);
+            out = transcribe_words_non_silent(samples, n, language);
             const bool has_model_ts = !out.empty() && out.front().end_sample != 0 && out.back().end_sample != 0;
             const VoicedSpan v = (has_model_ts && out.size() == 1) ? voiced_span(samples, n) : VoicedSpan{};
             finalize_piece_timestamps(out, 0, n, v);

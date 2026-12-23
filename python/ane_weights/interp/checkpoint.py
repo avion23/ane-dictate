@@ -26,6 +26,88 @@ from ane_weights.safetensors_io import (
 )
 
 _STREAM_COPY_CHUNK_BYTES: int = 4 << 20
+_USER_HOME_PREFIX = "/" + "Users" + "/"
+_LINUX_HOME_PREFIX = "/" + "home" + "/"
+_AGENT_SCRATCH_MARKER = "/" + ".gemini" + "/"
+
+
+def is_non_portable_path(value: str) -> bool:
+    """True when a string is an absolute path embedding a user home or agent scratch directory."""
+    if not value.startswith("/"):
+        return False
+    return (
+        value.startswith(_USER_HOME_PREFIX)
+        or value.startswith(_LINUX_HOME_PREFIX)
+        or _AGENT_SCRATCH_MARKER in value
+    )
+
+
+def _portable_path_str(path: Path, base: Path) -> str:
+    try:
+        rel = path.resolve().relative_to(base.resolve())
+        return rel.as_posix()
+    except ValueError:
+        return path.name
+
+
+def sanitize_portable_paths(obj: Any) -> Any:
+    """Recursively replace machine-specific home/scratch absolute paths with basenames."""
+    if isinstance(obj, Mapping):
+        return {k: sanitize_portable_paths(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [sanitize_portable_paths(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(sanitize_portable_paths(v) for v in obj)
+    if isinstance(obj, str) and is_non_portable_path(obj):
+        return Path(obj).name
+    return obj
+
+
+def validate_weight_edit_manifest(
+    manifest: Mapping[str, Any],
+    *,
+    min_heldout_ns: int = 16,
+    allow_saturated_trust_region: bool = False,
+) -> list[str]:
+    """Return blocking governance violations for a Cohere weight-edit manifest.
+
+    Note: ``nullspace_rank == -1`` is the intentional ridge-mode sentinel and is never flagged.
+    """
+    violations: list[str] = []
+
+    def _scan_paths(node: Any, prefix: str) -> None:
+        if isinstance(node, Mapping):
+            for k, v in node.items():
+                _scan_paths(v, f"{prefix}.{k}" if prefix else str(k))
+        elif isinstance(node, (list, tuple)):
+            for i, v in enumerate(node):
+                _scan_paths(v, f"{prefix}[{i}]")
+        elif isinstance(node, str) and is_non_portable_path(node):
+            violations.append(f"non_portable_path:{prefix}={node}")
+
+    _scan_paths(manifest, "")
+
+    extra = manifest.get("extra")
+    eval_info = extra.get("eval") if isinstance(extra, Mapping) else None
+    if isinstance(eval_info, Mapping):
+        ns_total = eval_info.get("heldout_ns_total")
+        if isinstance(ns_total, (int, float)) and not isinstance(ns_total, bool) and int(ns_total) < min_heldout_ns:
+            violations.append(f"heldout_ns_too_small:{int(ns_total)}<{min_heldout_ns}")
+        by_mode = eval_info.get("heldout_ns_by_mode")
+        if isinstance(by_mode, Mapping):
+            for mode_name, cnt in sorted(by_mode.items()):
+                if isinstance(cnt, (int, float)) and not isinstance(cnt, bool) and int(cnt) == 0:
+                    violations.append(f"heldout_ns_mode_empty:{mode_name}")
+
+    tensors = manifest.get("tensors")
+    if not allow_saturated_trust_region and isinstance(tensors, Mapping):
+        for tname, tinfo in sorted(tensors.items()):
+            if not isinstance(tinfo, Mapping):
+                continue
+            scale = tinfo.get("trust_region_scale")
+            if isinstance(scale, (int, float)) and not isinstance(scale, bool) and float(scale) < 1.0:
+                violations.append(f"trust_region_saturated:{tname}={float(scale):.4f}")
+    return violations
 
 
 def encode_bf16_rne(arr: np.ndarray) -> np.ndarray:
@@ -226,9 +308,9 @@ def export_edited_checkpoint(
     manifest: dict[str, Any] = {
         "schema": str(schema),
         "stage": str(stage),
-        "source_checkpoint": str(stock_path),
+        "source_checkpoint": _portable_path_str(stock_path, out_base),
         "source_sha256": source_sha256,
-        "output_checkpoint": str(out_path),
+        "output_checkpoint": _portable_path_str(out_path, out_base),
         "output_sha256": output_sha256,
         "edited_tensor_count": len(per_tensor_stats),
         "total_tensor_count": len(tensor_keys),
@@ -236,7 +318,7 @@ def export_edited_checkpoint(
         "tensors": per_tensor_stats,
     }
     if manifest_extra is not None:
-        manifest["extra"] = dict(manifest_extra)
+        manifest["extra"] = sanitize_portable_paths(dict(manifest_extra))
 
     manifest_path = out_base / "weight_edit_manifest.json"
     manifest_payload = json.dumps(manifest, indent=2, sort_keys=True) + "\n"

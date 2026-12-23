@@ -44,6 +44,7 @@ struct Agreement {
     bool open_tail = false;
     std::string open_tail_punct;      // last trailing_punct observed on committed.back() while open_tail is true
     uint32_t open_tail_punct_runs = 0; // consecutive aligned ticks agreeing on open_tail_punct
+    uint32_t pending_revisions = 0;    // non-prefix replacements of pending words (additive churn telemetry)
 };
 
 struct VoicedSpan {
@@ -86,6 +87,8 @@ constexpr uint32_t fold_case_cp(uint32_t cp) noexcept {
     }
     if (cp == 0x01A0u || cp == 0x01AFu) // Vietnamese Ơ -> ơ, Ư -> ư
         return cp + 1u;
+    if (cp == 0x1E9Eu) // German capital sharp s ẞ -> ß
+        return 0x00DFu;
     if (cp == 0x0386u) // Greek Ά -> ά
         return 0x03ACu;
     if (cp >= 0x0388u && cp <= 0x038Au) // Greek ΈΉΊ -> έήί
@@ -123,11 +126,82 @@ constexpr std::string_view stem(std::string_view word) noexcept {
     return word;
 }
 
+constexpr bool is_ignorable_arabic_mark(uint32_t cp) noexcept {
+    return cp == 0x0640u || (cp >= 0x064Bu && cp <= 0x0655u) || cp == 0x0670u;
+}
+
+constexpr bool is_unicode_upper_cp(uint32_t cp) noexcept {
+    if (cp >= 'A' && cp <= 'Z')
+        return true;
+    if ((cp >= 0x00C0u && cp <= 0x00D6u) || (cp >= 0x00D8u && cp <= 0x00DEu))
+        return true;
+    if (cp == 0x0152u || cp == 0x0178u || cp == 0x01A0u || cp == 0x01AFu || cp == 0x1E9Eu)
+        return true;
+    if (cp >= 0x0100u && cp <= 0x017Eu) {
+        if ((cp <= 0x012Eu || (cp >= 0x0132u && cp <= 0x0136u) || (cp >= 0x014Au && cp <= 0x0176u)) && (cp & 1u) == 0u)
+            return true;
+        if (((cp >= 0x0139u && cp <= 0x0147u) || (cp >= 0x0179u && cp <= 0x017Du)) && (cp & 1u) == 1u)
+            return true;
+    }
+    if (cp == 0x0386u || (cp >= 0x0388u && cp <= 0x038Au) || cp == 0x038Cu || cp == 0x038Eu || cp == 0x038Fu ||
+        (cp >= 0x0391u && cp <= 0x03A1u) || (cp >= 0x03A3u && cp <= 0x03ABu))
+        return true;
+    if ((cp >= 0x0410u && cp <= 0x042Fu) || cp == 0x0401u)
+        return true;
+    return cp >= 0x1EA0u && cp <= 0x1EF8u && (cp & 1u) == 0u;
+}
+
+constexpr bool is_unicode_lower_cp(uint32_t cp) noexcept {
+    if (cp >= 'a' && cp <= 'z')
+        return true;
+    if ((cp >= 0x00DFu && cp <= 0x00F6u) || (cp >= 0x00F8u && cp <= 0x00FFu))
+        return true;
+    if (cp == 0x0153u || cp == 0x01A1u || cp == 0x01B0u)
+        return true;
+    if (cp >= 0x0101u && cp <= 0x017Eu) {
+        if ((cp <= 0x012Fu || (cp >= 0x0133u && cp <= 0x0137u) || (cp >= 0x014Bu && cp <= 0x0177u)) && (cp & 1u) == 1u)
+            return true;
+        if (((cp >= 0x013Au && cp <= 0x0148u) || (cp >= 0x017Au && cp <= 0x017Eu)) && (cp & 1u) == 0u)
+            return true;
+    }
+    if (cp == 0x03ACu || (cp >= 0x03ADu && cp <= 0x03AFu) || (cp >= 0x03B1u && cp <= 0x03CEu))
+        return true;
+    if ((cp >= 0x0430u && cp <= 0x044Fu) || cp == 0x0451u)
+        return true;
+    return cp >= 0x1EA1u && cp <= 0x1EF9u && (cp & 1u) == 1u;
+}
+
 constexpr bool eq_utf8_ci(std::string_view x, std::string_view y) noexcept {
     size_t px = 0, py = 0;
-    while (px < x.size() && py < y.size()) {
-        const uint32_t cx = decode_utf8_advance(x, px);
-        const uint32_t cy = decode_utf8_advance(y, py);
+    while (true) {
+        uint32_t cx = 0;
+        bool has_x = false;
+        size_t next_px = px;
+        while (px < x.size()) {
+            next_px = px;
+            cx = decode_utf8_advance(x, next_px);
+            px = next_px;
+            if (!is_ignorable_arabic_mark(cx)) {
+                has_x = true;
+                break;
+            }
+        }
+        uint32_t cy = 0;
+        bool has_y = false;
+        size_t next_py = py;
+        while (py < y.size()) {
+            next_py = py;
+            cy = decode_utf8_advance(y, next_py);
+            py = next_py;
+            if (!is_ignorable_arabic_mark(cy)) {
+                has_y = true;
+                break;
+            }
+        }
+        if (has_x != has_y)
+            return false;
+        if (!has_x)
+            return true;
         if (cx == 0xFFFDu || cy == 0xFFFDu) {
             if (cx != cy || x[px - 1] != y[py - 1])
                 return false;
@@ -135,7 +209,6 @@ constexpr bool eq_utf8_ci(std::string_view x, std::string_view y) noexcept {
             return false;
         }
     }
-    return px == x.size() && py == y.size();
 }
 
 constexpr std::string_view fold_title_alias(std::string_view s) noexcept {
@@ -157,8 +230,8 @@ constexpr bool same_word(std::string_view a, std::string_view b) noexcept {
     return detail::eq_utf8_ci(detail::fold_title_alias(sa), detail::fold_title_alias(sb));
 }
 
-// True when `word` ends with a single synthetic boundary ASCII '.' (excluding '...', '?', '!', title abbreviations
-// such as "Mr."/"Mrs."/"Dr.", and single-letter initials such as "J.").
+// True when `word` ends with a single synthetic boundary ASCII '.' (excluding '...', '?', '!', common multilingual
+// abbreviations such as "Mr."/"Mrs."/"Dr."/"usw."/"Hr."/"Sra."/"Dott."/"ecc.", and single uppercase initials).
 constexpr bool has_synthetic_boundary_period(std::string_view word) noexcept {
     if (word.size() < 2 || word.back() != '.' || word[word.size() - 2] == '.')
         return false;
@@ -166,10 +239,18 @@ constexpr bool has_synthetic_boundary_period(std::string_view word) noexcept {
     const std::string_view st = detail::stem(body);
     if (st.empty())
         return false;
-    if (st.size() == 1 && st.front() >= 'A' && st.front() <= 'Z')
+    size_t first_end = 0;
+    const uint32_t first_cp = decode_utf8_advance(st, first_end);
+    if (first_end == st.size() && detail::is_unicode_upper_cp(first_cp))
         return false;
-    if (detail::eq_utf8_ci(st, "mr") || detail::eq_utf8_ci(st, "mrs") || detail::eq_utf8_ci(st, "dr"))
-        return false;
+    constexpr std::string_view kKeepPeriodAbbrs[] = {
+        "mr",  "mrs", "ms",  "dr",  "prof", "st",   "vs",   "fig", "vol", "etc",  "hr",  "fr",  "bzw",
+        "usw", "ca",  "nr",  "mme", "mlle", "sr",   "sra",  "srta","dott","sig",  "ecc", "bijv",
+    };
+    for (const std::string_view abbr : kKeepPeriodAbbrs) {
+        if (detail::eq_utf8_ci(st, abbr))
+            return false;
+    }
     return true;
 }
 
@@ -324,6 +405,7 @@ class LiveStream {
     size_t offset() const noexcept { return offset_; }
     Phase phase() const noexcept { return phase_; }
     const Agreement &agreement() const noexcept { return agreement_; }
+    uint32_t pending_revisions() const noexcept { return agreement_.pending_revisions; }
     // The transcript held words settle from, in window samples; empty until one aligns and after a long cut.
     const std::vector<Word> &last_hypothesis() const noexcept { return last_words_; }
     std::string hud_pending() const;

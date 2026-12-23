@@ -35,7 +35,8 @@ double sustained_ac_level(const float *samples, size_t n) {
         return 0.0;
     if (cells < 7)
         return ac_level(samples, n);
-    std::array<double, 128> stack_vars{};
+    constexpr size_t kMaxStackCells = 2400; // 24.0 s > window_limit (22.0 s): zero heap allocs on live ticks
+    std::array<double, kMaxStackCells> stack_vars{};
     std::vector<double> heap_vars;
     double *vars = stack_vars.data();
     if (cells > stack_vars.size()) {
@@ -984,8 +985,22 @@ void LiveStream::trim_if_needed(const float *window, size_t window_len) {
     const size_t min_cut = std::max(stream_rate, window_len - single_bucket_limit);
     if (first_start >= min_cut + pre_roll && window_len + pre_roll >= first_start + min_bucket_context) {
         const size_t cut = quietest_point(window, min_cut, first_start - pre_roll);
-        if (cut >= min_cut && window_len - cut <= single_bucket_limit)
+        if (cut >= min_cut && window_len - cut <= single_bucket_limit) {
             apply_trim_cut(cut, window_len);
+            return;
+        }
+    }
+
+    // Last-resort anchor-free trim approaching the 22 s window_limit (triggers at 21 s, strictly above 20 s
+    // overlapping-words long-cut paths): prevent hitting run_long_cut stall when anchors lack usable timestamps.
+    if (window_len + stream_rate >= window_limit && window_len > stream_rate + min_bucket_context) {
+        const size_t hi = window_len - min_bucket_context;
+        const size_t lo = std::min(std::max(stream_rate, min_cut), hi);
+        const size_t cut = quietest_point(window, lo, hi);
+        if (cut >= stream_rate && window_len - cut >= min_bucket_context) {
+            record_mid_speech_cut_guard();
+            apply_trim_cut(cut, window_len);
+        }
     }
 }
 
