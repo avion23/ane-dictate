@@ -2016,3 +2016,95 @@ def test_reconcile_deltas_checkpoint_sidecar_and_skipped_layers_preservation(tmp
             pre_existing_heads=[],
             decoder_q4_policy=DecoderQ4Policy.ALL,
         )
+
+
+def test_static_rmsnorm_als_fixed_lut_and_q8_budget_augmentation() -> None:
+    from ane_weights.cohere.healing import solve_moment_gptq_w4
+    from ane_weights.cohere.quant_pack import cohere_ane_rmsnorm, compute_w4_row_scales, compute_w4_row_scales_als
+    from ane_weights.cohere.spec import (
+        COHERE_Q8_MAX_SAFE_FP8_SCALE,
+        COHERE_STATIC_RMSNORM_SCALE,
+        COHERE_STATIC_RMSNORM_UNSCALED_LAYERS,
+        PrecisionTier,
+        augment_per_tensor_q8_protection_plan,
+        cohere_ane_rmsnorm_static_scale,
+    )
+    from ane_weights.gptq import gptq_quantize_matrix
+
+    # 1. Hybrid static RMSNorm scaling schedule and FP16/FP32 parity on normal + sink inputs.
+    cfg_2b = CohereConfig(enc_layers=48, enc_hidden=1280)
+    for l_idx in range(COHERE_STATIC_RMSNORM_UNSCALED_LAYERS):
+        assert cohere_ane_rmsnorm_static_scale(cfg_2b, l_idx) is None
+    for l_idx in (COHERE_STATIC_RMSNORM_UNSCALED_LAYERS, 24, 47, 48):
+        assert cohere_ane_rmsnorm_static_scale(cfg_2b, l_idx) == pytest.approx(COHERE_STATIC_RMSNORM_SCALE)
+
+    rng = np.random.default_rng(20261224)
+    gamma = rng.uniform(0.5, 1.5, size=(64,)).astype(np.float32)
+    x_norm = rng.normal(0.0, 2.0, size=(8, 64)).astype(np.float32)
+    x_sink = x_norm.copy()
+    x_sink[0, 3] = 14000.0
+    eps_f16 = 9.5367431640625e-07
+    for arr in (x_norm, x_sink):
+        got = cohere_ane_rmsnorm(arr, gamma, eps_f16=eps_f16, guarded=True, static_scale=COHERE_STATIC_RMSNORM_SCALE)
+        x64 = arr.astype(np.float64)
+        ref = (x64 / np.sqrt(np.mean(x64 * x64, axis=-1, keepdims=True) + eps_f16) * gamma).astype(np.float32)
+        assert np.all(np.isfinite(got))
+        rel = float(np.linalg.norm(got - ref) / np.linalg.norm(ref))
+        assert rel < 0.05
+
+    # 2. ALS row scales with return_lut=True beat naive row-RMS on heavy-outlier channels.
+    w_out = rng.normal(0.0, 0.05, size=(128, 64)).astype(np.float32)
+    w_out[:4] *= 25.0
+    h_diag = np.ones(64, dtype=np.float64)
+    h_diag[0] = 50.0
+    r_naive = compute_w4_row_scales(w_out)
+    r_als, lut_als = compute_w4_row_scales_als(w_out, h_diag, n_centroids=16, return_lut=True)
+    assert r_als.dtype == np.float16 and np.all(np.isfinite(r_als)) and np.all(r_als > 0)
+    assert lut_als.dtype == np.float16 and lut_als.shape == (1, 16)
+    assert np.all(np.diff(lut_als[0]) >= 0)
+
+    def _als_err(r_vec: np.ndarray) -> float:
+        r64 = r_vec.astype(np.float64)
+        wn = w_out.astype(np.float64) / r64[:, None]
+        qs = np.sort(np.quantile(wn.ravel(), np.linspace(0.02, 0.98, 16)).astype(np.float16).astype(np.float64))
+        mids = 0.5 * (qs[:-1] + qs[1:])
+        wq = qs[np.searchsorted(mids, wn)] * r64[:, None]
+        diff = w_out.astype(np.float64) - wq
+        return float(np.sum((diff * diff) * h_diag[None, :]))
+
+    assert _als_err(r_als) <= _als_err(r_naive)
+
+    # 3. fixed_lut keeps output entries strictly inside the provided sorted LUT (actorder=True and False).
+    w_m = rng.normal(0.0, 0.1, size=(64, 32)).astype(np.float32)
+    z = rng.normal(size=(128, 32))
+    h_mat = (z.T @ z) / 128.0 + 0.05 * np.eye(32)
+    fixed = np.sort(np.linspace(-0.25, 0.25, 16, dtype=np.float16)).reshape(1, 16)
+    q_dir = gptq_quantize_matrix(w_m, h_mat, "q4", group_size=64, n_centroids=16, fixed_lut=fixed)
+    assert set(np.unique(q_dir.astype(np.float16)).tolist()).issubset(set(fixed[0].tolist()))
+    for act in (True, False):
+        q_s, mse_s, _ = solve_moment_gptq_w4(
+            w_m, h_mat, group_rows=64, n_centroids=16, actorder=act, compute_rtn_baseline=False, fixed_lut=fixed
+        )
+        assert np.isfinite(mse_s)
+        assert set(np.unique(q_s.astype(np.float16)).tolist()).issubset(set(fixed[0].tolist()))
+
+    # 4. Budget-bounded Q8 augmentation respects max_extra_bytes and never promotes fp8 >= 150.
+    cfg_s, w_s = _make_synthetic_cohere_encoder(enc_hidden=32, enc_layers=6, enc_heads=2, enc_ffn=64, seed=99)
+    # Inject a heavy-tail pw2 in layer 0 and make layer 2 qkv fp8-unsafe (>= 150).
+    w_s["encoder.layers.0.conv.pointwise_conv2.weight"] = np.copy(w_s["encoder.layers.0.conv.pointwise_conv2.weight"])
+    w_s["encoder.layers.0.conv.pointwise_conv2.weight"][0, 0] = 50.0
+    fp8_s = {
+        **{f"{l_i}.self_attn.qkv_proj": (COHERE_Q8_MAX_SAFE_FP8_SCALE + 5.0 if l_i == 2 else 2.0) for l_i in range(6)},
+        **{f"{l_i}.conv.pointwise_conv2": 10.0 for l_i in range(6)},
+    }
+    base_plan = {"l1_pw2": (PrecisionTier.Q8_CHANNEL, "base")}
+    # One 32x32 op costs 512 + 64 = 576 bytes; one 96x32 qkv op costs 1536 + 192 = 1728 bytes.
+    aug = augment_per_tensor_q8_protection_plan(
+        cfg_s, w_s, fp8_s, base_plan, max_extra_bytes=576 + 1728 + 576
+    )
+    assert aug["l1_pw2"] == (PrecisionTier.Q8_CHANNEL, "base")
+    assert "l0_pw2" in aug and aug["l0_pw2"][0] is PrecisionTier.Q8_CHANNEL
+    assert "l2_qkv" not in aug  # fp8 >= 150 must NEVER be promoted
+    assert "l3_qkv" in aug and aug["l3_qkv"][0] is PrecisionTier.Q8_CHANNEL
+    assert "l2_pw2" in aug and aug["l2_pw2"][0] is PrecisionTier.Q8_CHANNEL
+

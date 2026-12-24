@@ -1195,6 +1195,7 @@ def gptq_quantize_matrix(
     n_centroids: int = 16,
     row_weights: np.ndarray | None = None,
     balanced_lut: bool = False,
+    fixed_lut: np.ndarray | None = None,
     sweep_cache: GptqSweepCache | None = None,
 ) -> np.ndarray:
     """Applies blocked Cholesky-H^{-1} GPTQ quantization to W [out_c, in_c], returning FP32 quantized weights.
@@ -1232,6 +1233,19 @@ def gptq_quantize_matrix(
         raise ValueError("Q4 LUTs support at most 16 centroids")
     if mode not in ("q4", "q8"):
         raise ValueError(f"unsupported GPTQ mode: {mode}")
+    fixed_lut_f64: np.ndarray | None = None
+    if fixed_lut is not None:
+        if mode != "q4":
+            raise ValueError("fixed_lut is only supported when mode='q4'")
+        fl_raw = np.asarray(fixed_lut, dtype=np.float64)
+        expected_fl_shape = (out_c // group_size, n_centroids)
+        if fl_raw.shape != expected_fl_shape or not np.all(np.isfinite(fl_raw)):
+            raise ValueError(
+                f"fixed_lut must be finite with shape {expected_fl_shape}, got {fl_raw.shape}"
+            )
+        if n_centroids > 1 and not np.all(np.diff(fl_raw, axis=1) >= 0.0):
+            raise ValueError("fixed_lut must be sorted ascending per group")
+        fixed_lut_f64 = np.ascontiguousarray(fl_raw, dtype=np.float16).astype(np.float64)
     if hessian.shape != (in_c, in_c):
         raise ValueError(f"Expected Hessian shape {(in_c, in_c)}, got {hessian.shape}")
 
@@ -1442,6 +1456,47 @@ def gptq_quantize_matrix(
                 lut_rw = base_rw
 
         w_sort = w_in.reshape(out_c, in_c) if w_in.dtype in (np.float16, np.float32) else w_orig
+        if fixed_lut_f64 is not None:
+            c_mat = fixed_lut_f64
+            q_rtn0 = quantize_groups_to_sorted_lut(w_orig, c_mat, group_size).astype(np.float16)
+            w_sort_t = np.ascontiguousarray(w_sort.T, dtype=np.float32)
+            q_pass1, _, _ = _run_q4_even_pass(w_sort_t, c_mat, u_f32, u_f32_t, need_targets=False)
+            del w_sort_t
+            eval_rw = np.ones(out_c, dtype=np.float64) if rw_1d is None else rw_1d
+            use_r_eval = chol_entry.use_r_eval
+            r_scaled = chol_entry.r_scaled
+            damp_scaled = chol_entry.damp_scaled
+            h_eval = chol_entry.h_eval
+
+            def _group_loss_fixed(q_cands: Sequence[np.ndarray]) -> list[np.ndarray]:
+                k_c = len(q_cands)
+                diff_cat = np.empty((k_c * out_c, in_c), dtype=np.float64)
+                for ci, qc_f16 in enumerate(q_cands):
+                    np.subtract(w_orig, qc_f16, out=diff_cat[ci * out_c : (ci + 1) * out_c], casting="unsafe")
+                if use_r_eval:
+                    if r_scaled is None:
+                        raise RuntimeError("use_r_eval requires non-null r_scaled")
+                    dr_cat = diff_cat @ r_scaled
+                    quad = np.einsum("ij,ij->i", dr_cat, dr_cat).reshape(k_c, out_c)
+                    if damp_scaled != 0.0:
+                        quad -= damp_scaled * np.einsum("ij,ij->i", diff_cat, diff_cat).reshape(k_c, out_c)
+                else:
+                    if h_eval is None:
+                        raise RuntimeError("non-Cholesky eval requires non-null h_eval")
+                    dh_cat = diff_cat @ h_eval
+                    quad = np.einsum("ij,ij->i", dh_cat, diff_cat).reshape(k_c, out_c)
+                weighted = (quad * eval_rw[None, :]).reshape(k_c, n_groups, group_size).sum(axis=2)
+                return [weighted[ci] for ci in range(k_c)]
+
+            loss0_f, loss1_f = _group_loss_fixed((q_rtn0, q_pass1))
+            take_p1 = loss1_f < loss0_f
+            q_fixed_f16 = np.where(
+                take_p1[:, None, None],
+                q_pass1.reshape(n_groups, group_size, in_c),
+                q_rtn0.reshape(n_groups, group_size, in_c),
+            )
+            return q_fixed_f16.astype(np.float32).reshape(orig_shape)
+
         w_key = _array_content_key(w_sort) if sweep_cache is not None else None
         lut_rw_key = _array_content_key(lut_rw) if sweep_cache is not None else None
         lut_key = (

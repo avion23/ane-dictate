@@ -1058,9 +1058,15 @@ OverlappedLoadResult load_chains_overlapped(const CohereResolvedPaths &paths, in
 #endif
         );
 #if TARGET_OS_IPHONE
-        if (need_large_snap || need_small_snap)
-            persist_stamped_e5_vault_snapshot(ios_env.os_ver, ios_env.vault_root, prechecked_large.stamp_file,
-                                              prechecked_large.stamp_fp);
+        if (need_large_snap || need_small_snap) {
+            const std::string snap_os = ios_env.os_ver;
+            const fs::path snap_vault = ios_env.vault_root;
+            const fs::path snap_stamp_file = prechecked_large.stamp_file;
+            const std::string snap_stamp_fp = prechecked_large.stamp_fp;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                persist_stamped_e5_vault_snapshot(snap_os, snap_vault, snap_stamp_file, snap_stamp_fp);
+            });
+        }
 #endif
         malloc_zone_pressure_relief(nullptr, 0);
         if (progress)
@@ -1130,9 +1136,15 @@ OverlappedLoadResult load_chains_overlapped(const CohereResolvedPaths &paths, in
             );
         }
 #if TARGET_OS_IPHONE
-        if (need_large_snap || need_small_snap)
-            persist_stamped_e5_vault_snapshot(ios_env.os_ver, ios_env.vault_root, prechecked_large.stamp_file,
-                                              prechecked_large.stamp_fp);
+        if (need_large_snap || need_small_snap) {
+            const std::string snap_os = ios_env.os_ver;
+            const fs::path snap_vault = ios_env.vault_root;
+            const fs::path snap_stamp_file = prechecked_large.stamp_file;
+            const std::string snap_stamp_fp = prechecked_large.stamp_fp;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                persist_stamped_e5_vault_snapshot(snap_os, snap_vault, snap_stamp_file, snap_stamp_fp);
+            });
+        }
 #endif
         overlap_ms = defer_head_to_last_stage ? t112_total_ms : ms_since(t_par0);
     }

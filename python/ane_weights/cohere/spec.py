@@ -551,6 +551,10 @@ def remap_fp8_scales(fp8_scales: Mapping[str, float], kept_layers: Sequence[int]
     return out
 
 
+COHERE_STATIC_RMSNORM_UNSCALED_LAYERS: int = 6
+COHERE_STATIC_RMSNORM_SCALE: float = 1.0 / 128.0
+
+
 def cohere_uses_rmsnorm_peak_guard(cfg: CohereConfig) -> bool:
     """Returns True when ANE residual-stream sink peaks require peak-guarded scale-invariant RMSNorm.
 
@@ -560,6 +564,20 @@ def cohere_uses_rmsnorm_peak_guard(cfg: CohereConfig) -> bool:
     boundary with `cohere_ane_residual_scale` and `plan_runtime_ane_stages`.
     """
     return cfg.enc_layers >= 40
+
+
+def cohere_ane_rmsnorm_static_scale(cfg: CohereConfig, layer_idx: int) -> float | None:
+    """Exact power-of-two static pre-scale for hybrid ANE RMSNorm (`None` = unguarded).
+
+    Measured across 48L x 4 norms on multilingual speech + quiet/noise/silence edges in `res_scale=2.0` gauge:
+    `L0..L5` stay <= 110.4 (`110.4^2 = 12,186 << FP16_MAX`), while `L6..L47` + `final_norm` reach `13,878.5`
+    (`2^-7 = 1/128` handles up to `|x| = 32,752` with zero mantissa rounding and 2.36x overflow margin).
+    """
+    if not cohere_uses_rmsnorm_peak_guard(cfg):
+        return None
+    if int(layer_idx) < COHERE_STATIC_RMSNORM_UNSCALED_LAYERS:
+        return None
+    return COHERE_STATIC_RMSNORM_SCALE
 
 
 def cohere_ane_residual_scale(cfg: CohereConfig) -> float:
@@ -1094,6 +1112,120 @@ def build_encoder_q4_protection_plan(
                     reasons.append("fp8=unprofiled")
             protected[op_name] = (tier, ",".join(reasons))
     return protected
+
+
+def augment_per_tensor_q8_protection_plan(
+    cfg: CohereConfig,
+    weights: Mapping[str, np.ndarray],
+    fp8_scales: Mapping[str, float] | None,
+    base_plan: Mapping[str, tuple[PrecisionTier, str]],
+    *,
+    max_extra_bytes: int = 62 * 1024 * 1024,
+    q8_max_safe_fp8: float = COHERE_Q8_MAX_SAFE_FP8_SCALE,
+    kurtosis_threshold: float = COHERE_Q8_EXCESS_KURTOSIS_THRESHOLD,
+) -> dict[str, tuple[PrecisionTier, str]]:
+    """Deterministically promotes Q8-safe W4 ops under per-tensor row-scale mode within a Jetsam byte budget.
+
+    `Q8_CHANNEL` compiles at parity with `g1_row_scale` (zero compile penalty), while spending unused Jetsam
+    headroom eliminates the highest-error `pw2` and middle-stage (`s1`) `qkv`/`pw2` ops. Never promotes an op
+    already in `base_plan` or with `fp8_scale >= q8_max_safe_fp8` (150.0).
+    """
+    if max_extra_bytes < 0:
+        raise ValueError(f"max_extra_bytes must be >= 0, got {max_extra_bytes}")
+    out = dict(base_plan)
+    if max_extra_bytes == 0:
+        return out
+    has_fp8 = bool(fp8_scales)
+    op_fp8 = resolve_encoder_op_fp8_scales(
+        cfg,
+        fp8_scales or {},
+        layer_start=0,
+        layer_end=cfg.enc_layers,
+        require_complete=False,
+        include_unprofiled=has_fp8,
+    )
+    third = cfg.enc_layers // 3
+    s1_lo = third
+    s1_hi = 2 * third
+    stage_max_extra = (16 * 1024 * 1024, 80 * 1024 * 1024, 24 * 1024 * 1024)
+    stage_used = [0, 0, 0]
+
+    def _stage_idx(l_idx: int) -> int:
+        if l_idx < s1_lo:
+            return 0
+        if l_idx < s1_hi:
+            return 1
+        return 2
+
+    def _op_keys(l_idx: int, suf: str) -> tuple[str, ...]:
+        p = f"encoder.layers.{l_idx}."
+        if suf == "pw2":
+            return (p + "conv.pointwise_conv2.weight",)
+        if suf == "qkv":
+            return (
+                p + "self_attn.linear_q.weight",
+                p + "self_attn.linear_k.weight",
+                p + "self_attn.linear_v.weight",
+            )
+        raise ValueError(f"Unsupported augmentation suffix: {suf!r}")
+
+    def _extra_bytes(w_keys: tuple[str, ...]) -> int:
+        total_elems = 0
+        total_rows = 0
+        for wk in w_keys:
+            if wk in weights:
+                arr = weights[wk]
+                total_elems += int(arr.size)
+                total_rows += int(arr.shape[0])
+        if total_elems == 0:
+            return 0
+        return total_elems // 2 + total_rows * 2
+
+    def _is_eligible(op_name: str, w_keys: tuple[str, ...]) -> bool:
+        if op_name in out:
+            return False
+        max_fp8 = op_fp8.get(op_name)
+        if max_fp8 is not None and max_fp8 >= q8_max_safe_fp8:
+            return False
+        return all(wk in weights for wk in w_keys)
+
+    candidates: list[tuple[int, float, int, str, int, int, str]] = []
+    for l_idx in range(cfg.enc_layers):
+        st = _stage_idx(l_idx)
+        pw2_op = f"l{l_idx}_pw2"
+        pw2_keys = _op_keys(l_idx, "pw2")
+        if _is_eligible(pw2_op, pw2_keys):
+            ex_b = _extra_bytes(pw2_keys)
+            if ex_b > 0:
+                max_kurt = max(_excess_kurtosis(weights[k]) for k in pw2_keys)
+                if max_kurt >= kurtosis_threshold:
+                    candidates.append((0, -max_kurt, l_idx, pw2_op, st, ex_b, "q8_pt_budget:pw2_kurt"))
+                elif st == 1:
+                    candidates.append((2, float(l_idx), l_idx, pw2_op, st, ex_b, "q8_pt_budget:s1_pw2"))
+        qkv_op = f"l{l_idx}_qkv"
+        qkv_keys = _op_keys(l_idx, "qkv")
+        if _is_eligible(qkv_op, qkv_keys):
+            ex_b = _extra_bytes(qkv_keys)
+            if ex_b > 0:
+                if st == 1:
+                    candidates.append((1, float(l_idx), l_idx, qkv_op, st, ex_b, "q8_pt_budget:s1_qkv"))
+                elif st == 2:
+                    max_kurt = max(_excess_kurtosis(weights[k]) for k in qkv_keys)
+                    max_r1 = max(top1_singular_energy_ratio(weights[k]) for k in qkv_keys)
+                    score = max_kurt + 10.0 * max_r1
+                    candidates.append((3, -score, l_idx, qkv_op, st, ex_b, "q8_pt_budget:s2_qkv_rank"))
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    used_total = 0
+    for _prio, _tie, _l_idx, op_name, st, ex_b, reason in candidates:
+        if used_total + ex_b > max_extra_bytes:
+            continue
+        if stage_used[st] + ex_b > stage_max_extra[st]:
+            continue
+        out[op_name] = (PrecisionTier.Q8_CHANNEL, reason)
+        used_total += ex_b
+        stage_used[st] += ex_b
+    return out
 
 
 def _resolve_vitality_subset_ids(

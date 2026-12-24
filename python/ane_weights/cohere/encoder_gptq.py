@@ -19,7 +19,7 @@ from ane_weights.cohere.quant_pack import (
     cohere_ane_rmsnorm,
     cohere_conv_dw_silu_gauged,
     cohere_q8_sym_codes,
-    compute_w4_row_scales,
+    compute_w4_row_scales_als,
     sigmoid_np,
     silu_np,
     simulate_q8_per_channel,
@@ -32,6 +32,7 @@ from ane_weights.cohere.spec import (
     SWIGLU_DOWN_GAUGE,
     CohereConfig,
     PrecisionTier,
+    cohere_ane_rmsnorm_static_scale,
     qk_subnormal_lift_scale,
     resolve_encoder_op_fp8_scales,
     validate_encoder_op_precision_tiers,
@@ -206,6 +207,7 @@ def _solve_w4_matrix(
     group_rows_override: int | None = None,
     force_row_weights: bool = False,
     precomputed_moments: tuple[np.ndarray, np.ndarray, float, bool] | None = None,
+    fixed_lut: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float, float, np.ndarray]:
     from ane_weights.cohere.healing import solve_moment_gptq_w4
 
@@ -255,6 +257,7 @@ def _solve_w4_matrix(
         oas_shrink=use_oas,
         row_weights=eff_rw,
         balanced_lut=ctx.balanced_lut,
+        fixed_lut=fixed_lut,
     )
     if not (np.all(np.isfinite(w_q)) and math.isfinite(mse_gptq)):
         raise ValueError(f"{op_label}: solve_moment_gptq_w4 produced non-finite output or MSE")
@@ -304,7 +307,15 @@ def _solve_op(
     force_rw = False
     if ctx.per_tensor_row_scale:
         out_c = int(w_f32.shape[0])
-        r_f16 = compute_w4_row_scales(w_f32, bias=b_f32, name=op_name)
+        h_diag_src = precomputed_moments[0] if precomputed_moments is not None else hess_acc.covariance()
+        h_diag = np.diag(h_diag_src)
+        r_f16 = compute_w4_row_scales_als(
+            w_f32,
+            h_diag,
+            bias=b_f32,
+            row_weights=(row_weights if ctx.jlens_weighting else None),
+            name=op_name,
+        )
         r64 = r_f16.astype(np.float64)
         w_solve = (w_solve_base.astype(np.float64) / r64[:, None]).astype(np.float32)
         if not np.all(np.isfinite(w_solve)):
@@ -466,7 +477,8 @@ def _run_swiglu_subblock(
     down_b_f16 = checked_f16(down_b, f"{op_down}.bias").astype(np.float32)
 
     h_all = np.concatenate(ctx.h_clips, axis=0)
-    n_in_all = cohere_ane_rmsnorm(h_all, norm_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded)
+    st_sc = cohere_ane_rmsnorm_static_scale(cfg, l_idx) if gctx.static_rmsnorm else None
+    n_in_all = cohere_ane_rmsnorm(h_all, norm_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded, static_scale=st_sc)
     n_in_clips = _slice_clips(n_in_all, ctx.clip_bounds)
     fw_clips = _frame_weights_for_clips(ctx)
     fw_all = np.concatenate(fw_clips, axis=0)
@@ -515,7 +527,7 @@ def _run_swiglu_subblock(
     cross_w_tot = 0.0
     if ctx.use_gptaq:
         ht_all = np.concatenate(ctx.h_teacher, axis=0)
-        nt_in_all = cohere_ane_rmsnorm(ht_all, norm_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded)
+        nt_in_all = cohere_ane_rmsnorm(ht_all, norm_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded, static_scale=st_sc)
         gu_t_all = checked_f16(_linear(nt_in_all, gu_w_f16, gu_b_f16), f"{op_gu}_t").astype(np.float32)
         ug_t_all = checked_f16(gu_t_all[:, cfg.enc_ffn :] * gctx.inv_swiglu_gauge, f"{op_down}_ugt").astype(np.float32)
         mid_t_all = checked_f16(silu_np(gu_t_all[:, : cfg.enc_ffn]) * ug_t_all, f"{op_down}_midt").astype(np.float32)
@@ -580,7 +592,8 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
     ao_b_f16 = checked_f16(ao_b, f"{op_ao}.bias").astype(np.float32)
 
     h_att_all = np.concatenate(ctx.h_clips, axis=0)
-    na_all = cohere_ane_rmsnorm(h_att_all, norm_att_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded)
+    st_sc = cohere_ane_rmsnorm_static_scale(cfg, l_idx) if gctx.static_rmsnorm else None
+    na_all = cohere_ane_rmsnorm(h_att_all, norm_att_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded, static_scale=st_sc)
     na_clips = _slice_clips(na_all, ctx.clip_bounds)
     fw_att_clips = _frame_weights_for_clips(ctx)
 
@@ -593,8 +606,7 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
         ctx.op_tiers[op_qkv] in (PrecisionTier.W4_LUT, PrecisionTier.W3_LUT, PrecisionTier.W2_LUT, PrecisionTier.W1_LUT)
         and ctx.jlens_weighting
         and ctx.split_qkv_fisher
-        and not ctx.per_tensor_row_scale
-        and (cfg.enc_hidden % _qkv_grp == 0)
+        and (ctx.per_tensor_row_scale or (cfg.enc_hidden % _qkv_grp == 0))
     ):
         need_hess_k = bool(ctx.wk_obc or ctx.wk_use_col_weights or ctx.compute_rtn_baseline)
         wq_list: list[np.ndarray] = []
@@ -691,14 +703,71 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
                 4 if qkv_tier is PrecisionTier.W2_LUT else (8 if qkv_tier is PrecisionTier.W3_LUT else ctx.n_centroids)
             )
         )
+        r_qkv_f16: np.ndarray | None = None
+        c_shared_f16: np.ndarray | None = None
+        r_q: np.ndarray | None = None
+        r_k: np.ndarray | None = None
+        r_v: np.ndarray | None = None
+        if ctx.per_tensor_row_scale:
+            h_dim = cfg.enc_hidden
+            rw_qkv_comb = np.concatenate(
+                [rw_q, rw_k if rw_k is not None else np.ones(h_dim, dtype=np.float64), rw_v], axis=0
+            )
+            h_diag_qkv = 0.5 * (np.diag(hess_q.covariance()) + np.diag(hess_v.covariance()))
+            r_qkv_f16, c_shared_f16 = compute_w4_row_scales_als(
+                qkv_w,
+                h_diag_qkv,
+                row_weights=(rw_qkv_comb if ctx.jlens_weighting else None),
+                n_centroids=eff_qkv_centroids,
+                name=op_qkv,
+                return_lut=True,
+            )
+            r64_qkv = r_qkv_f16.astype(np.float64)
+            r_q = r64_qkv[:h_dim]
+            r_k = r64_qkv[h_dim : 2 * h_dim]
+            r_v = r64_qkv[2 * h_dim :]
+            wq_solve = (wq_lifted.astype(np.float64) / r_q[:, None]).astype(np.float32)
+            wk_solve = (wk_lifted.astype(np.float64) / r_k[:, None]).astype(np.float32)
+            wv_solve = (wv_f32.astype(np.float64) / r_v[:, None]).astype(np.float32)
+            eff_rw_q = (rw_q * r_q * r_q) if ctx.jlens_weighting else (r_q * r_q)
+            eff_rw_k = ((rw_k * r_k * r_k) if (ctx.jlens_weighting and rw_k is not None) else (r_k * r_k))
+            eff_rw_v = (rw_v * r_v * r_v) if ctx.jlens_weighting else (r_v * r_v)
+            solve_grp_qkv = h_dim
+            force_rw_qkv = True
+        else:
+            wq_solve = wq_lifted
+            wk_solve = wk_lifted
+            wv_solve = wv_f32
+            eff_rw_q = rw_q
+            eff_rw_k = rw_k
+            eff_rw_v = rw_v
+            solve_grp_qkv = eff_qkv_group_rows
+            force_rw_qkv = False
+
         wq_q, mse_gq, mse_rq, _ = _solve_w4_matrix(
-            ctx, f"{op_qkv}.q", wq_lifted, hess_q, has_bias=False, row_weights=rw_q
+            ctx,
+            f"{op_qkv}.q",
+            wq_solve,
+            hess_q,
+            has_bias=False,
+            row_weights=eff_rw_q,
+            group_rows_override=solve_grp_qkv,
+            force_row_weights=force_rw_qkv,
+            fixed_lut=c_shared_f16,
         )
         if ctx.wk_obc:
             if hess_k is None:
                 raise RuntimeError(f"{op_qkv}.k: missing StreamingHessian for wk_obc=True")
             wk_q, mse_gk, mse_rk, _ = _solve_w4_matrix(
-                ctx, f"{op_qkv}.k", wk_lifted, hess_k, has_bias=False, row_weights=rw_k
+                ctx,
+                f"{op_qkv}.k",
+                wk_solve,
+                hess_k,
+                has_bias=False,
+                row_weights=eff_rw_k,
+                group_rows_override=solve_grp_qkv,
+                force_row_weights=force_rw_qkv,
+                fixed_lut=c_shared_f16,
             )
         else:
             from ane_weights.gptq import batched_greedy_d2_kmeans_1d_fp16, quantize_groups_to_sorted_lut
@@ -707,26 +776,30 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
             if hess_k is not None:
                 sm_k, _ = hess_k.moments()
                 sm_k = 0.5 * (sm_k + sm_k.T)
-            wk64_mat = wk_lifted.astype(np.float64)
-            n_grp_k = cfg.enc_hidden // eff_qkv_group_rows
-            if ctx.wk_use_col_weights:
-                if sm_k is None or rw_k is None:
-                    raise RuntimeError(f"{op_qkv}.k: missing sm_k/rw_k for wk_use_col_weights=True")
-                dk_diag = np.maximum(np.diag(sm_k), 0.0)
-                dk_max = float(np.max(dk_diag)) if dk_diag.size else 0.0
-                cw_k = np.maximum(dk_diag / dk_max, 1e-12) if dk_max > 0.0 else np.ones(cfg.enc_hidden)
-                rw_k_2d = rw_k.reshape(n_grp_k, eff_qkv_group_rows) if ctx.jlens_weighting else None
+            wk64_mat = wk_solve.astype(np.float64)
+            if c_shared_f16 is not None:
+                wk_q64 = quantize_groups_to_sorted_lut(wk64_mat, c_shared_f16.astype(np.float64), cfg.enc_hidden)
+                wk_q = wk_q64.astype(np.float16).astype(np.float32)
             else:
-                cw_k = np.ones(cfg.enc_hidden, dtype=np.float64)
-                rw_k_2d = None
-            c_wk = batched_greedy_d2_kmeans_1d_fp16(
-                wk64_mat.reshape(n_grp_k, eff_qkv_group_rows, cfg.enc_hidden),
-                cw_k,
-                row_weights=rw_k_2d,
-                n_centroids=eff_qkv_centroids,
-            )
-            wk_q64 = quantize_groups_to_sorted_lut(wk64_mat, c_wk, eff_qkv_group_rows)
-            wk_q = wk_q64.astype(np.float16).astype(np.float32)
+                n_grp_k = cfg.enc_hidden // eff_qkv_group_rows
+                if ctx.wk_use_col_weights:
+                    if sm_k is None or rw_k is None:
+                        raise RuntimeError(f"{op_qkv}.k: missing sm_k/rw_k for wk_use_col_weights=True")
+                    dk_diag = np.maximum(np.diag(sm_k), 0.0)
+                    dk_max = float(np.max(dk_diag)) if dk_diag.size else 0.0
+                    cw_k = np.maximum(dk_diag / dk_max, 1e-12) if dk_max > 0.0 else np.ones(cfg.enc_hidden)
+                    rw_k_2d = rw_k.reshape(n_grp_k, eff_qkv_group_rows) if ctx.jlens_weighting else None
+                else:
+                    cw_k = np.ones(cfg.enc_hidden, dtype=np.float64)
+                    rw_k_2d = None
+                c_wk = batched_greedy_d2_kmeans_1d_fp16(
+                    wk64_mat.reshape(n_grp_k, eff_qkv_group_rows, cfg.enc_hidden),
+                    cw_k,
+                    row_weights=rw_k_2d,
+                    n_centroids=eff_qkv_centroids,
+                )
+                wk_q64 = quantize_groups_to_sorted_lut(wk64_mat, c_wk, eff_qkv_group_rows)
+                wk_q = wk_q64.astype(np.float16).astype(np.float32)
             if sm_k is not None:
                 diff_gk = wk64_mat - wk_q.astype(np.float64)
                 mse_gk = float(max(0.0, np.sum((diff_gk @ sm_k) * diff_gk) / float(cfg.enc_hidden)))
@@ -735,22 +808,55 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
             if ctx.compute_rtn_baseline:
                 if sm_k is None:
                     raise RuntimeError(f"{op_qkv}.k: missing sm_k for compute_rtn_baseline=True")
-                c_rk = batched_greedy_d2_kmeans_1d_fp16(
-                    wk64_mat.reshape(n_grp_k, eff_qkv_group_rows, cfg.enc_hidden),
-                    np.ones(cfg.enc_hidden, dtype=np.float64),
-                    n_centroids=eff_qkv_centroids,
-                )
-                diff_rk = wk64_mat - quantize_groups_to_sorted_lut(wk64_mat, c_rk, eff_qkv_group_rows)
+                if c_shared_f16 is not None:
+                    diff_rk = wk64_mat - quantize_groups_to_sorted_lut(
+                        wk64_mat, c_shared_f16.astype(np.float64), cfg.enc_hidden
+                    )
+                else:
+                    n_grp_k = cfg.enc_hidden // eff_qkv_group_rows
+                    c_rk = batched_greedy_d2_kmeans_1d_fp16(
+                        wk64_mat.reshape(n_grp_k, eff_qkv_group_rows, cfg.enc_hidden),
+                        np.ones(cfg.enc_hidden, dtype=np.float64),
+                        n_centroids=eff_qkv_centroids,
+                    )
+                    diff_rk = wk64_mat - quantize_groups_to_sorted_lut(wk64_mat, c_rk, eff_qkv_group_rows)
                 mse_rk = float(max(0.0, np.sum((diff_rk @ sm_k) * diff_rk) / float(cfg.enc_hidden)))
             else:
                 mse_rk = float("nan")
-        wv_q, mse_gv, mse_rv, _ = _solve_w4_matrix(ctx, f"{op_qkv}.v", wv_f32, hess_v, has_bias=False, row_weights=rw_v)
+        wv_q, mse_gv, mse_rv, _ = _solve_w4_matrix(
+            ctx,
+            f"{op_qkv}.v",
+            wv_solve,
+            hess_v,
+            has_bias=False,
+            row_weights=eff_rw_v,
+            group_rows_override=solve_grp_qkv,
+            force_row_weights=force_rw_qkv,
+            fixed_lut=c_shared_f16,
+        )
         w_qkv_raw = np.concatenate([wq_q, wk_q, wv_q], axis=0)
         w_qkv_f16 = np.ascontiguousarray(checked_f16(w_qkv_raw, f"{op_qkv}.weight"))
-        ctx.override_linear_ops.set_packed(
-            op_qkv, w_qkv_f16, group_size=eff_qkv_group_rows, n_centroids=eff_qkv_centroids
-        )
-        w_qkv_q = w_qkv_f16.astype(np.float32)
+        if r_qkv_f16 is not None:
+            uniq_qkv = int(np.unique(np.where(w_qkv_f16 == np.float16(0.0), np.float16(0.0), w_qkv_f16)).size)
+            if uniq_qkv > eff_qkv_centroids:
+                raise ValueError(
+                    f"{op_qkv}: per-tensor split QKV produced {uniq_qkv} unique FP16 values > {eff_qkv_centroids}"
+                )
+            ctx.override_linear_ops.set_packed(
+                op_qkv,
+                w_qkv_f16,
+                group_size=3 * cfg.enc_hidden,
+                n_centroids=eff_qkv_centroids,
+                row_scale=r_qkv_f16,
+            )
+            w_qkv_q = checked_f16(
+                w_qkv_f16.astype(np.float64) * r_qkv_f16.astype(np.float64)[:, None], f"{op_qkv}.eff_weight"
+            ).astype(np.float32)
+        else:
+            ctx.override_linear_ops.set_packed(
+                op_qkv, w_qkv_f16, group_size=eff_qkv_group_rows, n_centroids=eff_qkv_centroids
+            )
+            w_qkv_q = w_qkv_f16.astype(np.float32)
         if hess_k is not None:
             mse_gptq_avg = float((mse_gq + mse_gk + mse_gv) / 3.0)
             min_kish = float(min(hess_q.kish_n_eff(), hess_k.kish_n_eff(), hess_v.kish_n_eff()))
@@ -817,7 +923,9 @@ def _run_attention_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
     cross_ao_wtot = 0.0
     if ctx.use_gptaq:
         ht_att_all = np.concatenate(ctx.h_teacher, axis=0)
-        na_t_all = cohere_ane_rmsnorm(ht_att_all, norm_att_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded)
+        na_t_all = cohere_ane_rmsnorm(
+            ht_att_all, norm_att_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded, static_scale=st_sc
+        )
         ctx_t_all = np.concatenate(
             [
                 _attn_forward_ctx(ctx, na_t_all[s:e], qkv_w_f16, q_norm_w, k_norm_w, f"l{l_idx}_t")
@@ -894,7 +1002,8 @@ def _run_conv_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
     pw2_b_f16 = checked_f16(pw2_b, f"{op_pw2}.bias").astype(np.float32)
 
     h_conv_all = np.concatenate(ctx.h_clips, axis=0)
-    nc_all = cohere_ane_rmsnorm(h_conv_all, norm_conv_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded)
+    st_sc = cohere_ane_rmsnorm_static_scale(cfg, l_idx) if gctx.static_rmsnorm else None
+    nc_all = cohere_ane_rmsnorm(h_conv_all, norm_conv_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded, static_scale=st_sc)
     nc_clips = _slice_clips(nc_all, ctx.clip_bounds)
     fw_conv_clips = _frame_weights_for_clips(ctx)
     fw_conv_all = np.concatenate(fw_conv_clips, axis=0)
@@ -947,7 +1056,9 @@ def _run_conv_subblock(ctx: _GptqLayerContext, l_idx: int) -> None:
     cross_pw2_wtot = 0.0
     if ctx.use_gptaq:
         ht_conv_all = np.concatenate(ctx.h_teacher, axis=0)
-        nc_t_all = cohere_ane_rmsnorm(ht_conv_all, norm_conv_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded)
+        nc_t_all = cohere_ane_rmsnorm(
+            ht_conv_all, norm_conv_w, eps_f16=gctx.eps_f16, guarded=gctx.guarded, static_scale=st_sc
+        )
         pw1_t_all = checked_f16(_linear(nc_t_all, pw1_w_f16, pw1_b_f16), f"l{l_idx}_t_pw1").astype(np.float32)
         del nc_t_all
         glu_t_all = checked_f16(
@@ -1037,6 +1148,7 @@ def run_sequential_cohere_gptq_w4(
     bias_correction: bool = False,
     compute_rtn_baseline: bool = True,
     use_peak_guard: bool | None = None,
+    static_rmsnorm: bool = False,
     clip_weights: Sequence[float] | None = None,
     oas_shrink: bool = True,
     jlens_weighting: bool = True,
@@ -1128,7 +1240,9 @@ def run_sequential_cohere_gptq_w4(
         validate_encoder_op_precision_tiers(op_tiers, resolved_fp8, precision="q4")
 
     max_t = max(int(hc.shape[0]) for hc in h_clips)
-    gctx = build_ane_encoder_gauge_context(cfg, max_t, use_peak_guard=use_peak_guard)
+    gctx = build_ane_encoder_gauge_context(
+        cfg, max_t, use_peak_guard=use_peak_guard, static_rmsnorm=static_rmsnorm
+    )
 
     clip_bounds: list[tuple[int, int]] = []
     cur = 0
@@ -1204,6 +1318,7 @@ def run_sequential_cohere_gptq_w4(
         "balanced_lut": bool(balanced_lut),
         "per_tensor_row_scale": bool(per_tensor_row_scale),
         "used_peak_guard": gctx.guarded,
+        "static_rmsnorm": gctx.static_rmsnorm,
         "res_scale": float(gctx.res_scale),
         "swiglu_down_gauge": float(SWIGLU_DOWN_GAUGE),
         "pw2_down_gauge": float(PW2_DOWN_GAUGE),

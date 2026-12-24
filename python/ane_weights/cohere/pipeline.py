@@ -742,6 +742,7 @@ def run_cohere_pipeline(
     decoder_q4: bool = False,
     decoder_q4_policy: DecoderQ4Policy | str | None = None,
     w4_per_tensor_row_scale: bool = False,
+    static_rmsnorm: bool = False,
     w3_ops: set[str] | None = None,
     skip_enc_layers: Sequence[int] | None = None,
     dry_run: bool = False,
@@ -946,6 +947,8 @@ def run_cohere_pipeline(
             export_kwargs["multifunction"] = True
         if w4_per_tensor_row_scale:
             export_kwargs["w4_per_tensor_row_scale"] = True
+        if static_rmsnorm:
+            export_kwargs["static_rmsnorm"] = True
         if w3_ops:
             export_kwargs["w3_ops"] = set(w3_ops)
         if skip_enc_layers:
@@ -1314,6 +1317,11 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Use per-tensor 4-bit LUT + post-conv FP16 relative row RMS scale (g1_row_scale) for faster E5 compile.",
     )
+    parser.add_argument(
+        "--static-rmsnorm",
+        action="store_true",
+        help="Hybrid static RMSNorm pre-scale (L0..L5 raw, L6..L47 + final 1/128) for faster E5 compile.",
+    )
     parser.add_argument("--eval-stream", type=Path, default=None, help="eval-stream binary for quality gate.")
     parser.add_argument(
         "--skip-eval-gates",
@@ -1454,6 +1462,7 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
         decoder_q4=bool(getattr(args, "decoder_q4", False)),
         decoder_q4_policy=getattr(args, "decoder_q4_policy", None),
         w4_per_tensor_row_scale=bool(getattr(args, "w4_per_tensor_row_scale", False)),
+        static_rmsnorm=bool(getattr(args, "static_rmsnorm", False)),
         w3_ops=w3_ops_arg,
         skip_enc_layers=skip_layers_arg or None,
         dry_run=bool(args.dry_run),

@@ -98,6 +98,7 @@ from ane_weights.cohere.spec import (
     PrecisionTier,
     RemappedWeights,
     ane_rmsnorm_exponent_gauge,
+    augment_per_tensor_q8_protection_plan,
     build_encoder_q4_protection_plan,
     classify_tensor_role,
     cohere_ane_residual_scale,
@@ -318,6 +319,7 @@ def _build_and_compress_stage(
     w2_group_size: int = 32,
     stage_w1_ops: set[str] | None = None,
     w1_group_size: int = 1,
+    static_rmsnorm: bool = False,
 ):
     fp16_model = build_stage_mil_program(
         weights,
@@ -331,6 +333,7 @@ def _build_and_compress_stage(
         override_linear_ops=override_linear_ops,
         override_biases=override_biases,
         w4_row_scales=stage_w4_row_scales,
+        static_rmsnorm=static_rmsnorm,
     )
     compressed = compress_cohere_encoder(
         fp16_model,
@@ -413,6 +416,7 @@ def export_cohere_bundle(
     decoder_q4: bool = False,
     decoder_q4_policy: DecoderQ4Policy | str | None = None,
     w4_per_tensor_row_scale: bool = False,
+    static_rmsnorm: bool = False,
     multifunction: bool = False,
     ignore_weight_edit_manifest: bool = False,
     allow_missing_fp8_scales: bool = False,
@@ -594,6 +598,10 @@ def export_cohere_bundle(
                 layer_end=cfg.enc_layers,
                 require_complete_fp8=bool(fp8_scales),
             )
+            if precision == "q4" and w4_per_tensor_row_scale:
+                q4_plan_use = augment_per_tensor_q8_protection_plan(
+                    cfg, weights_view, fp8_scales, q4_plan_use
+                )
         else:
             valid_ops = expected_encoder_linear_ops(cfg)
             unknown_plan_ops = sorted(set(q4_plan) - valid_ops)
@@ -727,6 +735,7 @@ def export_cohere_bundle(
                 "wk_obc": gptq_wk_obc,
                 "wk_use_col_weights": gptq_wk_use_col_weights,
                 "per_tensor_row_scale": w4_per_tensor_row_scale,
+                "static_rmsnorm": static_rmsnorm,
                 "w2_group_rows": w2_group_size,
                 "w1_group_rows": w1_group_size,
                 "gptaq_alpha": gptq_gptaq_alpha,
@@ -762,6 +771,10 @@ def export_cohere_bundle(
                             w4_rel_act_errors={str(k): float(v) for k, v in calib_pw2_w4_err.items()},
                             require_complete_fp8=bool(fp8_scales),
                         )
+                        if precision == "q4" and w4_per_tensor_row_scale:
+                            rechecked_plan = augment_per_tensor_q8_protection_plan(
+                                cfg, weights_view, eff_fp8, rechecked_plan
+                            )
                         for op in sorted(w1_op_set):
                             if op not in rechecked_plan:
                                 rechecked_plan[op] = (PrecisionTier.W1_LUT, f"w1_lut_gs{w1_group_size}")
@@ -850,6 +863,7 @@ def export_cohere_bundle(
             "decoder_q4_policy": policy.value,
             "multifunction": bool(multifunction),
             "w4_per_tensor_row_scale": bool(w4_per_tensor_row_scale),
+            "static_rmsnorm": bool(static_rmsnorm),
             "cpu_head_bytes": cpu_head_bytes,
             "cpu_head_reconciliation": reconcile_report,
             "ane_residual_scale": cohere_ane_residual_scale(cfg),
@@ -936,6 +950,7 @@ def export_cohere_bundle(
                             w2_group_size=w2_group_size,
                             stage_w1_ops=stage_w1_ops,
                             w1_group_size=w1_group_size,
+                            static_rmsnorm=static_rmsnorm,
                         )
                         if b_idx == 0 and precision == "q4":
                             cached_luts = extract_compressed_q4_luts(compressed)
@@ -1053,6 +1068,7 @@ def export_cohere_bundle(
                             w2_group_size=w2_group_size,
                             stage_w1_ops=stage_w1_ops,
                             w1_group_size=w1_group_size,
+                            static_rmsnorm=static_rmsnorm,
                         )
                         if precision == "q4" and s_idx not in cached_luts_by_stage:
                             cached_luts_by_stage[s_idx] = extract_compressed_q4_luts(compressed)
@@ -1144,6 +1160,11 @@ def main() -> None:
         "--w4-per-tensor-row-scale",
         action="store_true",
         help="Use per-tensor 4-bit LUT + post-conv FP16 relative row RMS scale (g1_row_scale) for faster E5 compile",
+    )
+    ap.add_argument(
+        "--static-rmsnorm",
+        action="store_true",
+        help="Hybrid static RMSNorm pre-scale (L0..L5 raw, L6..L47 + final 1/128) for faster E5 compile",
     )
     ap.add_argument(
         "--gptq-w4",
@@ -1375,6 +1396,7 @@ def main() -> None:
         decoder_q4=args.decoder_q4,
         decoder_q4_policy=args.decoder_q4_policy,
         w4_per_tensor_row_scale=args.w4_per_tensor_row_scale,
+        static_rmsnorm=args.static_rmsnorm,
         w3_ops=w3_ops_arg,
         w2_ops=w2_ops_arg,
         w2_policy=args.w2_policy,

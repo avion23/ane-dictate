@@ -38,6 +38,7 @@ from ane_weights.cohere.spec import (
     PrecisionTier,
     ane_rmsnorm_exponent_gauge,
     cohere_ane_residual_scale,
+    cohere_ane_rmsnorm_static_scale,
     cohere_uses_rmsnorm_peak_guard,
     cpu_head_schema_for_policy,
     decoder_q4_policy_for_schema,
@@ -722,6 +723,12 @@ def audit_cohere_mlmodelc_stage(
                 return float(arr[0])
             raise ValueError(f"{mlmodelc_dir.name}: {what} has unparseable scalar const")
 
+        uses_static_rmsnorm = any(
+            nm.endswith("_scaled") and op_info[0] == "mul"
+            for nm, op_info in ops_by_name.items()
+            if (nm.startswith("l") and "_" in nm) or nm == "enc_final_norm_scaled"
+        )
+
         def check_rmsnorm(prefix: str) -> None:
             nonlocal peak_guarded_rms_norms, total_rms_norms
             total_rms_norms += 1
@@ -733,18 +740,33 @@ def audit_cohere_mlmodelc_stage(
                     raise ValueError(f"{mlmodelc_dir.name}: missing RMSNorm op {req}")
             scaled_name = f"{prefix}_scaled"
             guard_name = f"{prefix}_guard"
-            has_guard = (
+            has_dyn_guard = (
                 guard_name in ops_by_name
                 and ops_by_name[guard_name][0] == "maximum"
                 and scaled_name in ops_by_name
                 and ops_by_name[scaled_name][0] == "real_div"
             )
-            if has_guard:
+            has_static_scale = False
+            if scaled_name in ops_by_name and ops_by_name[scaled_name][0] == "mul":
+                sc_args = mil_arg_vars(ops_by_name[scaled_name][2])
+                sc_val = check_scalar_const(sc_args.get("y"), f"{scaled_name} static scale")
+                if math.isfinite(sc_val) and 0.0 < sc_val <= (1.0 / 128.0):
+                    has_static_scale = True
+            layer_idx_for_norm = cfg.enc_layers
+            if prefix.startswith("l") and "_" in prefix:
+                try:
+                    layer_idx_for_norm = int(prefix[1 : prefix.index("_")])
+                except ValueError:
+                    layer_idx_for_norm = cfg.enc_layers
+            needs_guard = expect_peak_guard and (
+                not uses_static_rmsnorm or cohere_ane_rmsnorm_static_scale(cfg, layer_idx_for_norm) is not None
+            )
+            if has_dyn_guard or has_static_scale:
                 x2_args = mil_arg_vars(ops_by_name[x2_name][2])
                 if x2_args.get("x") != ops_by_name[scaled_name][1]:
                     raise ValueError(f"{mlmodelc_dir.name}: {x2_name} does not consume {scaled_name}")
                 peak_guarded_rms_norms += 1
-            elif expect_peak_guard:
+            elif needs_guard:
                 raise ValueError(
                     f"{mlmodelc_dir.name}: {cfg.enc_layers}L RMSNorm {prefix} "
                     f"missing peak-guard ({guard_name}/{scaled_name})"

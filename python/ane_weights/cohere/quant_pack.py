@@ -217,6 +217,119 @@ def compute_w4_row_scales(
     return np.ascontiguousarray(r_f16, dtype=np.float16)
 
 
+def compute_w4_row_scales_als(
+    w_mat: np.ndarray,
+    col_weights: np.ndarray,
+    *,
+    bias: np.ndarray | None = None,
+    row_weights: np.ndarray | None = None,
+    n_centroids: int = 16,
+    n_iters: int = 3,
+    n_lloyd: int = 8,
+    name: str = "w4",
+    return_lut: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Alternating least-squares FP16 relative output-row scales for per-tensor W4 LUT (`g1_row_scale`).
+
+    Optimizes `(r_out, K-entry FP16 LUT)` jointly under `col_weights` (Hessian diagonal `H_diag`) so outlier
+    rows/channels cannot collapse the global 1D LUT (measured 9x–29x lower real activation output error than
+    fixed `row_rms / median` on `L04_ff2_down`, `L24_pw1`, `L44_ff1_down`). Keeps median(r) == 1.0 gauge and
+    validates finite positive FP16 scales plus finite `w / r` and `bias / r`.
+    """
+    w64 = np.asarray(w_mat, dtype=np.float64)
+    if w64.ndim < 2 or w64.shape[0] == 0 or w64.size == 0:
+        raise ValueError(f"{name}: expected non-empty >=2D weight matrix, got shape {w64.shape}")
+    w2d = w64.reshape(w64.shape[0], -1)
+    if not np.all(np.isfinite(w2d)):
+        raise ValueError(f"{name}: weight matrix contains non-finite values")
+    if n_centroids < 2 or n_centroids > 16:
+        raise ValueError(f"{name}: n_centroids must be in [2, 16], got {n_centroids}")
+    out_c, in_c = w2d.shape
+    cw = np.maximum(np.asarray(col_weights, dtype=np.float64).reshape(-1), 1e-12)
+    if cw.shape != (in_c,) or not np.all(np.isfinite(cw)):
+        raise ValueError(f"{name}: invalid col_weights shape={cw.shape} for in_c={in_c}")
+    if row_weights is not None:
+        rw_base = np.maximum(np.asarray(row_weights, dtype=np.float64).reshape(-1), 0.0)
+        if rw_base.shape != (out_c,) or not np.all(np.isfinite(rw_base)):
+            raise ValueError(f"{name}: invalid row_weights shape={rw_base.shape} for out_c={out_c}")
+    else:
+        rw_base = np.ones((out_c,), dtype=np.float64)
+
+    r_init = compute_w4_row_scales(w2d, bias=bias, name=name).astype(np.float64)
+    row_rms = np.sqrt(np.mean(w2d * w2d, axis=1))
+    pos = row_rms > 0.0
+    r = r_init.copy()
+    qs = np.linspace(0.02, 0.98, n_centroids)
+    max_samples = 131072
+    total_elems = out_c * in_c
+    step = max(1, total_elems // max_samples)
+    cw_floor = cw[None, :]
+    last_lut_f16 = np.zeros((1, n_centroids), dtype=np.float16)
+
+    for _ in range(max(1, int(n_iters))):
+        r_f16 = np.clip(r, 1e-4, 1e4).astype(np.float16)
+        r_cur = np.where(r_f16 > np.float16(0.0), r_f16.astype(np.float64), r_init)
+        wn = (w2d / r_cur[:, None]).astype(np.float32)
+        wt = ((r_cur * r_cur) * rw_base)[:, None] * cw_floor
+        ws = wn.ravel()[::step][:max_samples]
+        wts = wt.ravel()[::step][:max_samples]
+        c = np.sort(np.quantile(ws, qs).astype(np.float32))
+        for _ll in range(max(1, int(n_lloyd))):
+            mids = 0.5 * (c[:-1] + c[1:])
+            idx = np.searchsorted(mids, ws)
+            cnt = np.bincount(idx, weights=wts, minlength=n_centroids)
+            sm = np.bincount(idx, weights=ws * wts, minlength=n_centroids)
+            upd = np.where(cnt > 0.0, sm / np.maximum(cnt, 1e-30), c)
+            c = np.sort(upd.astype(np.float16).astype(np.float32))
+        lut_f16_iter = np.sort(c.astype(np.float16))
+        last_lut_f16 = lut_f16_iter.reshape(1, n_centroids)
+        lut_f32 = lut_f16_iter.astype(np.float32)
+        mids = 0.5 * (lut_f32[:-1] + lut_f32[1:])
+        q = lut_f32[np.searchsorted(mids, wn)].astype(np.float64)
+        num = np.sum(w2d * q * cw_floor, axis=1)
+        den = np.sum(q * q * cw_floor, axis=1)
+        r_next = np.where((den > 1e-18) & (num > 0.0), num / den, r_cur)
+        med = float(np.median(r_next[pos])) if np.any(pos) else 1.0
+        if not (math.isfinite(med) and med > 0.0):
+            break
+        r = np.clip(r_next / med, 1e-4, 1e4)
+
+    r_final = checked_f16(r, f"{name}.row_scale_als")
+    fallback_used = False
+    if np.any(pos & (r_final <= np.float16(0.0))):
+        r_final = compute_w4_row_scales(w2d, bias=bias, name=name)
+        fallback_used = True
+    else:
+        r_f64 = r_final.astype(np.float64)
+        try:
+            checked_f16(w2d / r_f64[:, None], f"{name}.w_div_row_scale_als")
+            if bias is not None:
+                b64 = np.asarray(bias, dtype=np.float64).reshape(-1)
+                checked_f16(b64 / r_f64, f"{name}.b_div_row_scale_als")
+        except ValueError:
+            r_final = compute_w4_row_scales(w2d, bias=bias, name=name)
+            fallback_used = True
+    r_out = np.ascontiguousarray(r_final, dtype=np.float16)
+    if not return_lut:
+        return r_out
+    if fallback_used:
+        r_fb64 = r_out.astype(np.float64)
+        wn_fb = (w2d / r_fb64[:, None]).astype(np.float32)
+        wt_fb = ((r_fb64 * r_fb64) * rw_base)[:, None] * cw_floor
+        ws_fb = wn_fb.ravel()[::step][:max_samples]
+        wts_fb = wt_fb.ravel()[::step][:max_samples]
+        c_fb = np.sort(np.quantile(ws_fb, qs).astype(np.float32))
+        for _ll in range(max(1, int(n_lloyd))):
+            mids_fb = 0.5 * (c_fb[:-1] + c_fb[1:])
+            idx_fb = np.searchsorted(mids_fb, ws_fb)
+            cnt_fb = np.bincount(idx_fb, weights=wts_fb, minlength=n_centroids)
+            sm_fb = np.bincount(idx_fb, weights=ws_fb * wts_fb, minlength=n_centroids)
+            upd_fb = np.where(cnt_fb > 0.0, sm_fb / np.maximum(cnt_fb, 1e-30), c_fb)
+            c_fb = np.sort(upd_fb.astype(np.float16).astype(np.float32))
+        last_lut_f16 = np.sort(c_fb.astype(np.float16)).reshape(1, n_centroids)
+    return r_out, np.ascontiguousarray(last_lut_f16, dtype=np.float16)
+
+
 class PackedQ4Weights(Mapping[str, np.ndarray]):
     """Compact uint4+FP16-LUT Mapping[str, np.ndarray] (~4x smaller than retaining dense FP16 across 48L).
 
@@ -576,6 +689,7 @@ class AneEncoderGaugeContext:
     lifted_eps: float
     eps_f16: float
     guarded: bool
+    static_rmsnorm: bool
     inv_swiglu_gauge: np.float32
     inv_pw2_gauge: np.float32
     ff_res_scale: float
@@ -604,11 +718,16 @@ def build_ane_encoder_gauge_context(
     max_t: int,
     *,
     use_peak_guard: bool | None = None,
+    static_rmsnorm: bool = False,
 ) -> AneEncoderGaugeContext:
     """Constructs the shared ANE gauge and RoPE context matching exported encoder MIL ops."""
     res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
     eps_f16 = float(np.float16(max(lifted_eps, 9.536743e-7)))
-    guarded = cohere_uses_rmsnorm_peak_guard(cfg) if use_peak_guard is None else bool(use_peak_guard)
+    guarded = (
+        False
+        if static_rmsnorm
+        else (cohere_uses_rmsnorm_peak_guard(cfg) if use_peak_guard is None else bool(use_peak_guard))
+    )
     ff_res_scale = float(cfg.ffn_residual_scale) * float(res_scale)
     att_res_scale = float(res_scale)
     conv_res_scale = float(res_scale)
@@ -618,6 +737,7 @@ def build_ane_encoder_gauge_context(
         lifted_eps=lifted_eps,
         eps_f16=eps_f16,
         guarded=guarded,
+        static_rmsnorm=bool(static_rmsnorm),
         inv_swiglu_gauge=np.float32(1.0 / SWIGLU_DOWN_GAUGE),
         inv_pw2_gauge=np.float32(1.0 / PW2_DOWN_GAUGE),
         ff_res_scale=ff_res_scale,
@@ -1007,12 +1127,21 @@ def checked_f16(values: np.ndarray, name: str) -> np.ndarray:
     return narrowed
 
 
-def cohere_ane_rmsnorm(x: np.ndarray, gamma: np.ndarray, *, eps_f16: float, guarded: bool) -> np.ndarray:
-    """Matches `mil_rmsnorm` in `build_stage_mil_program` (exact peak-guard + lifted FP16 eps parity)."""
+def cohere_ane_rmsnorm(
+    x: np.ndarray,
+    gamma: np.ndarray,
+    *,
+    eps_f16: float,
+    guarded: bool,
+    static_scale: float | None = None,
+) -> np.ndarray:
+    """Matches `mil_rmsnorm` in `build_stage_mil_program` (peak-guard OR static 2^-k pre-scale + lifted FP16 eps)."""
     x64 = np.asarray(x, dtype=np.float64)
     if not np.all(np.isfinite(x64)):
         raise ValueError("cohere_ane_rmsnorm received non-finite activations")
-    if guarded:
+    if static_scale is not None:
+        xs = x64 * float(static_scale)
+    elif guarded:
         peak = np.max(np.abs(x64), axis=-1, keepdims=True)
         guard = np.maximum(peak * 0.25, 1.0)
         xs = x64 / guard

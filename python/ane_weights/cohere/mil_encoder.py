@@ -25,6 +25,7 @@ from ane_weights.cohere.spec import (
     CohereConfig,
     ane_rmsnorm_exponent_gauge,
     cohere_ane_residual_scale,
+    cohere_ane_rmsnorm_static_scale,
     cohere_uses_rmsnorm_peak_guard,
     qk_subnormal_lift_scale,
 )
@@ -84,6 +85,7 @@ def build_stage_mil_program(
     w4_row_scales: Mapping[str, np.ndarray] | None = None,
     fold_qnorm_scale: bool = False,
     use_rcp_guard: bool = False,
+    static_rmsnorm: bool = False,
     use_split: bool = True,
     use_sdpa: bool = False,
 ) -> object:
@@ -192,8 +194,20 @@ def build_stage_mil_program(
             raise ValueError(f"{op_name}: FP16 bias overflowed to non-finite")
         return b_f16
 
-    def mil_rmsnorm(x, gamma_1d: np.ndarray, prefix: str, *, guarded: bool = use_peak_guard):
-        if guarded:
+    def mil_rmsnorm(
+        x,
+        gamma_1d: np.ndarray,
+        prefix: str,
+        *,
+        guarded: bool = use_peak_guard,
+        static_scale: float | None = None,
+    ):
+        if static_scale is not None:
+            # Hybrid power-of-two static pre-scale (e.g. 2^-7 = 1/128 on sink layers L6..L47 + final_norm):
+            # replaces 5 dynamic guard ops with 1 exact FP16 mul, 2.36x headroom above measured 13,878 peak,
+            # and 2x lower L2 error vs exact FP32 than dynamic peak-guard.
+            xs = mb.mul(x=x, y=np.float16(static_scale), name=f"{prefix}_scaled")
+        elif guarded and not static_rmsnorm:
             # Peak-guarded scale-invariant RMSNorm: identity when peak <= 4.0, prevents x^2 > FP16_MAX (65,504)
             # on massive activation-sink frames (2.0B L5..L47 sink channels).
             peak = mb.reduce_max(x=mb.abs(x=x, name=f"{prefix}_abs"), axes=[1], keep_dims=True, name=f"{prefix}_peak")
@@ -238,7 +252,8 @@ def build_stage_mil_program(
 
     def build_swiglu_block(h, l_idx: int, ff_tag: str, norm_tag: str, norm_key: str, ff_key: str, out_name: str):
         p = f"encoder.layers.{l_idx}."
-        normed = mil_rmsnorm(h, weights[p + norm_key], f"l{l_idx}_{norm_tag}")
+        st_sc = cohere_ane_rmsnorm_static_scale(cfg, l_idx) if static_rmsnorm else None
+        normed = mil_rmsnorm(h, weights[p + norm_key], f"l{l_idx}_{norm_tag}", static_scale=st_sc)
         gu_w = resolve_weight_4d(
             f"l{l_idx}_{ff_tag}_gu",
             np.concatenate(
@@ -284,7 +299,8 @@ def build_stage_mil_program(
             )
 
             # 2. QK-RMSNorm + 1D RoPE Multi-Head Self-Attention (fused QKV conv1x1 + exact <=16x Q/K subnormal lift)
-            na = mil_rmsnorm(h, weights[p + "norm_self_att.weight"], f"l{l_idx}_na")
+            st_sc = cohere_ane_rmsnorm_static_scale(cfg, l_idx) if static_rmsnorm else None
+            na = mil_rmsnorm(h, weights[p + "norm_self_att.weight"], f"l{l_idx}_na", static_scale=st_sc)
             w_q = weights[p + "self_attn.linear_q.weight"]
             w_k = weights[p + "self_attn.linear_k.weight"]
             qk_lift = qk_subnormal_lift_scale(w_q, w_k)
@@ -363,7 +379,7 @@ def build_stage_mil_program(
             h = mb.add(x=h, y=ao, name=f"l{l_idx}_res2")
 
             # 3. Conformer GLU + BN-Folded Depthwise Conv
-            nc = mil_rmsnorm(h, weights[p + "norm_conv.weight"], f"l{l_idx}_nc")
+            nc = mil_rmsnorm(h, weights[p + "norm_conv.weight"], f"l{l_idx}_nc", static_scale=st_sc)
             pw1 = mb.conv(
                 x=nc,
                 weight=resolve_weight_4d(f"l{l_idx}_pw1", weights[p + "conv.pointwise_conv1.weight"]),
@@ -415,7 +431,10 @@ def build_stage_mil_program(
             taps[l_idx + 1] = h
 
         if include_final_norm:
-            h = mil_rmsnorm(h, weights["encoder.final_norm.weight"], "enc_final_norm")
+            final_st_sc = cohere_ane_rmsnorm_static_scale(cfg, cfg.enc_layers) if static_rmsnorm else None
+            h = mil_rmsnorm(
+                h, weights["encoder.final_norm.weight"], "enc_final_norm", static_scale=final_st_sc
+            )
             h = mb.mul(x=h, y=valid_mask, name="enc_final_masked")
         if cfg.ctc_layer in taps and not include_final_norm and not single_output:
             return mb.identity(x=taps[cfg.ctc_layer], name="h_ctc"), mb.identity(x=h, name="h_wb")

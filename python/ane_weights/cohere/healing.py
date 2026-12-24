@@ -202,6 +202,7 @@ def solve_moment_gptq_w4(
     covariance_is_psd: bool = False,
     row_weights: np.ndarray | None = None,
     balanced_lut: bool = False,
+    fixed_lut: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float, float]:
     """Moment-native Cholesky Sigma_X-GPTQ 4-bit LUT solver minimizing tr((W - W_hat) M (W - W_hat)^T) / out_c.
 
@@ -298,6 +299,7 @@ def solve_moment_gptq_w4(
             n_centroids=n_centroids,
             row_weights=row_weights,
             balanced_lut=balanced_lut,
+            fixed_lut=fixed_lut,
         )
         del h_p, w_p
         w_gptq = np.ascontiguousarray(w_gptq_p[:, inv_perm], dtype=np.float32)
@@ -322,6 +324,7 @@ def solve_moment_gptq_w4(
             n_centroids=n_centroids,
             row_weights=row_weights,
             balanced_lut=balanced_lut,
+            fixed_lut=fixed_lut,
         )
         del hess
 

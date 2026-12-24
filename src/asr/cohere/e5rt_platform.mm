@@ -266,9 +266,16 @@ void sanitize_and_restore_e5_cache(bool reset_if_incomplete, const std::string &
                                    size_t min_coherent_entries) {
     const fs::path cache_root = e5_bundle_cache_root_dir();
     const fs::path os_dir = cache_root.empty() ? fs::path{} : (cache_root / os_ver);
-    reap_dead_compiler_tmp_bundles(cache_root, os_dir);
-    e5rt::restore_e5_cache_from_vault(os_dir, vault_root, os_ver, min_coherent_entries, reset_if_incomplete);
-    e5rt::sanitize_e5_bundle_cache(os_dir, reset_if_incomplete, reset_if_incomplete ? min_coherent_entries : 0);
+    std::error_code ec;
+    const bool has_os_dir = !os_dir.empty() && fs::is_directory(os_dir, ec);
+    const bool has_vault = !vault_root.empty() && fs::is_directory(vault_root, ec);
+    if (!has_os_dir && !has_vault)
+        return;
+    reap_dead_compiler_tmp_bundles(cache_root, has_os_dir ? os_dir : fs::path{});
+    if (has_vault)
+        e5rt::restore_e5_cache_from_vault(os_dir, vault_root, os_ver, min_coherent_entries, reset_if_incomplete);
+    if (has_os_dir || (!os_dir.empty() && fs::is_directory(os_dir, ec)))
+        e5rt::sanitize_e5_bundle_cache(os_dir, reset_if_incomplete, reset_if_incomplete ? min_coherent_entries : 0);
 }
 
 void snapshot_e5_cache_to_vault(const std::string &os_ver, const fs::path &vault_root) {
