@@ -28,6 +28,7 @@ from ane_weights.cohere.hf_bundle import (
     load_strict_json_object,
 )
 from ane_weights.cohere.spec import (
+    COHERE_DECODER_W1A5_SITES,
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
     COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS,
     PW2_DOWN_GAUGE,
@@ -333,8 +334,19 @@ def audit_cohere_cpu_head_v2(
         **{f"{site}.{key}": (cfg.dec_head_dim,) for site in ("self", "cross") for key in ("qn", "kn")},
     }
     for site, (rows, cols) in layer_dims.items():
-        use_q4_site = dec_policy is DecoderQ4Policy.ALL or (
-            dec_policy is DecoderQ4Policy.KEEP_FFN_DOWN_I8 and site != "ffn.down"
+        if dec_policy is DecoderQ4Policy.HYBRID_W1A5 and site in COHERE_DECODER_W1A5_SITES:
+            decoder_shapes[f"{site}.w1"] = ((rows + 31) // 32, (cols // 64) * 256)
+            decoder_shapes[f"{site}.s1"] = (rows, cols // 64)
+            decoder_shapes[f"{site}.b1"] = (rows, cols // 64)
+            decoder_shapes[f"{site}.g1"] = (cols,)
+            # Boundary layers (dec.0, dec.N-1 when N>=3) remain Q4_b64 under HYBRID_W1A5.
+            decoder_shapes[f"{site}.q4"] = (rows, cols // 2)
+            decoder_shapes[f"{site}.s4"] = (rows, cols // 64)
+            continue
+        use_q4_site = (
+            dec_policy is DecoderQ4Policy.ALL
+            or dec_policy is DecoderQ4Policy.HYBRID_W1A5
+            or (dec_policy is DecoderQ4Policy.KEEP_FFN_DOWN_I8 and site != "ffn.down")
         )
         if use_q4_site:
             decoder_shapes[f"{site}.q4"] = (rows, cols // 2)
@@ -343,6 +355,7 @@ def audit_cohere_cpu_head_v2(
             decoder_shapes[f"{site}.q"] = (rows, cols)
     matrix8_bases: set[str] = set()
     matrix4_bases: set[str] = set()
+    matrix1_bases: set[str] = set()
     for key in sorted(actual_keys):
         info = header[key]
         dtype = str(info["dtype"])
@@ -350,7 +363,19 @@ def audit_cohere_cpu_head_v2(
         expected_shape = decoder_shapes.get(key.split(".", 2)[-1]) if key.startswith("dec.") else None
         if expected_shape is not None and shape != expected_shape:
             raise ValueError(f"{head_path}: {key} shape {shape} != expected {expected_shape}")
-        if key.endswith(".q4"):
+        if key.endswith(".w1"):
+            if dtype != "U8" or len(shape) != 2 or shape[1] % 256 != 0:
+                raise ValueError(
+                    f"{head_path}: Matrix1 {key} must be 2D U8 with packed (C/64)*256, got {dtype} {shape}"
+                )
+            matrix1_bases.add(key[:-3])
+        elif key.endswith((".s1", ".b1")):
+            if dtype != "F16" or len(shape) != 2:
+                raise ValueError(f"{head_path}: Matrix1 {key} must be 2D F16, got {dtype} {shape}")
+        elif key.endswith(".g1"):
+            if dtype != "F16" or len(shape) != 1 or shape[0] % 64 != 0:
+                raise ValueError(f"{head_path}: Matrix1 {key} must be 1D F16 C%64==0, got {dtype} {shape}")
+        elif key.endswith(".q4"):
             if dtype != "U8" or len(shape) != 2 or shape[1] % 32 != 0:
                 raise ValueError(
                     f"{head_path}: Matrix4 {key} must be 2D U8 with packed C/2 % 32 == 0, got {dtype} {shape}"
@@ -391,6 +416,17 @@ def audit_cohere_cpu_head_v2(
         s4_shape = tuple(int(d) for d in header[base + ".s4"]["shape"])
         if s4_shape != (q4_shape[0], q4_shape[1] // 32):
             raise ValueError(f"{head_path}: Matrix4 shape mismatch {base}.q4={q4_shape} vs .s4={s4_shape}")
+    for base in sorted(matrix1_bases):
+        w1_shape = tuple(int(d) for d in header[base + ".w1"]["shape"])
+        s1_shape = tuple(int(d) for d in header[base + ".s1"]["shape"])
+        b1_shape = tuple(int(d) for d in header[base + ".b1"]["shape"])
+        g1_shape = tuple(int(d) for d in header[base + ".g1"]["shape"])
+        if (
+            b1_shape != s1_shape
+            or g1_shape != (s1_shape[1] * 64,)
+            or w1_shape != ((s1_shape[0] + 31) // 32, s1_shape[1] * 256)
+        ):
+            raise ValueError(f"{head_path}: Matrix1 shape mismatch on {base}")
 
     lm_q_shape = tuple(int(d) for d in header["dec.lm_head.q"]["shape"])
     if lm_q_shape != (cfg.dec_vocab, cfg.dec_hidden):
@@ -425,7 +461,11 @@ def audit_cohere_cpu_head_v2(
             elif dtype == "F16":
                 arr = np.frombuffer(mm, dtype="<f2", count=(e - s) // 2, offset=data_offset + s)
                 ok = bool(np.all(np.isfinite(arr)))
-                nonzero = True if (key.endswith(".b") or key.endswith(".s4")) else bool(np.any(arr != 0.0))
+                nonzero = (
+                    True
+                    if key.endswith((".b", ".s4", ".s1", ".b1"))
+                    else bool(np.any(arr != 0.0))
+                )
                 del arr
                 if not ok:
                     raise ValueError(f"{head_path}: non-finite F16 values in {key}")
@@ -505,6 +545,27 @@ def audit_cohere_cpu_head_v2(
                 if err_msg4 is not None:
                     raise ValueError(err_msg4)
 
+            for base in sorted(matrix1_bases):
+                w1_info = header[base + ".w1"]
+                s1_info = header[base + ".s1"]
+                g1_info = header[base + ".g1"]
+                ws, we = int(w1_info["data_offsets"][0]), int(w1_info["data_offsets"][1])
+                ss, se = int(s1_info["data_offsets"][0]), int(s1_info["data_offsets"][1])
+                gs, ge = int(g1_info["data_offsets"][0]), int(g1_info["data_offsets"][1])
+                mw1 = np.frombuffer(mm, dtype=np.uint8, count=(we - ws), offset=data_offset + ws)
+                ms1 = np.frombuffer(mm, dtype="<f2", count=(se - ss) // 2, offset=data_offset + ss)
+                mg1 = np.frombuffer(mm, dtype="<f2", count=(ge - gs) // 2, offset=data_offset + gs)
+                err_msg1: str | None = None
+                if np.any(ms1 < 0.0) or np.any(mg1 < 0.0):
+                    err_msg1 = f"{head_path}: Matrix1 {base} contains negative .s1/.g1 scale"
+                elif not bool(np.any(ms1 > 0.0)) or not bool(np.any(mg1 > 0.0)):
+                    err_msg1 = f"{head_path}: dead all-zero Matrix1 projection {base}"
+                elif mw1.size >= 32 and (bool(np.all(mw1 == 0)) or bool(np.all(mw1 == 0xFF))):
+                    err_msg1 = f"{head_path}: collapsed constant-sign Matrix1 projection {base}"
+                del mw1, ms1, mg1
+                if err_msg1 is not None:
+                    raise ValueError(err_msg1)
+
             if np.any(special_ids >= cfg.dec_vocab):
                 raise ValueError(f"{head_path}: dec.embed_special.ids contains out-of-range id >= {cfg.dec_vocab}")
             if np.any(special_ids[1:] <= special_ids[:-1]):
@@ -550,6 +611,7 @@ def audit_cohere_cpu_head_v2(
         "tensor_count": len(actual_keys),
         "matrix8_count": len(matrix8_bases),
         "matrix4_count": len(matrix4_bases),
+        "matrix1_count": len(matrix1_bases),
         "special_override_count": special_override_count,
         "max_special_override_q_err": round(max_override_err, 6),
         "vitality": vitality,
@@ -759,7 +821,13 @@ def audit_cohere_mlmodelc_stage(
                     if not bool(np.any(lut_arr != 0.0)):
                         raise ValueError(f"{mlmodelc_dir.name}: dead all-zero LUT centroids on {op_name}")
                     lut_k = int(lut_shape[-2]) if len(lut_shape) >= 2 and lut_shape[-1] == 1 else int(lut_shape[-1])
-                    if lut_k == 8:
+                    if lut_k == 2:
+                        check_blob(blobs, "indices", f"{op_name}.weight", ("uint1", "int1"))
+                        tier = PrecisionTier.W1_LUT
+                    elif lut_k == 4:
+                        check_blob(blobs, "indices", f"{op_name}.weight", ("uint2", "int2"))
+                        tier = PrecisionTier.W2_LUT
+                    elif lut_k == 8:
                         check_blob(blobs, "indices", f"{op_name}.weight", ("uint3", "int3"))
                         tier = PrecisionTier.W3_LUT
                     else:

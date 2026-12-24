@@ -1038,11 +1038,11 @@ def weighted_kmeans_1d_fp16(
 
 
 def quantize_groups_to_sorted_lut(values_2d: np.ndarray, c_matrix: np.ndarray, group_size: int) -> np.ndarray:
-    """L2-tiled nearest-centroid LUT projection using branchless binary search for 8- or 16-entry LUTs."""
+    """L2-tiled nearest-centroid LUT projection using branchless binary search for 2-, 4-, 8-, or 16-entry LUTs."""
     out_c, in_c = values_2d.shape
     n_groups, n_centroids = c_matrix.shape
-    if n_centroids in (8, 16) and out_c > 0 and in_c > 0:
-        k_bits = 4 if n_centroids == 16 else 3
+    if n_centroids in (2, 4, 8, 16) and out_c > 0 and in_c > 0:
+        k_bits = {2: 1, 4: 2, 8: 3, 16: 4}[n_centroids]
         grp_elems = group_size * in_c
         mids = np.empty((n_groups, n_centroids), dtype=np.result_type(values_2d.dtype, c_matrix.dtype))
         mids[:, : n_centroids - 1] = 0.5 * (c_matrix[:, :-1] + c_matrix[:, 1:])
@@ -1057,7 +1057,13 @@ def quantize_groups_to_sorted_lut(values_2d: np.ndarray, c_matrix: np.ndarray, g
         tmp_i32 = np.empty((tile_g, grp_elems), dtype=np.int32)
         cmp_buf = np.empty((tile_g, grp_elems), dtype=np.bool_)
         grp2d = values_2d.reshape(n_groups, grp_elems)
-        steps = ((2, 3), (1, 1), (0, 0)) if n_centroids == 16 else ((1, 1), (0, 0))
+        steps_by_k: dict[int, tuple[tuple[int, int], ...]] = {
+            2: (),
+            4: ((0, 0),),
+            8: ((1, 1), (0, 0)),
+            16: ((2, 3), (1, 1), (0, 0)),
+        }
+        steps = steps_by_k[n_centroids]
         for g0 in range(0, n_groups, tile_g):
             g1 = min(n_groups, g0 + tile_g)
             tg = g1 - g0
@@ -1331,16 +1337,17 @@ def gptq_quantize_matrix(
         q_res_t_f16 = np.empty_like(w_t, dtype=np.float16)
         idx_res_t_u8 = np.empty_like(w_t, dtype=np.uint8)
         n_groups = out_c // group_size
-        use_bsearch16 = n_centroids == 16
+        use_bsearch_pow2 = n_centroids in (2, 4, 8, 16)
         c_flat = c_f32.ravel()
         g_c_off = (np.arange(n_groups, dtype=np.int32) * c_f32.shape[1])[:, None]
-        if use_bsearch16:
+        if use_bsearch_pow2:
             mids_flat = np.ascontiguousarray(0.5 * (c_f32[:, :-1] + c_f32[:, 1:])).ravel()
-            m7 = np.ascontiguousarray(0.5 * (c_f32[:, 7:8] + c_f32[:, 8:9]))
-            g_m_off = (np.arange(n_groups, dtype=np.int32) * 15)[:, None]
+            half_k = n_centroids >> 1
+            m_root = np.ascontiguousarray(0.5 * (c_f32[:, half_k - 1 : half_k] + c_f32[:, half_k : half_k + 1]))
+            g_m_off = (np.arange(n_groups, dtype=np.int32) * (n_centroids - 1))[:, None]
         else:
             mids_flat = None
-            m7 = None
+            m_root = None
             g_m_off = None
         qb_buf = np.empty((blocksize, out_c), dtype=np.float32)
         eb_buf = np.empty((blocksize, out_c), dtype=np.float32)
@@ -1359,13 +1366,23 @@ def gptq_quantize_matrix(
                 col_v = wb_t[kk]
                 dk = max(float(ub[kk, kk]), dk_f32)
                 col_grp = col_v.reshape(n_groups, group_size)
-                if use_bsearch16:
-                    if mids_flat is None or m7 is None or g_m_off is None:
-                        raise RuntimeError("use_bsearch16 requires initialized midpoint tables")
-                    idx_c = (col_grp > m7).astype(np.int32) << 3
-                    idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 3)]).astype(np.int32) << 2
-                    idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 1)]).astype(np.int32) << 1
-                    idx_c += (col_grp > mids_flat[g_m_off + idx_c]).astype(np.int32)
+                if use_bsearch_pow2:
+                    if mids_flat is None or m_root is None or g_m_off is None:
+                        raise RuntimeError("use_bsearch_pow2 requires initialized midpoint tables")
+                    if n_centroids == 16:
+                        idx_c = (col_grp > m_root).astype(np.int32) << 3
+                        idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 3)]).astype(np.int32) << 2
+                        idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 1)]).astype(np.int32) << 1
+                        idx_c += (col_grp > mids_flat[g_m_off + idx_c]).astype(np.int32)
+                    elif n_centroids == 8:
+                        idx_c = (col_grp > m_root).astype(np.int32) << 2
+                        idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 1)]).astype(np.int32) << 1
+                        idx_c += (col_grp > mids_flat[g_m_off + idx_c]).astype(np.int32)
+                    elif n_centroids == 4:
+                        idx_c = (col_grp > m_root).astype(np.int32) << 1
+                        idx_c += (col_grp > mids_flat[g_m_off + idx_c]).astype(np.int32)
+                    else:
+                        idx_c = (col_grp > m_root).astype(np.int32)
                 else:
                     idx_c = np.argmin(np.abs(col_grp[:, :, None] - c_f32[:, None, :]), axis=2).astype(np.int32)
                 ib_t[kk] = idx_c.astype(np.uint8).ravel()
@@ -1610,15 +1627,34 @@ def gptq_quantize_matrix(
                 s_all = (mb.reshape(bg * n_centroids * group_size, in_c) @ r_scaled_f32).reshape(
                     bg, n_centroids, grp_elems
                 )
-                for gi in range(bg):
+                g_batch = np.einsum("bki,bji->bkj", s_all, s_all, dtype=np.float64)
+                diag_k = np.arange(n_centroids)
+                if wcnt_all is not None:
+                    g_batch[:, diag_k, diag_k] -= damp_scaled * wcnt_all[g0:g1]
+                g_batch = 0.5 * (g_batch + g_batch.transpose(0, 2, 1))
+                keff_sub = keff_all[g0:g1]
+                fallback_gis: list[int] = []
+                if bool(np.all(keff_sub == n_centroids)):
+                    gf = g_batch.copy()
+                    ridge_f = 1e-8 * np.maximum(np.mean(gf[:, diag_k, diag_k], axis=1), 1e-30)
+                    gf[:, diag_k, diag_k] += ridge_f[:, None]
+                    try:
+                        cf = np.linalg.solve(gf, b_all[g0:g1, :, None])[..., 0]
+                        if bool(np.all(np.isfinite(cf))):
+                            cf_f16 = np.clip(cf, -FP16_MAX, FP16_MAX).astype(np.float16)
+                            q_sub = np.take_along_axis(cf_f16, inv_2d[g0:g1], axis=1)
+                            q_refit_f16[g0 * group_size : g1 * group_size] = q_sub.reshape(bg * group_size, in_c)
+                        else:
+                            fallback_gis = list(range(bg))
+                    except np.linalg.LinAlgError:
+                        fallback_gis = list(range(bg))
+                else:
+                    fallback_gis = list(range(bg))
+                for gi in fallback_gis:
                     g = g0 + gi
                     r0, r1 = g * group_size, (g + 1) * group_size
                     k_eff = int(keff_all[g])
-                    s_f = s_all[gi, :k_eff]
-                    g_mat = (s_f @ s_f.T).astype(np.float64)
-                    if wcnt_all is not None:
-                        g_mat[np.diag_indices(k_eff)] -= damp_scaled * wcnt_all[g, :k_eff]
-                    g_mat = 0.5 * (g_mat + g_mat.T)
+                    g_mat = g_batch[gi, :k_eff, :k_eff].copy()
                     g_mat[np.diag_indices(k_eff)] += 1e-8 * max(float(np.mean(np.diag(g_mat))), 1e-30)
                     try:
                         c_refit = np.linalg.solve(g_mat, b_all[g, :k_eff])
@@ -1684,6 +1720,72 @@ def gptq_quantize_matrix(
             take = l_c < best_loss
             q_best_f16 = np.where(take[:, None, None], q_c.reshape(n_groups, group_size, in_c), q_best_f16)
             best_loss = np.where(take, l_c, best_loss)
+
+        # Reclaim any unused LUT centroid slots (preventing duplicate_lut_centroids advisories) by splitting the
+        # highest-SSE active cluster in groups where < n_centroids unique FP16 levels survived OBC/refit.
+        if n_centroids > 1:
+            q_grp = q_best_f16.reshape(n_groups, group_size * in_c)
+            u16_grp = np.ascontiguousarray(q_grp).view(np.uint16)
+            u_clean = np.where(u16_grp == np.uint16(0x8000), np.uint16(0), u16_grp)
+            u_sorted = np.sort(u_clean, axis=1)
+            k_cnt_all = 1 + np.sum(u_sorted[:, 1:] != u_sorted[:, :-1], axis=1)
+            deficient_groups = np.flatnonzero(k_cnt_all < n_centroids).tolist()
+            q_split_cand: np.ndarray | None = None
+            if deficient_groups:
+                w_grp = w_orig.reshape(n_groups, group_size * in_c)
+                q_norm_z = np.where(q_grp == np.float16(0.0), np.float16(0.0), q_grp)
+                h_w_col = np.tile(np.maximum(h_diag, 1e-12), group_size)
+            for g in deficient_groups:
+                u_q = np.unique(q_norm_z[g])
+                w_g_f16 = np.clip(w_grp[g], -FP16_MAX, FP16_MAX).astype(np.float16)
+                w_g_f16 = np.where(w_g_f16 == np.float16(0.0), np.float16(0.0), w_g_f16)
+                if np.unique(w_g_f16).size <= u_q.size:
+                    continue
+                if q_split_cand is None:
+                    q_split_cand = q_norm_z.copy()
+                cur_q = q_split_cand[g]
+                for _ in range(n_centroids - int(u_q.size)):
+                    u_cur, inv_cur = np.unique(cur_q, return_inverse=True)
+                    if u_cur.size >= n_centroids:
+                        break
+                    err2 = h_w_col * ((w_grp[g] - cur_q.astype(np.float64)) ** 2)
+                    c_sse = np.bincount(inv_cur, weights=err2, minlength=u_cur.size)
+                    order = np.argsort(-c_sse)
+                    did_split = False
+                    for cid in order:
+                        mask = inv_cur == int(cid)
+                        vals_m = w_grp[g, mask]
+                        wts_m = h_w_col[mask]
+                        if vals_m.size < 2:
+                            continue
+                        mu_c = float(np.sum(vals_m * wts_m) / max(float(np.sum(wts_m)), 1e-30))
+                        lo_m = vals_m <= mu_c
+                        hi_m = ~lo_m
+                        if not (np.any(lo_m) and np.any(hi_m)):
+                            continue
+                        w_lo = max(float(np.sum(wts_m[lo_m])), 1e-30)
+                        w_hi = max(float(np.sum(wts_m[hi_m])), 1e-30)
+                        c_lo = np.float16(np.clip(np.sum(vals_m[lo_m] * wts_m[lo_m]) / w_lo, -FP16_MAX, FP16_MAX))
+                        c_hi = np.float16(np.clip(np.sum(vals_m[hi_m] * wts_m[hi_m]) / w_hi, -FP16_MAX, FP16_MAX))
+                        if c_lo == np.float16(0.0):
+                            c_lo = np.float16(0.0)
+                        if c_hi == np.float16(0.0):
+                            c_hi = np.float16(0.0)
+                        if c_lo == c_hi or (c_lo in u_cur and c_hi in u_cur):
+                            continue
+                        idx_m = np.flatnonzero(mask)
+                        cur_q[idx_m[lo_m]] = c_lo
+                        cur_q[idx_m[hi_m]] = c_hi
+                        did_split = True
+                        break
+                    if not did_split:
+                        break
+            if q_split_cand is not None:
+                cand_3d = q_split_cand.reshape(n_groups, group_size, in_c)
+                loss_split = _group_loss(cand_3d.reshape(out_c, in_c))
+                # Accept whenever loss improves or ties within FP64 numerical noise so unused slots are reclaimed.
+                take_sp = loss_split <= best_loss * (1.0 + 1e-6)
+                q_best_f16 = np.where(take_sp[:, None, None], cand_3d, q_best_f16)
         return q_best_f16.astype(np.float32).reshape(orig_shape)
 
     q_out = np.empty_like(w)

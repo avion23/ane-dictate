@@ -119,10 +119,20 @@ def exact_q3_lut_fn(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return exact_lut_fn(group_weight, n_centroids=8)
 
 
+def exact_q2_lut_fn(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Extracts a zero-loss sorted 4-entry FP16 LUT and uint8 indices from a pre-palettized weight group."""
+    return exact_lut_fn(group_weight, n_centroids=4)
+
+
+def exact_q1_lut_fn(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Extracts a zero-loss sorted 2-entry FP16 LUT and uint8 indices from a pre-palettized weight group."""
+    return exact_lut_fn(group_weight, n_centroids=2)
+
+
 def pack_q4_lut_tensor(
     w_f16: np.ndarray, *, group_size: int = 32, n_centroids: int = 16
 ) -> tuple[np.ndarray, np.ndarray, tuple[int, int], int]:
-    """Packs a pre-palettized 2D FP16 matrix into `(lut_f16 [G, 16], packed_u4 [(numel+1)//2], shape, group_size)`."""
+    """Packs a pre-palettized 2D FP16 matrix into (lut_f16 [G, K], packed_u4 [(numel+1)//2], shape, group_size)."""
     if w_f16.dtype != np.float16 or w_f16.ndim != 2:
         raise ValueError(f"Expected 2D float16 pre-palettized weight, got {w_f16.dtype} {w_f16.shape}")
     out_c, in_c = w_f16.shape
@@ -135,7 +145,7 @@ def pack_q4_lut_tensor(
     n_groups = out_c // group_size
     grp_elems = group_size * in_c
     u_all = np.ascontiguousarray(w_f16).view(np.uint16).reshape(n_groups, grp_elems)
-    lut_width = 8 if n_centroids <= 8 else 16
+    lut_width = 2 if n_centroids <= 2 else (4 if n_centroids <= 4 else (8 if n_centroids <= 8 else 16))
     lut_f16 = np.empty((n_groups, lut_width), dtype=np.float16)
     idx_u8 = np.empty((n_groups, grp_elems), dtype=np.uint8)
     # Reusable 128 KiB L1-resident uint16 bitset + LUT index map (O(N) 0-sort packing across all groups).
@@ -883,6 +893,109 @@ def dequantize_matrix4_b64(q4_u8: np.ndarray, s4_f16: np.ndarray) -> np.ndarray:
     hi = (packed >> np.uint8(4)).astype(np.int16) - np.int16(8)
     q = np.concatenate([lo, hi], axis=2).astype(np.float32)
     return (q * s4_f16.astype(np.float32)[:, :, None]).reshape(rows, half_cols * 2)
+
+
+def quantize_matrix1_b64(w: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Block-64 1-Bit SVID+FBI quantization matching `src/asr/w1_b64_gemv.cpp::quantize_matrix1_b64`.
+
+    Approximates `W[r, 64b+j] ~= b1[r, b] + s1[r, b] * sign[r, 64b+j] * g1[64b+j]` where `sign in {-1, +1}`.
+    Packs 32x64 tiles into T-MAC NEON `vqtbl1q_s8` byte layout `w1_u8 [ceil(R/32), (C/64)*256]`:
+      - Inside tile `(rt, b)`, 4-col group `k4 in 0..15`, byte `lane in 0..15`:
+        low nibble = 4-bit negative-sign bitmask for row `rt*32 + lane`,
+        high nibble = 4-bit negative-sign bitmask for row `rt*32 + 16 + lane`.
+    Returns `(w1_u8, s1_f16 [R, C/64], b1_f16 [R, C/64], g1_f16 [C])`.
+    """
+    raw_arr = np.asarray(w)
+    if np.issubdtype(raw_arr.dtype, np.integer) or np.issubdtype(raw_arr.dtype, np.bool_):
+        raise ValueError(
+            f"Refusing to quantize integer/pre-quantized tensor (dtype={raw_arr.dtype}) to Matrix1; "
+            "export directly from floating-point source weights"
+        )
+    arr = np.ascontiguousarray(raw_arr, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] <= 0 or arr.shape[1] <= 0 or arr.shape[1] % 64 != 0:
+        raise ValueError(f"Matrix1 requires 2D [R, C] with R > 0 and C % 64 == 0, got {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Matrix1 input contains non-finite values")
+    rows, cols = arr.shape
+    n_blocks = cols // 64
+    wg = arr.reshape(rows, n_blocks, 64)
+    b1_f16 = checked_f16(np.mean(wg, axis=2), "Matrix1.b1")
+    b1 = b1_f16.astype(np.float32)[:, :, None]
+    wc = wg - b1
+    absw = np.abs(wc).reshape(rows, cols)
+    if not bool(np.any(arr != 0.0)):
+        g1_f16 = np.ones((cols,), dtype=np.float16)
+        s1_f16 = np.zeros((rows, n_blocks), dtype=np.float16)
+        n_tiles_z = (rows + 31) // 32
+        return (
+            np.zeros((n_tiles_z, n_blocks * 256), dtype=np.uint8),
+            s1_f16,
+            np.zeros((rows, n_blocks), dtype=np.float16),
+            g1_f16,
+        )
+    absw_pos = absw + np.float32(1e-8)
+    g1 = np.ones((cols,), dtype=np.float32)
+    for _ in range(12):
+        u = (absw_pos @ g1) / np.float32(max(float(np.dot(g1, g1)), 1e-12))
+        u = np.maximum(u, np.float32(1e-8))
+        g1 = (absw_pos.T @ u) / np.float32(max(float(np.dot(u, u)), 1e-12))
+        g1 = np.maximum(g1, np.float32(1e-6))
+    g_rms = float(np.sqrt(np.mean(g1.astype(np.float64) ** 2) + 1e-24))
+    g1_f16 = checked_f16(np.clip(g1 / max(g_rms, 1e-6), 1e-4, 65504.0), "Matrix1.g1")
+    gg = g1_f16.astype(np.float32).reshape(1, n_blocks, 64)
+    den = np.sum(gg * gg, axis=2, keepdims=True) + np.float32(1e-12)
+    sgn = np.where(wc >= np.float32(0.0), np.float32(1.0), np.float32(-1.0))
+    s1_f16 = np.zeros((rows, n_blocks), dtype=np.float16)
+    for _ in range(3):
+        raw_s = np.maximum(np.sum((wg - b1) * sgn * gg, axis=2, keepdims=True) / den, np.float32(0.0))
+        s1_f16 = checked_f16(raw_s[:, :, 0], "Matrix1.s1")
+        s1 = s1_f16.astype(np.float32)[:, :, None]
+        b1_f16 = checked_f16(np.mean(wg - s1 * sgn * gg, axis=2), "Matrix1.b1")
+        b1 = b1_f16.astype(np.float32)[:, :, None]
+        sgn = np.where(wg - b1 >= np.float32(0.0), np.float32(1.0), np.float32(-1.0))
+    raw_s = np.maximum(np.sum((wg - b1) * sgn * gg, axis=2, keepdims=True) / den, np.float32(0.0))
+    s1_f16 = checked_f16(raw_s[:, :, 0], "Matrix1.s1")
+
+    n_tiles = (rows + 31) // 32
+    pad_rows = n_tiles * 32
+    neg_bits = (sgn.reshape(rows, cols) < np.float32(0.0)).astype(np.uint8)
+    if pad_rows > rows:
+        neg_pad = np.zeros((pad_rows, cols), dtype=np.uint8)
+        neg_pad[:rows] = neg_bits
+        neg_bits = neg_pad
+    b6 = neg_bits.reshape(n_tiles, 2, 16, n_blocks, 16, 4)
+    shifts = np.array([1, 2, 4, 8], dtype=np.uint8).reshape(1, 1, 1, 1, 1, 4)
+    nibs = np.sum(b6 * shifts, axis=5, dtype=np.uint8)
+    lo_nibs = np.transpose(nibs[:, 0], (0, 2, 3, 1))
+    hi_nibs = np.transpose(nibs[:, 1], (0, 2, 3, 1))
+    packed_w1 = np.ascontiguousarray((lo_nibs | (hi_nibs << np.uint8(4))).reshape(n_tiles, n_blocks * 256))
+    return (
+        packed_w1,
+        np.ascontiguousarray(s1_f16),
+        np.ascontiguousarray(b1_f16),
+        np.ascontiguousarray(g1_f16),
+    )
+
+
+def dequantize_matrix1_b64(
+    w1_u8: np.ndarray, s1_f16: np.ndarray, b1_f16: np.ndarray, g1_f16: np.ndarray
+) -> np.ndarray:
+    """Inverse of `quantize_matrix1_b64`: reconstructs `[R, C] F32` from `.w1/.s1/.b1/.g1`."""
+    rows, n_blocks = s1_f16.shape
+    cols = n_blocks * 64
+    n_tiles = (rows + 31) // 32
+    tiles = np.asarray(w1_u8, dtype=np.uint8).reshape(n_tiles, n_blocks, 16, 16)
+    lo = tiles & np.uint8(0x0F)
+    hi = tiles >> np.uint8(4)
+    shifts = np.array([0, 1, 2, 3], dtype=np.uint8).reshape(1, 1, 1, 1, 4)
+    lo_bits = ((lo[:, :, :, :, None] >> shifts) & np.uint8(1)).transpose(0, 3, 1, 2, 4)
+    hi_bits = ((hi[:, :, :, :, None] >> shifts) & np.uint8(1)).transpose(0, 3, 1, 2, 4)
+    neg_pad = np.concatenate([lo_bits, hi_bits], axis=1).reshape(n_tiles * 32, cols)[:rows]
+    sgn = np.where(neg_pad == 0, np.float32(1.0), np.float32(-1.0)).reshape(rows, n_blocks, 64)
+    gg = np.asarray(g1_f16, dtype=np.float32).reshape(1, n_blocks, 64)
+    s1 = np.asarray(s1_f16, dtype=np.float32)[:, :, None]
+    b1 = np.asarray(b1_f16, dtype=np.float32)[:, :, None]
+    return (b1 + s1 * sgn * gg).reshape(rows, cols).astype(np.float32)
 
 
 

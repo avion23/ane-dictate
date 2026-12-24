@@ -11,10 +11,12 @@
 #include <unistd.h>
 
 namespace dictate::simd {
+using detail::gemm1_b64_dispatch;
 using detail::gemm4_b64_dispatch;
 using detail::gemm8_b64_dispatch;
 using detail::gemm8_dispatch;
 using detail::gemm_chunk_rows;
+using detail::gemv1_b64_dispatch;
 using detail::gemv4_b64_dispatch;
 using detail::gemv8_b64_dispatch;
 using detail::gemv8_dispatch;
@@ -417,6 +419,26 @@ void LaneTeam::gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, 
 
 void LaneTeam::gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t batch, float *y) {
     gemm4_b64(m, x, x_scales, nullptr, batch, y);
+}
+
+void LaneTeam::gemv1_b64(Matrix1View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, float *y) {
+    const detail::DispatchFn dispatch_fn = static_gemv_ ? &team_dispatch_static : &team_dispatch_steal;
+    gemv1_b64_dispatch(m, x, x_scales, x_bias8, y, n_lanes_, kTeamMinWeights, static_gemv_, nullptr, nullptr,
+                       hook_row_tile, "LaneTeam::gemv1_b64", dispatch_fn, this);
+}
+
+void LaneTeam::gemm1_b64(Matrix1View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
+                         float *y) {
+    gemm1_b64_dispatch(m, x, x_scales, x_bias8, batch, y, n_lanes_, kTeamMinWeights, nullptr, 0, nullptr, nullptr,
+                       hook_row_tile, "LaneTeam::gemm1_b64", team_dispatch_steal, this);
+}
+
+void LaneTeam::gemv1_b64(Matrix1View m, const int8_t *x, const float *x_scales, float *y) {
+    gemv1_b64(m, x, x_scales, nullptr, y);
+}
+
+void LaneTeam::gemm1_b64(Matrix1View m, const int8_t *x, const float *x_scales, size_t batch, float *y) {
+    gemm1_b64(m, x, x_scales, nullptr, batch, y);
 }
 
 } // namespace dictate::simd

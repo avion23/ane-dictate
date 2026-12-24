@@ -135,6 +135,12 @@ SWIGLU_DOWN_GAUGE: float = 16.0
 # ANE's `|x_j| < 4096` input pre-scale cliff (`-> 16,384`) and ANE's running INT8 MAC accumulator
 # envelope (`|q @ z'| = |q @ z| / 4`, `fp8 < 150 -> 600`) by `4x`.
 PW2_DOWN_GAUGE: float = 4.0
+# Exact power-of-two CPU decoder SwiGLU gauge (2^3 = 8.0): stock Cohere 2.0B decoder layers dec.0..dec.7
+# carry a 46.4x..66.4x ||up|| / ||down|| imbalance (||up|| ~ 173..260 vs ||down|| ~ 3.64..4.00, k_opt = 3).
+# Pre-scaling up_proj / 8.0 and down_proj * 8.0 at cpu_head.safetensors export time is algebraically exact
+# (decoder FFN is bias-free, 0 extra C++ ops) and increases ffn.down FP16 block-64 scale resolution by 8x.
+DECODER_SWIGLU_GAUGE: float = 8.0
+COHERE_ENCODER_W2_SAFE_SUFFIXES: frozenset[str] = frozenset({"ff1_gu", "ff2_gu", "att_out", "pw1", "pw2"})
 
 
 class TranscriptMode(StrEnum):
@@ -143,6 +149,8 @@ class TranscriptMode(StrEnum):
 
 
 class PrecisionTier(StrEnum):
+    W1_LUT = "w1_lut"
+    W2_LUT = "w2_lut"
     W3_LUT = "w3_lut"
     W4_LUT = "w4_lut"
     Q8_CHANNEL = "q8_channel"
@@ -153,6 +161,7 @@ class DecoderQ4Policy(StrEnum):
     NONE = "none"
     ALL = "all"
     KEEP_FFN_DOWN_I8 = "keep_ffn_down_i8"
+    HYBRID_W1A5 = "hybrid_w1a5"
 
 
 class TensorRole(StrEnum):
@@ -354,6 +363,8 @@ def cpu_head_schema_for_policy(policy: DecoderQ4Policy) -> tuple[str, str]:
             return ("cohere_cpu_head_v3", "matrix4_b64_layers_matrix8_lm_head")
         case DecoderQ4Policy.KEEP_FFN_DOWN_I8:
             return ("cohere_cpu_head_v3_hybrid", "matrix4_b64_layers_matrix8_ffn_down_lm_head")
+        case DecoderQ4Policy.HYBRID_W1A5:
+            return ("cohere_cpu_head_v4_w1a5", "matrix1_w1a5_b64_self_gu_matrix4_b64_cross_down_matrix8_lm_head")
 
 
 def decoder_q4_policy_for_schema(schema_version: str) -> DecoderQ4Policy:
@@ -365,10 +376,12 @@ def decoder_q4_policy_for_schema(schema_version: str) -> DecoderQ4Policy:
             return DecoderQ4Policy.ALL
         case "cohere_cpu_head_v3_hybrid":
             return DecoderQ4Policy.KEEP_FFN_DOWN_I8
+        case "cohere_cpu_head_v4_w1a5":
+            return DecoderQ4Policy.HYBRID_W1A5
         case _:
             raise ValueError(
                 "Expected schema_version in ('cohere_cpu_head_v2', 'cohere_cpu_head_v3', "
-                f"'cohere_cpu_head_v3_hybrid'), got {schema_version!r}"
+                f"'cohere_cpu_head_v3_hybrid', 'cohere_cpu_head_v4_w1a5'), got {schema_version!r}"
             )
 
 
@@ -427,6 +440,17 @@ def estimate_bundle_footprint_bytes(
         elif pol is DecoderQ4Policy.ALL:
             per_layer_q4 = sum((r * c) // 2 + r * (c // 64) * 2 for r, c in (*q4_sites, down_site))
             dec_body_bytes = cfg.dec_layers * per_layer_q4 + norm_bytes
+        elif pol is DecoderQ4Policy.HYBRID_W1A5:
+            w1_sites = [((q_dim + 2 * kv_dim), dh), (dh, q_dim), (2 * df, dh)]
+            q4_keep_sites = [(q_dim, dh), (2 * q_dim, h), (dh, q_dim), down_site]
+            per_layer_w1 = sum(
+                (((r + 31) // 32) * 32 * c) // 8 + 2 * r * (c // 64) * 2 + c * 2 for r, c in w1_sites
+            )
+            per_layer_q4 = sum((r * c) // 2 + r * (c // 64) * 2 for r, c in q4_keep_sites)
+            per_layer_all_q4 = sum((r * c) // 2 + r * (c // 64) * 2 for r, c in (*q4_sites, down_site))
+            n_w1_layers = sum(1 for li in range(cfg.dec_layers) if is_decoder_w1a5_layer(li, cfg.dec_layers))
+            n_q4_layers = cfg.dec_layers - n_w1_layers
+            dec_body_bytes = n_w1_layers * (per_layer_w1 + per_layer_q4) + n_q4_layers * per_layer_all_q4 + norm_bytes
         else:
             per_layer_q4 = sum((r * c) // 2 + r * (c // 64) * 2 for r, c in q4_sites)
             per_layer_down_i8 = down_site[0] * down_site[1] + down_site[0] * 4
@@ -722,6 +746,34 @@ def expected_cpu_head_v3_hybrid_keys(cfg: CohereConfig) -> frozenset[str]:
     return frozenset(out)
 
 
+COHERE_DECODER_W1A5_SITES: frozenset[str] = frozenset({"self.qkv", "self.o", "ffn.gu"})
+
+
+def is_decoder_w1a5_layer(layer_idx: int, dec_layers: int) -> bool:
+    """Protects boundary entry/exit decoder layers (L0 and L_{N-1}) in Q4_b64 when dec_layers >= 3."""
+    if dec_layers <= 2:
+        return True
+    return 0 < layer_idx < (dec_layers - 1)
+
+
+def expected_cpu_head_v4_w1a5_keys(cfg: CohereConfig) -> frozenset[str]:
+    """Exact tensor allowlist for v4_w1a5 Hybrid 1-Bit SVID+FBI (interior self.qkv/self.o/ffn.gu W1A5, rest Q4)."""
+    v2 = expected_cpu_head_v2_keys(cfg)
+    out: set[str] = set()
+    for k in v2:
+        if k.startswith("dec.") and not k.startswith("dec.lm_head.") and (k.endswith(".q") or k.endswith(".scale")):
+            base = k[:-2] if k.endswith(".q") else k[:-6]
+            _, li_str, site = base.split(".", 2)
+            if site in COHERE_DECODER_W1A5_SITES and is_decoder_w1a5_layer(int(li_str), cfg.dec_layers):
+                for suf in (".w1", ".s1", ".b1", ".g1"):
+                    out.add(base + suf)
+            else:
+                out.add(base + (".q4" if k.endswith(".q") else ".s4"))
+        else:
+            out.add(k)
+    return frozenset(out)
+
+
 def expected_cpu_head_keys_for_policy(cfg: CohereConfig, policy: DecoderQ4Policy) -> frozenset[str]:
     """Returns the exact cpu_head.safetensors tensor allowlist for policy."""
     match policy:
@@ -731,6 +783,8 @@ def expected_cpu_head_keys_for_policy(cfg: CohereConfig, policy: DecoderQ4Policy
             return expected_cpu_head_v3_keys(cfg)
         case DecoderQ4Policy.KEEP_FFN_DOWN_I8:
             return expected_cpu_head_v3_hybrid_keys(cfg)
+        case DecoderQ4Policy.HYBRID_W1A5:
+            return expected_cpu_head_v4_w1a5_keys(cfg)
 
 
 def resolve_encoder_op_fp8_scales(
@@ -838,18 +892,24 @@ def validate_encoder_op_precision_tiers(
 
     violations: list[str] = []
     if precision == "q8" and (
-        tier_counts[PrecisionTier.W4_LUT.value] > 0 or tier_counts[PrecisionTier.W3_LUT.value] > 0
+        tier_counts[PrecisionTier.W4_LUT.value] > 0
+        or tier_counts[PrecisionTier.W3_LUT.value] > 0
+        or tier_counts[PrecisionTier.W2_LUT.value] > 0
+        or tier_counts[PrecisionTier.W1_LUT.value] > 0
     ):
         violations.append(
             f"q8 bundle unexpectedly contains {tier_counts[PrecisionTier.W4_LUT.value]} W4_LUT / "
-            f"{tier_counts[PrecisionTier.W3_LUT.value]} W3_LUT ops"
+            f"{tier_counts[PrecisionTier.W3_LUT.value]} W3_LUT / {tier_counts[PrecisionTier.W2_LUT.value]} W2_LUT / "
+            f"{tier_counts[PrecisionTier.W1_LUT.value]} W1_LUT ops"
         )
     if (
         precision == "q4"
         and tier_counts[PrecisionTier.W4_LUT.value] == 0
         and tier_counts[PrecisionTier.W3_LUT.value] == 0
+        and tier_counts[PrecisionTier.W2_LUT.value] == 0
+        and tier_counts[PrecisionTier.W1_LUT.value] == 0
     ):
-        violations.append("q4 bundle contains 0 W4_LUT/W3_LUT ops")
+        violations.append("q4 bundle contains 0 W4_LUT/W3_LUT/W2_LUT/W1_LUT ops")
 
     max_q8_fp8 = 0.0
     max_q8_op: str | None = None

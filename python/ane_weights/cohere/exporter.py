@@ -88,6 +88,7 @@ from ane_weights.cohere.quant_pack import (  # noqa: F401
 )
 from ane_weights.cohere.spec import (
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
+    COHERE_ENCODER_W2_SAFE_SUFFIXES,
     COHERE_Q8_MAX_SAFE_FP8_SCALE,
     COHERE_W4_REL_ACT_ERR_THRESHOLD,
     PW2_DOWN_GAUGE,
@@ -153,7 +154,7 @@ def _stage_op_sets(
     override_linear_ops: Mapping[str, np.ndarray] | None,
     l_lo: int,
     l_hi: int,
-) -> tuple[set[str], set[str], set[str], set[str] | None]:
+) -> tuple[set[str], set[str], set[str], set[str], set[str], set[str] | None]:
     stage_fp16_ops = {
         op
         for op, (tier, _) in q4_plan_use.items()
@@ -169,12 +170,22 @@ def _stage_op_sets(
         for op, (tier, _) in q4_plan_use.items()
         if tier is PrecisionTier.W3_LUT and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
     }
+    stage_w2_ops = {
+        op
+        for op, (tier, _) in q4_plan_use.items()
+        if tier is PrecisionTier.W2_LUT and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+    }
+    stage_w1_ops = {
+        op
+        for op, (tier, _) in q4_plan_use.items()
+        if tier is PrecisionTier.W1_LUT and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+    }
     stage_pre_pal_ops = (
         {op for op in override_linear_ops if l_lo <= int(op.split("_", 1)[0][1:]) < l_hi}
         if override_linear_ops is not None
         else None
     )
-    return stage_fp16_ops, stage_q8_ops, stage_w3_ops, stage_pre_pal_ops
+    return stage_fp16_ops, stage_q8_ops, stage_w3_ops, stage_w2_ops, stage_w1_ops, stage_pre_pal_ops
 
 
 def _initial_cached_q4_luts(
@@ -303,6 +314,10 @@ def _build_and_compress_stage(
     cached_q4_luts: Mapping[str, tuple[np.ndarray, np.ndarray]] | None,
     stage_w4_row_scales: Mapping[str, np.ndarray] | None = None,
     stage_w3_ops: set[str] | None = None,
+    stage_w2_ops: set[str] | None = None,
+    w2_group_size: int = 32,
+    stage_w1_ops: set[str] | None = None,
+    w1_group_size: int = 1,
 ):
     fp16_model = build_stage_mil_program(
         weights,
@@ -326,6 +341,10 @@ def _build_and_compress_stage(
         q8_protected_ops=stage_q8_ops,
         fp16_protected_ops=stage_fp16_ops,
         w3_ops=stage_w3_ops,
+        w2_ops=stage_w2_ops,
+        w2_group_size=w2_group_size,
+        w1_ops=stage_w1_ops,
+        w1_group_size=w1_group_size,
         pre_palettized_ops=stage_pre_pal_ops,
         cached_q4_luts=cached_q4_luts,
         w4_row_scales=stage_w4_row_scales,
@@ -399,6 +418,15 @@ def export_cohere_bundle(
     allow_missing_fp8_scales: bool = False,
     q4_plan: Mapping[str, tuple[PrecisionTier, str]] | None = None,
     w3_ops: set[str] | None = None,
+    w2_ops: set[str] | None = None,
+    w2_policy: str = "none",
+    w2_group_size: int = 32,
+    w1_ops: set[str] | None = None,
+    w1_policy: str = "none",
+    w1_group_size: int = 1,
+    weight_overrides: Mapping[str, np.ndarray] | None = None,
+    prepacked_linear_ops: PackedQ4Weights | None = None,
+    prepacked_biases: Mapping[str, np.ndarray] | None = None,
     skip_enc_layers: Sequence[int] | None = None,
     stock_sha256: str | None = None,
     verify_manifest_sha256: bool = True,
@@ -473,7 +501,10 @@ def export_cohere_bundle(
 
     st_path = resolve_stock_safetensors_path(model_dir)
     cfg_raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-    weights, meta = open_lazy_safetensors_f32(st_path)
+    raw_weights, meta = open_lazy_safetensors_f32(st_path)
+    weights: Mapping[str, np.ndarray] = (
+        OverlayWeights(raw_weights, weight_overrides) if weight_overrides else raw_weights
+    )
     try:
         fp8_file = model_dir / "fp8_scales.safetensors"
         if not fp8_file.is_file() and not allow_missing_fp8_scales:
@@ -569,6 +600,46 @@ def export_cohere_bundle(
             if unknown_plan_ops:
                 raise ValueError(f"Precomputed q4_plan contains unknown op(s): {unknown_plan_ops[:5]}")
             q4_plan_use = dict(q4_plan)
+        if w1_policy not in ("none", "keep_down_qkv_w4", "all_body"):
+            raise ValueError(f"Unsupported w1_policy {w1_policy!r}")
+        if w1_group_size not in (1, 2, 4, 8, 16, 32):
+            raise ValueError(f"w1_group_size must be in (1, 2, 4, 8, 16, 32), got {w1_group_size}")
+        w1_op_set = set(w1_ops or ())
+        if w1_policy != "none":
+            for l_idx in range(cfg.enc_layers):
+                for suf in COHERE_ENCODER_MIL_LINEAR_SUFFIXES:
+                    if w1_policy == "all_body" or suf in COHERE_ENCODER_W2_SAFE_SUFFIXES:
+                        w1_op_set.add(f"l{l_idx}_{suf}")
+        if w1_op_set:
+            if precision != "q4":
+                raise ValueError(f"w1_ops/w1_policy requires precision='q4', got {precision!r}")
+            valid_ops_w1 = expected_encoder_linear_ops(cfg)
+            unknown_w1 = sorted(w1_op_set - valid_ops_w1)
+            if unknown_w1:
+                raise ValueError(f"w1_ops contains unknown op(s): {unknown_w1[:5]}")
+            for op in sorted(w1_op_set):
+                if op not in q4_plan_use:
+                    q4_plan_use[op] = (PrecisionTier.W1_LUT, f"w1_lut_gs{w1_group_size}")
+        if w2_policy not in ("none", "keep_down_qkv_w4", "all_body"):
+            raise ValueError(f"Unsupported w2_policy {w2_policy!r}")
+        if w2_group_size not in (1, 2, 4, 8, 16, 32):
+            raise ValueError(f"w2_group_size must be in (1, 2, 4, 8, 16, 32), got {w2_group_size}")
+        w2_op_set = set(w2_ops or ())
+        if w2_policy != "none":
+            for l_idx in range(cfg.enc_layers):
+                for suf in COHERE_ENCODER_MIL_LINEAR_SUFFIXES:
+                    if w2_policy == "all_body" or suf in COHERE_ENCODER_W2_SAFE_SUFFIXES:
+                        w2_op_set.add(f"l{l_idx}_{suf}")
+        if w2_op_set:
+            if precision != "q4":
+                raise ValueError(f"w2_ops/w2_policy requires precision='q4', got {precision!r}")
+            valid_ops_w2 = expected_encoder_linear_ops(cfg)
+            unknown_w2 = sorted(w2_op_set - valid_ops_w2)
+            if unknown_w2:
+                raise ValueError(f"w2_ops contains unknown op(s): {unknown_w2[:5]}")
+            for op in sorted(w2_op_set):
+                if op not in q4_plan_use:
+                    q4_plan_use[op] = (PrecisionTier.W2_LUT, f"w2_lut_gs{w2_group_size}")
         w3_op_set = set(w3_ops or ())
         if w3_op_set:
             if precision != "q4":
@@ -601,8 +672,8 @@ def export_cohere_bundle(
             mac_audit = validate_encoder_op_precision_tiers(op_tiers, resolved_fp8, precision=precision)
             unprofiled_fp8_ops = list(mac_audit["unprofiled_fp8_ops"])
 
-        override_linear_ops: Mapping[str, np.ndarray] | None = None
-        override_biases: dict[str, np.ndarray] | None = None
+        override_linear_ops: Mapping[str, np.ndarray] | None = prepacked_linear_ops
+        override_biases: dict[str, np.ndarray] | None = dict(prepacked_biases) if prepacked_biases else None
         gptq_report: dict[str, object] | None = None
         if gptq_w4:
             if loaded_calib_audio is None or clean_calib_audio is None:
@@ -656,6 +727,8 @@ def export_cohere_bundle(
                 "wk_obc": gptq_wk_obc,
                 "wk_use_col_weights": gptq_wk_use_col_weights,
                 "per_tensor_row_scale": w4_per_tensor_row_scale,
+                "w2_group_rows": w2_group_size,
+                "w1_group_rows": w1_group_size,
                 "gptaq_alpha": gptq_gptaq_alpha,
                 "progress": True,
             }
@@ -689,6 +762,12 @@ def export_cohere_bundle(
                             w4_rel_act_errors={str(k): float(v) for k, v in calib_pw2_w4_err.items()},
                             require_complete_fp8=bool(fp8_scales),
                         )
+                        for op in sorted(w1_op_set):
+                            if op not in rechecked_plan:
+                                rechecked_plan[op] = (PrecisionTier.W1_LUT, f"w1_lut_gs{w1_group_size}")
+                        for op in sorted(w2_op_set):
+                            if op not in rechecked_plan:
+                                rechecked_plan[op] = (PrecisionTier.W2_LUT, f"w2_lut_gs{w2_group_size}")
                         for op in sorted(w3_op_set):
                             if op not in rechecked_plan:
                                 rechecked_plan[op] = (PrecisionTier.W3_LUT, "kl_sensitivity")
@@ -748,16 +827,19 @@ def export_cohere_bundle(
         n_fp16_ops = sum(1 for tier, _ in q4_plan_use.values() if tier is PrecisionTier.FP16)
         n_q8_ops = sum(1 for tier, _ in q4_plan_use.values() if tier is PrecisionTier.Q8_CHANNEL)
         n_w3_ops = sum(1 for tier, _ in q4_plan_use.values() if tier is PrecisionTier.W3_LUT)
+        n_w2_ops = sum(1 for tier, _ in q4_plan_use.values() if tier is PrecisionTier.W2_LUT)
+        n_w1_ops = sum(1 for tier, _ in q4_plan_use.values() if tier is PrecisionTier.W1_LUT)
         cpu_head_schema, _ = cpu_head_schema_for_policy(policy)
-        cpu_head_label = (
-            "v3_hybrid Matrix4+ffn.down/lm_head Matrix8"
-            if policy is DecoderQ4Policy.KEEP_FFN_DOWN_I8
-            else ("v3 Matrix4+Matrix8" if policy is DecoderQ4Policy.ALL else "v2 Matrix8")
-        )
+        cpu_head_label = {
+            DecoderQ4Policy.NONE: "v2 Matrix8",
+            DecoderQ4Policy.ALL: "v3 Matrix4+Matrix8",
+            DecoderQ4Policy.KEEP_FFN_DOWN_I8: "v3_hybrid Matrix4+ffn.down/lm_head Matrix8",
+            DecoderQ4Policy.HYBRID_W1A5: "v4_w1a5 Hybrid Matrix1(W1A5)+Matrix4+Matrix8",
+        }[policy]
         print(
             f"[cohere_coreml] cpu_head.safetensors ({cpu_head_label}): {cpu_head_bytes / (1024 * 1024):.1f} MiB | "
             f"fp8_scales={len(fp8_scales)} | res_scale={cohere_ane_residual_scale(cfg)} | "
-            f"protected ops: FP16={n_fp16_ops}, Q8={n_q8_ops}, W3={n_w3_ops}",
+            f"protected ops: FP16={n_fp16_ops}, Q8={n_q8_ops}, W3={n_w3_ops}, W2={n_w2_ops}, W1={n_w1_ops}",
             flush=True,
         )
 
@@ -807,9 +889,14 @@ def export_cohere_bundle(
                     t0 = time.time()
                     is_last = s_idx + 1 == len(stage_ranges)
                     stage_stem = "encoder" if len(stage_ranges) == 1 else f"encoder_s{s_idx}"
-                    stage_fp16_ops, stage_q8_ops, stage_w3_ops, stage_pre_pal_ops = _stage_op_sets(
-                        q4_plan_use, override_linear_ops, l_lo, l_hi
-                    )
+                    (
+                        stage_fp16_ops,
+                        stage_q8_ops,
+                        stage_w3_ops,
+                        stage_w2_ops,
+                        stage_w1_ops,
+                        stage_pre_pal_ops,
+                    ) = _stage_op_sets(q4_plan_use, override_linear_ops, l_lo, l_hi)
                     stage_row_scales = _resolve_stage_w4_row_scales(
                         weights_view,
                         cfg,
@@ -845,6 +932,10 @@ def export_cohere_bundle(
                             cached_q4_luts=cached_luts,
                             stage_w4_row_scales=stage_row_scales,
                             stage_w3_ops=stage_w3_ops,
+                            stage_w2_ops=stage_w2_ops,
+                            w2_group_size=w2_group_size,
+                            stage_w1_ops=stage_w1_ops,
+                            w1_group_size=w1_group_size,
                         )
                         if b_idx == 0 and precision == "q4":
                             cached_luts = extract_compressed_q4_luts(compressed)
@@ -907,9 +998,14 @@ def export_cohere_bundle(
                         t0 = time.time()
                         is_last = s_idx + 1 == len(stage_ranges)
                         stem = f"encoder_t{t_cap}" if len(stage_ranges) == 1 else f"encoder_s{s_idx}_t{t_cap}"
-                        stage_fp16_ops, stage_q8_ops, stage_w3_ops, stage_pre_pal_ops = _stage_op_sets(
-                            q4_plan_use, override_linear_ops, l_lo, l_hi
-                        )
+                        (
+                            stage_fp16_ops,
+                            stage_q8_ops,
+                            stage_w3_ops,
+                            stage_w2_ops,
+                            stage_w1_ops,
+                            stage_pre_pal_ops,
+                        ) = _stage_op_sets(q4_plan_use, override_linear_ops, l_lo, l_hi)
                         stage_row_scales = _resolve_stage_w4_row_scales(
                             weights_view,
                             cfg,
@@ -924,7 +1020,7 @@ def export_cohere_bundle(
                         print(
                             f"[cohere_coreml] Building {stem} L{l_lo}..L{l_hi - 1} "
                             f"(T={t_cap}, FP16_ops={len(stage_fp16_ops)}, Q8_ops={len(stage_q8_ops)}, "
-                            f"W3_ops={len(stage_w3_ops)}, "
+                            f"W3_ops={len(stage_w3_ops)}, W2_ops={len(stage_w2_ops)}, "
                             f"GPTQ_W4_ops={len(stage_pre_pal_ops) if stage_pre_pal_ops else 0})...",
                             flush=True,
                         )
@@ -953,6 +1049,10 @@ def export_cohere_bundle(
                             cached_q4_luts=stage_cached_luts,
                             stage_w4_row_scales=stage_row_scales,
                             stage_w3_ops=stage_w3_ops,
+                            stage_w2_ops=stage_w2_ops,
+                            w2_group_size=w2_group_size,
+                            stage_w1_ops=stage_w1_ops,
+                            w1_group_size=w1_group_size,
                         )
                         if precision == "q4" and s_idx not in cached_luts_by_stage:
                             cached_luts_by_stage[s_idx] = extract_compressed_q4_luts(compressed)
@@ -992,7 +1092,7 @@ def export_cohere_bundle(
                     flush=True,
                 )
     finally:
-        weights.close()
+        raw_weights.close()
 
     report["jetsam_budget"] = validate_bundle_jetsam_budget(
         cfg, precision=precision, cpu_head_bytes=cpu_head_bytes, stage_bytes_by_bucket=stage_bytes_by_bucket
@@ -1036,9 +1136,9 @@ def main() -> None:
     )
     ap.add_argument(
         "--decoder-q4-policy",
-        choices=("none", "all", "keep_ffn_down_i8"),
+        choices=("none", "all", "keep_ffn_down_i8", "hybrid_w1a5"),
         default=None,
-        help="Decoder quantization policy: none (v2 I8), all (v3 Q4), or keep_ffn_down_i8 (v3_hybrid Q4 + ffn.down I8)",
+        help="Decoder policy: none (v2 I8), all (v3 Q4), keep_ffn_down_i8 (v3_hybrid), or hybrid_w1a5 (v4 W1A5+Q4)",
     )
     ap.add_argument(
         "--w4-per-tensor-row-scale",
@@ -1145,6 +1245,44 @@ def main() -> None:
         help="Optional JSON file listing encoder op names to quantize to 3-bit ANE LUTs (PrecisionTier.W3_LUT)",
     )
     ap.add_argument(
+        "--w2-policy",
+        choices=("none", "keep_down_qkv_w4", "all_body"),
+        default="none",
+        help="2-bit ANE LUT policy for unprotected body ops: none, keep_down_qkv_w4 (gu+att_out+pw1+pw2 W2), all_body",
+    )
+    ap.add_argument(
+        "--w2-group-size",
+        type=int,
+        choices=(1, 2, 4, 8, 16, 32),
+        default=32,
+        help="Output-channel group size for 2-bit ANE LUT palettization (100%% ANE offload verified across 1..32)",
+    )
+    ap.add_argument(
+        "--w2-ops-json",
+        type=Path,
+        default=None,
+        help="Optional JSON file listing encoder op names to quantize to 2-bit ANE LUTs (PrecisionTier.W2_LUT)",
+    )
+    ap.add_argument(
+        "--w1-policy",
+        choices=("none", "keep_down_qkv_w4", "all_body"),
+        default="none",
+        help="1-bit ANE LUT policy for unprotected body ops: none, keep_down_qkv_w4, all_body",
+    )
+    ap.add_argument(
+        "--w1-group-size",
+        type=int,
+        choices=(1, 2, 4, 8, 16, 32),
+        default=1,
+        help="Output-channel group size for 1-bit ANE LUT palettization (default: 1 per-row LUT)",
+    )
+    ap.add_argument(
+        "--w1-ops-json",
+        type=Path,
+        default=None,
+        help="Optional JSON file listing encoder op names to quantize to 1-bit ANE LUTs (PrecisionTier.W1_LUT)",
+    )
+    ap.add_argument(
         "--skip-enc-layers",
         default="",
         help="Optional comma-separated encoder layer indices to skip (e.g. '17,19,24,29')",
@@ -1201,6 +1339,16 @@ def main() -> None:
         raw_w3 = json.loads(args.w3_ops_json.read_text(encoding="utf-8"))
         w3_list = raw_w3["w3_ops"] if isinstance(raw_w3, dict) else raw_w3
         w3_ops_arg = {str(x) for x in w3_list}
+    w2_ops_arg: set[str] | None = None
+    if args.w2_ops_json is not None:
+        raw_w2 = json.loads(args.w2_ops_json.read_text(encoding="utf-8"))
+        w2_list = raw_w2["w2_ops"] if isinstance(raw_w2, dict) else raw_w2
+        w2_ops_arg = {str(x) for x in w2_list}
+    w1_ops_arg: set[str] | None = None
+    if args.w1_ops_json is not None:
+        raw_w1 = json.loads(args.w1_ops_json.read_text(encoding="utf-8"))
+        w1_list = raw_w1["w1_ops"] if isinstance(raw_w1, dict) else raw_w1
+        w1_ops_arg = {str(x) for x in w1_list}
     skip_layers_arg = [int(x.strip()) for x in str(args.skip_enc_layers).split(",") if x.strip()]
     export_cohere_bundle(
         args.model,
@@ -1228,6 +1376,12 @@ def main() -> None:
         decoder_q4_policy=args.decoder_q4_policy,
         w4_per_tensor_row_scale=args.w4_per_tensor_row_scale,
         w3_ops=w3_ops_arg,
+        w2_ops=w2_ops_arg,
+        w2_policy=args.w2_policy,
+        w2_group_size=args.w2_group_size,
+        w1_ops=w1_ops_arg,
+        w1_policy=args.w1_policy,
+        w1_group_size=args.w1_group_size,
         skip_enc_layers=skip_layers_arg or None,
         multifunction=args.multifunction,
         allow_missing_fp8_scales=args.allow_missing_fp8_scales,

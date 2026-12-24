@@ -691,6 +691,8 @@ class SimQuantMode(StrEnum):
     NONE = "none"
     BF16 = "bf16"
     BF16_MATRIX8 = "bf16_matrix8"
+    BF16_MATRIX4 = "bf16_matrix4"
+    BF16_W1A5 = "bf16_w1a5"
 
 
 def bf16_round_f64(w: np.ndarray) -> np.ndarray:
@@ -725,14 +727,78 @@ def matrix8_round_f64(w: np.ndarray) -> np.ndarray:
     return q * scales_f64
 
 
+def matrix4_round_f64(w: np.ndarray) -> np.ndarray:
+    """Block-64 symmetric INT4 (q in [-7, +7], FP16 per-block scale) quantization round-trip returned as FP64."""
+    arr = np.asarray(w, dtype=np.float64)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("matrix4_round_f64 received non-finite values")
+    if arr.ndim < 2 or arr.size == 0 or (arr.shape[-1] % 64) != 0:
+        return matrix8_round_f64(arr)
+    orig_shape = arr.shape
+    blks = arr.reshape(-1, arr.shape[-1] // 64, 64)
+    max_abs = np.max(np.abs(blks), axis=-1, keepdims=True)
+    scales_f16 = (max_abs / 7.0).astype(np.float16)
+    scales_f64 = scales_f16.astype(np.float64)
+    safe_s = np.where(scales_f64 > 0.0, scales_f64, 1.0)
+    q = np.clip(np.rint(blks / safe_s), -7.0, 7.0)
+    q = np.where(scales_f64 > 0.0, q, 0.0)
+    return (q * scales_f64).reshape(orig_shape)
+
+
+def matrix1_w1a5_round_f64(w: np.ndarray) -> np.ndarray:
+    """Block-64 SVID+FBI 1-bit quantization round-trip matching `quantize_matrix1_b64` / C++ `w1_b64_gemv.cpp`."""
+    arr_in = np.asarray(w, dtype=np.float64)
+    if not np.all(np.isfinite(arr_in)):
+        raise ValueError("matrix1_w1a5_round_f64 received non-finite values")
+    if arr_in.ndim != 2 or arr_in.size == 0 or (arr_in.shape[1] % 64) != 0:
+        return matrix4_round_f64(arr_in)
+    arr = np.ascontiguousarray(arr_in, dtype=np.float32)
+    rows, cols = arr.shape
+    n_blk = cols // 64
+    wg = arr.reshape(rows, n_blk, 64)
+    b1_f16 = np.mean(wg, axis=2).astype(np.float16)
+    b1 = b1_f16.astype(np.float32)[:, :, None]
+    wc = wg - b1
+    if not bool(np.any(arr != 0.0)):
+        return np.zeros((rows, cols), dtype=np.float64)
+    absw_pos = np.abs(wc).reshape(rows, cols) + np.float32(1e-8)
+    g1 = np.ones((cols,), dtype=np.float32)
+    for _ in range(12):
+        u = (absw_pos @ g1) / np.float32(max(float(np.dot(g1, g1)), 1e-12))
+        u = np.maximum(u, np.float32(1e-8))
+        g1 = (absw_pos.T @ u) / np.float32(max(float(np.dot(u, u)), 1e-12))
+        g1 = np.maximum(g1, np.float32(1e-6))
+    g_rms = float(np.sqrt(np.mean(g1.astype(np.float64) ** 2) + 1e-24))
+    g1_f16 = np.clip(g1 / max(g_rms, 1e-6), 1e-4, 65504.0).astype(np.float16)
+    gg = g1_f16.astype(np.float32).reshape(1, n_blk, 64)
+    den = np.sum(gg * gg, axis=2, keepdims=True) + np.float32(1e-12)
+    sgn = np.where(wc >= np.float32(0.0), np.float32(1.0), np.float32(-1.0))
+    s1_f16 = np.zeros((rows, n_blk), dtype=np.float16)
+    for _ in range(3):
+        raw_s = np.maximum(np.sum((wg - b1) * sgn * gg, axis=2, keepdims=True) / den, np.float32(0.0))
+        s1_f16 = raw_s[:, :, 0].astype(np.float16)
+        s1 = s1_f16.astype(np.float32)[:, :, None]
+        b1_f16 = np.mean(wg - s1 * sgn * gg, axis=2).astype(np.float16)
+        b1 = b1_f16.astype(np.float32)[:, :, None]
+        sgn = np.where(wg - b1 >= np.float32(0.0), np.float32(1.0), np.float32(-1.0))
+    raw_s = np.maximum(np.sum((wg - b1) * sgn * gg, axis=2, keepdims=True) / den, np.float32(0.0))
+    s1_f16 = raw_s[:, :, 0].astype(np.float16)
+    s1 = s1_f16.astype(np.float32)[:, :, None]
+    return (b1 + s1 * sgn * gg).reshape(rows, cols).astype(np.float64)
+
+
 def quantize_weight_f64(w: np.ndarray, mode: SimQuantMode) -> np.ndarray:
-    """Applies `SimQuantMode` quantization simulation cleanly to a weight array."""
+    """Applies SimQuantMode quantization simulation cleanly to a weight array."""
     if mode is SimQuantMode.NONE:
         return np.asarray(w, dtype=np.float64).copy()
     if mode is SimQuantMode.BF16:
         return bf16_round_f64(w)
     if mode is SimQuantMode.BF16_MATRIX8:
         return matrix8_round_f64(bf16_round_f64(w))
+    if mode is SimQuantMode.BF16_MATRIX4:
+        return matrix4_round_f64(bf16_round_f64(w))
+    if mode is SimQuantMode.BF16_W1A5:
+        return matrix1_w1a5_round_f64(bf16_round_f64(w))
     raise ValueError(f"Unsupported SimQuantMode: {mode!r}")
 
 
@@ -1170,6 +1236,8 @@ __all__ = [
     "collect_speech_covariances",
     "compute_nullspace_projector",
     "make_quant_simulated_overlay",
+    "matrix1_w1a5_round_f64",
+    "matrix4_round_f64",
     "matrix8_round_f64",
     "prepare_covariance",
     "quantize_weight_f64",

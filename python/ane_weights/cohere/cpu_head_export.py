@@ -18,12 +18,16 @@ import numpy as np
 
 from ane_weights.cohere.hf_bundle import is_valid_sha256_hex
 from ane_weights.cohere.quant_pack import (
+    dequantize_matrix1_b64,
     dequantize_matrix4_b64,
+    quantize_matrix1_b64,
     quantize_matrix4_b64,
     quantize_matrix8_i8,
 )
 from ane_weights.cohere.spec import (
+    COHERE_DECODER_W1A5_SITES,
     COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS,
+    DECODER_SWIGLU_GAUGE,
     CohereConfig,
     DecoderQ4Policy,
     ane_rmsnorm_exponent_gauge,
@@ -31,6 +35,7 @@ from ane_weights.cohere.spec import (
     cpu_head_schema_for_policy,
     decoder_q4_policy_for_schema,
     expected_cpu_head_keys_for_policy,
+    is_decoder_w1a5_layer,
     resolve_control_vocab,
     resolve_decoder_q4_policy,
     validate_control_token_vitality,
@@ -56,11 +61,14 @@ def export_cpu_head_and_vocab(
     decoder_q4: bool = False,
     decoder_q4_policy: DecoderQ4Policy | str | None = None,
     skipped_encoder_layers: Sequence[int] | None = None,
+    decoder_swiglu_gauge: float = DECODER_SWIGLU_GAUGE,
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Writes `cpu_head.safetensors` (v2, v3, or v3_hybrid + Matrix8 lm_head + FP32 special embeds)
+    """Writes `cpu_head.safetensors` (v2, v3, v3_hybrid, or v4_w1a5 + Matrix8 lm_head + FP32 special embeds)
     and `cohere_vocab.json`."""
     from safetensors.numpy import save_file
 
+    if not (np.isfinite(decoder_swiglu_gauge) and decoder_swiglu_gauge > 0.0):
+        raise ValueError(f"decoder_swiglu_gauge must be finite and > 0, got {decoder_swiglu_gauge}")
     policy = resolve_decoder_q4_policy(decoder_q4=decoder_q4, decoder_q4_policy=decoder_q4_policy)
     if "dec.lm_head.q" in weights:
         raise ValueError("Refusing to export cpu_head from an already-quantized cpu_head mapping")
@@ -82,8 +90,22 @@ def export_cpu_head_and_vocab(
         cpu_tensors[base + ".scale"] = sc
 
     def put_layer_linear(base: str, mat: np.ndarray) -> None:
-        use_q4 = policy is DecoderQ4Policy.ALL or (
-            policy is DecoderQ4Policy.KEEP_FFN_DOWN_I8 and not base.endswith(".ffn.down")
+        _, li_str, site = base.split(".", 2)
+        if (
+            policy is DecoderQ4Policy.HYBRID_W1A5
+            and site in COHERE_DECODER_W1A5_SITES
+            and is_decoder_w1a5_layer(int(li_str), cfg.dec_layers)
+        ):
+            w1, s1, b1, g1 = quantize_matrix1_b64(mat)
+            cpu_tensors[base + ".w1"] = w1
+            cpu_tensors[base + ".s1"] = s1
+            cpu_tensors[base + ".b1"] = b1
+            cpu_tensors[base + ".g1"] = g1
+            return
+        use_q4 = (
+            policy is DecoderQ4Policy.ALL
+            or policy is DecoderQ4Policy.HYBRID_W1A5
+            or (policy is DecoderQ4Policy.KEEP_FFN_DOWN_I8 and site != "ffn.down")
         )
         if use_q4:
             q4, s4 = quantize_matrix4_b64(mat)
@@ -160,9 +182,13 @@ def export_cpu_head_and_vocab(
         )
 
         cpu_tensors[op + "ffn_norm"] = np.ascontiguousarray(weights[lp + "ffn_norm.weight"].astype(np.float32))
-        gu = np.concatenate([weights[lp + "ffn.gate_proj.weight"], weights[lp + "ffn.up_proj.weight"]], axis=0)
+        inv_dec_gauge = np.float32(1.0 / float(decoder_swiglu_gauge))
+        dec_gauge_f32 = np.float32(float(decoder_swiglu_gauge))
+        gu = np.concatenate(
+            [weights[lp + "ffn.gate_proj.weight"], weights[lp + "ffn.up_proj.weight"] * inv_dec_gauge], axis=0
+        )
         put_layer_linear(op + "ffn.gu", gu)
-        put_layer_linear(op + "ffn.down", weights[lp + "ffn.down_proj.weight"])
+        put_layer_linear(op + "ffn.down", weights[lp + "ffn.down_proj.weight"] * dec_gauge_f32)
 
     schema_version, quant_format = cpu_head_schema_for_policy(policy)
     expected_keys = expected_cpu_head_keys_for_policy(cfg, policy)
@@ -183,6 +209,7 @@ def export_cpu_head_and_vocab(
         "schema_version": schema_version,
         "quant_format": quant_format,
         "ane_residual_scale": str(res_scale),
+        "decoder_swiglu_gauge": str(float(decoder_swiglu_gauge)),
     }
     effective_meta = source_meta if source_meta is not None else getattr(weights, "metadata", None)
     if isinstance(effective_meta, Mapping) and DERIVED_META_KEY in effective_meta:
@@ -283,18 +310,30 @@ def map_hf_decoder_key_to_cpu_head_keys(
             "cannot reconcile against unedited stock encoder export"
         )
     eff_policy = policy if policy is not None else (DecoderQ4Policy.ALL if is_v3 else DecoderQ4Policy.NONE)
-    use_q4 = eff_policy is not DecoderQ4Policy.NONE
-    q_suf, s_suf = (".q4", ".s4") if use_q4 else (".q", ".scale")
-    down_q_suf, down_s_suf = (".q4", ".s4") if eff_policy is DecoderQ4Policy.ALL else (".q", ".scale")
+
+    def _site_keys(li_idx: int, site_name: str) -> tuple[str, ...]:
+        base = f"dec.{li_idx}.{site_name}"
+        if (
+            eff_policy is DecoderQ4Policy.HYBRID_W1A5
+            and site_name in COHERE_DECODER_W1A5_SITES
+            and is_decoder_w1a5_layer(li_idx, cfg.dec_layers)
+        ):
+            return (base + ".w1", base + ".s1", base + ".b1", base + ".g1")
+        if (
+            eff_policy is DecoderQ4Policy.ALL
+            or eff_policy is DecoderQ4Policy.HYBRID_W1A5
+            or (eff_policy is DecoderQ4Policy.KEEP_FFN_DOWN_I8 and site_name != "ffn.down")
+        ):
+            return (base + ".q4", base + ".s4")
+        return (base + ".q", base + ".scale")
+
     sub = hf_key[len(prefix) :]
     if sub == "embedding.token_embedding.weight":
         return ("dec.lm_head.q", "dec.lm_head.scale", "dec.embed_special.vecs")
     if sub == "final_norm.weight":
         return ("dec.final_norm",)
     if sub == "encoder_bridge.weight":
-        return tuple(
-            k for i in range(cfg.dec_layers) for k in (f"dec.{i}.cross.kv{q_suf}", f"dec.{i}.cross.kv{s_suf}")
-        )
+        return tuple(k for i in range(cfg.dec_layers) for k in _site_keys(i, "cross.kv"))
     parts = sub.split(".")
     if len(parts) >= 4 and parts[0] == "layers" and parts[1].isdigit():
         li = int(parts[1])
@@ -303,23 +342,23 @@ def map_hf_decoder_key_to_cpu_head_keys(
         tail = ".".join(parts[2:])
         table: dict[str, tuple[str, ...]] = {
             "self_norm.weight": (f"dec.{li}.self_norm",),
-            "self_attention.q_proj.weight": (f"dec.{li}.self.qkv{q_suf}", f"dec.{li}.self.qkv{s_suf}"),
-            "self_attention.k_proj.weight": (f"dec.{li}.self.qkv{q_suf}", f"dec.{li}.self.qkv{s_suf}"),
-            "self_attention.v_proj.weight": (f"dec.{li}.self.qkv{q_suf}", f"dec.{li}.self.qkv{s_suf}"),
-            "self_attention.o_proj.weight": (f"dec.{li}.self.o{q_suf}", f"dec.{li}.self.o{s_suf}"),
+            "self_attention.q_proj.weight": _site_keys(li, "self.qkv"),
+            "self_attention.k_proj.weight": _site_keys(li, "self.qkv"),
+            "self_attention.v_proj.weight": _site_keys(li, "self.qkv"),
+            "self_attention.o_proj.weight": _site_keys(li, "self.o"),
             "self_attention.q_norm.weight": (f"dec.{li}.self.qn",),
             "self_attention.k_norm.weight": (f"dec.{li}.self.kn",),
             "cross_norm.weight": (f"dec.{li}.cross_norm",),
-            "cross_attention.q_proj.weight": (f"dec.{li}.cross.q{q_suf}", f"dec.{li}.cross.q{s_suf}"),
-            "cross_attention.k_proj.weight": (f"dec.{li}.cross.kv{q_suf}", f"dec.{li}.cross.kv{s_suf}"),
-            "cross_attention.v_proj.weight": (f"dec.{li}.cross.kv{q_suf}", f"dec.{li}.cross.kv{s_suf}"),
-            "cross_attention.o_proj.weight": (f"dec.{li}.cross.o{q_suf}", f"dec.{li}.cross.o{s_suf}"),
+            "cross_attention.q_proj.weight": _site_keys(li, "cross.q"),
+            "cross_attention.k_proj.weight": _site_keys(li, "cross.kv"),
+            "cross_attention.v_proj.weight": _site_keys(li, "cross.kv"),
+            "cross_attention.o_proj.weight": _site_keys(li, "cross.o"),
             "cross_attention.q_norm.weight": (f"dec.{li}.cross.qn",),
             "cross_attention.k_norm.weight": (f"dec.{li}.cross.kn",),
             "ffn_norm.weight": (f"dec.{li}.ffn_norm",),
-            "ffn.gate_proj.weight": (f"dec.{li}.ffn.gu{q_suf}", f"dec.{li}.ffn.gu{s_suf}"),
-            "ffn.up_proj.weight": (f"dec.{li}.ffn.gu{q_suf}", f"dec.{li}.ffn.gu{s_suf}"),
-            "ffn.down_proj.weight": (f"dec.{li}.ffn.down{down_q_suf}", f"dec.{li}.ffn.down{down_s_suf}"),
+            "ffn.gate_proj.weight": _site_keys(li, "ffn.gu"),
+            "ffn.up_proj.weight": _site_keys(li, "ffn.gu"),
+            "ffn.down_proj.weight": _site_keys(li, "ffn.down"),
         }
         if tail in table:
             return table[tail]
@@ -370,13 +409,20 @@ def verify_and_extract_derived_head_deltas(
             raise TypeError("vocab_payload must contain mapping control_ids and sequence pieces")
         audit_cohere_cpu_head_v2(tmp_cand, cfg, control_ids, pieces)
 
+        cand_gauge = float(c_meta.get("decoder_swiglu_gauge", "1.0"))
         ref_head_path = stock_head_path
         stock_hdr, stock_off = read_safetensors_header(ref_head_path)
         stock_meta = stock_hdr.get("__metadata__") or {}
-        if stock_meta.get("schema_version") != cand_schema:
+        stock_gauge = float(stock_meta.get("decoder_swiglu_gauge", "1.0"))
+        if stock_meta.get("schema_version") != cand_schema or stock_gauge != cand_gauge:
             tmp_ref_dir = Path(tempfile.mkdtemp(prefix="cohere_stock_ref_"))
             export_cpu_head_and_vocab(
-                model_dir, stock_weights, cfg, tmp_ref_dir, decoder_q4_policy=cand_policy
+                model_dir,
+                stock_weights,
+                cfg,
+                tmp_ref_dir,
+                decoder_q4_policy=cand_policy,
+                decoder_swiglu_gauge=cand_gauge,
             )
             ref_head_path = tmp_ref_dir / "cpu_head.safetensors"
             stock_hdr, stock_off = read_safetensors_header(ref_head_path)
@@ -445,6 +491,8 @@ def verify_and_extract_derived_head_deltas(
                         mq = c_sf.get_tensor(mapped[0]).astype(np.float32)
                         ms = c_sf.get_tensor(mapped[1]).astype(np.float32)
                         w_deq = mq * ms[:, None]
+                        if base_name.endswith(".ffn.down"):
+                            w_deq = w_deq / np.float32(cand_gauge)
                         w_stk = np.asarray(stock_weights[hf_key], dtype=np.float32)
                         if w_deq.shape == w_stk.shape:
                             deltas[hf_key] = w_deq - w_stk
@@ -452,6 +500,20 @@ def verify_and_extract_derived_head_deltas(
                     base_name = mapped[0][:-3]
                     if base_name.endswith((".ffn.down", ".self.o", ".cross.o", ".cross.q")):
                         w_deq = dequantize_matrix4_b64(c_sf.get_tensor(mapped[0]), c_sf.get_tensor(mapped[1]))
+                        if base_name.endswith(".ffn.down"):
+                            w_deq = w_deq / np.float32(cand_gauge)
+                        w_stk = np.asarray(stock_weights[hf_key], dtype=np.float32)
+                        if w_deq.shape == w_stk.shape:
+                            deltas[hf_key] = w_deq - w_stk
+                elif len(mapped) == 4 and mapped[0].endswith(".w1"):
+                    base_name = mapped[0][:-3]
+                    if base_name.endswith(".self.o"):
+                        w_deq = dequantize_matrix1_b64(
+                            c_sf.get_tensor(mapped[0]),
+                            c_sf.get_tensor(mapped[1]),
+                            c_sf.get_tensor(mapped[2]),
+                            c_sf.get_tensor(mapped[3]),
+                        )
                         w_stk = np.asarray(stock_weights[hf_key], dtype=np.float32)
                         if w_deq.shape == w_stk.shape:
                             deltas[hf_key] = w_deq - w_stk
@@ -645,7 +707,8 @@ def reconcile_derived_cpu_head(
             verified_deltas = deltas
 
     if verified_payload is not None and verified_label is not None:
-        if verified_schema == target_schema:
+        verified_gauge = float(verified_meta.get("decoder_swiglu_gauge", "1.0"))
+        if verified_schema == target_schema and verified_gauge == float(DECODER_SWIGLU_GAUGE):
             tmp_out = out_dir / ".cpu_head.reconciled.tmp"
             if isinstance(verified_payload, Path):
                 shutil.copyfile(verified_payload, tmp_out)

@@ -1116,3 +1116,341 @@ def test_weight_guard_coreml_q8_lut_invariants_and_0644_atomic_permissions(tmp_p
     )
     rep_bimodal = audit_weight_artifact(bimodal_kv, ane_fp16=True, strict_trained=True)
     assert rep_bimodal["passed"] is True, f"bimodal .s4 scales falsely rejected: {rep_bimodal}"
+
+
+def test_ane_binary_point_guard_lut_dedup_decoder_gauge_w2_and_w1a5(tmp_path: Path) -> None:
+    from ane_weights.cohere.cpu_head_export import export_cpu_head_and_vocab
+    from ane_weights.cohere.quant_pack import (
+        dequantize_matrix1_b64,
+        exact_q2_lut_fn,
+        pack_q4_lut_tensor,
+        quantize_matrix1_b64,
+    )
+    from ane_weights.cohere.spec import (
+        DECODER_SWIGLU_GAUGE,
+        DecoderQ4Policy,
+        PrecisionTier,
+        estimate_bundle_footprint_bytes,
+        validate_encoder_op_precision_tiers,
+    )
+    from ane_weights.gptq import gptq_quantize_matrix
+    from ane_weights.safetensors_io import read_safetensors_metadata
+    from ane_weights.weight_guard_cli import audit_weight_artifact
+
+    # 1. CoreML private [ANEBinaryPoint = int32(B)] fails closed across weight_guard_cli, mil_audit, and cohere.audit.
+    pt = _load_pipeline_test_module()
+    b_bp = pt._make_synthetic_cohere_bundle(tmp_path / "bp_bundle", precision="q4", buckets=(16,))
+    mil_p = b_bp / "encoder_t16.mlmodelc" / "model.mil"
+    orig_mil = mil_p.read_text(encoding="utf-8")
+    mil_p.write_text(orig_mil.replace("program(1.3)", "program(1.3) [ANEBinaryPoint = int32(20)]", 1), encoding="utf-8")
+    wg_bp = audit_weight_artifact(b_bp, ane_fp16=True)
+    assert wg_bp["passed"] is False
+    assert any(i["code"] == "forbidden_ane_binary_point" for i in wg_bp["blocking_issues"])
+    with pytest.raises(ValueError, match="ANEBinaryPoint"):
+        audit_coreml_bundle_mil(b_bp)
+    with pytest.raises(ValueError, match="ANEBinaryPoint"):
+        verify_cohere_bundle(b_bp, verify_sha256=False)
+
+    # 2. GPTQ cluster splitter reclaims unused LUT centroid slots (0 duplicate_lut_centroids) for 2-bit and 4-bit.
+    rng = np.random.default_rng(20261223)
+    w_skew = (rng.normal(0.0, 0.01, size=(32, 64)) ** 3).astype(np.float32)
+    w_skew[0, 0] = 2.5
+    w_skew[0, 1] = -2.5
+    h_id = np.eye(64, dtype=np.float64)
+    for k_lut in (4, 16):
+        q_out = gptq_quantize_matrix(w_skew, h_id, "q4", group_size=32, n_centroids=k_lut).astype(np.float16)
+        lut_f16, packed_u4, shape, gs = pack_q4_lut_tensor(q_out, group_size=32, n_centroids=k_lut)
+        assert lut_f16.shape == (1, k_lut) and shape == (32, 64) and gs == 32 and packed_u4.size == 1024
+        assert np.unique(lut_f16[0]).size == k_lut, f"Expected {k_lut} unique LUT centroids, got {lut_f16[0]}"
+    lut2, idx2 = exact_q2_lut_fn(np.array([[-1.0, -0.2, 0.2, 1.0]], dtype=np.float16))
+    assert lut2.shape == (4,) and int(np.max(idx2)) <= 3
+
+    # 3. Matrix1 SVID+FBI round-trip + DECODER_SWIGLU_GAUGE = 8.0 + HYBRID_W1A5 cpu_head export & strict audit.
+    w_g = rng.normal(0.0, 0.05, size=(67, 128)).astype(np.float32) * np.linspace(0.5, 2.5, 128, dtype=np.float32)
+    w1, s1, b1, g1 = quantize_matrix1_b64(w_g)
+    assert w1.shape == (3, 2 * 256) and s1.shape == (67, 2) and b1.shape == (67, 2) and g1.shape == (128,)
+    w_rec = dequantize_matrix1_b64(w1, s1, b1, g1)
+    cos_1b = float(np.sum(w_g * w_rec) / (np.linalg.norm(w_g) * np.linalg.norm(w_rec)))
+    assert cos_1b > 0.60
+
+    assert DECODER_SWIGLU_GAUGE == 8.0
+    model_dir = pt._make_minimal_cohere_checkpoint_dir(tmp_path / "src_m", filename="model.stock.safetensors")
+    cfg_m = pt.inspect_cohere_checkpoint(model_dir).config
+    # Expand dimensions to multiples of 64 so Matrix4/Matrix1 block-64 export runs end-to-end.
+    cfg_64 = CohereConfig(
+        enc_hidden=64,
+        enc_layers=2,
+        enc_heads=2,
+        enc_ffn=128,
+        mel_bins=128,
+        subsampling_channels=256,
+        dec_hidden=64,
+        dec_layers=1,
+        dec_q_heads=2,
+        dec_kv_heads=1,
+        dec_head_dim=32,
+        dec_ffn=128,
+        dec_vocab=cfg_m.dec_vocab,
+    )
+    raw_st = load_file(model_dir / "model.stock.safetensors")
+    emb_src = raw_st["transf_decoder._decoder.embedding.token_embedding.weight"]
+    emb_64 = np.zeros((cfg_m.dec_vocab, 64), dtype=np.float32)
+    emb_64[:, : emb_src.shape[1]] = emb_src
+    emb_64[:, emb_src.shape[1] :] = rng.normal(0.0, 0.05, size=(cfg_m.dec_vocab, 64 - emb_src.shape[1])).astype(
+        np.float32
+    )
+    weights_64: dict[str, np.ndarray] = {
+        "preprocessor.featurizer.fb": rng.uniform(0.01, 1.0, size=(128, 257)).astype(np.float32),
+        "preprocessor.featurizer.window": np.hanning(400).astype(np.float32),
+        "encoder.pre_encode.conv.0.weight": rng.normal(0, 0.05, (256, 1, 3, 3)).astype(np.float32),
+        "encoder.pre_encode.conv.0.bias": np.zeros((256,), dtype=np.float32),
+        "encoder.pre_encode.conv.2.weight": rng.normal(0, 0.05, (256, 1, 3, 3)).astype(np.float32),
+        "encoder.pre_encode.conv.2.bias": np.zeros((256,), dtype=np.float32),
+        "encoder.pre_encode.conv.3.weight": rng.normal(0, 0.05, (256, 256, 1, 1)).astype(np.float32),
+        "encoder.pre_encode.conv.3.bias": np.zeros((256,), dtype=np.float32),
+        "encoder.pre_encode.conv.5.weight": rng.normal(0, 0.05, (256, 1, 3, 3)).astype(np.float32),
+        "encoder.pre_encode.conv.5.bias": np.zeros((256,), dtype=np.float32),
+        "encoder.pre_encode.conv.6.weight": rng.normal(0, 0.05, (256, 256, 1, 1)).astype(np.float32),
+        "encoder.pre_encode.conv.6.bias": np.zeros((256,), dtype=np.float32),
+        "encoder.pre_encode.out.weight": rng.normal(0, 0.02, (64, 4096)).astype(np.float32),
+        "encoder.pre_encode.out.bias": np.zeros((64,), dtype=np.float32),
+        "transf_decoder._decoder.embedding.token_embedding.weight": emb_64,
+        "transf_decoder._decoder.encoder_bridge.weight": np.eye(64, 64, dtype=np.float32),
+        "transf_decoder._decoder.final_norm.weight": np.ones((64,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.self_norm.weight": np.ones((64,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.self_attention.q_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.self_attention.k_proj.weight": rng.normal(0, 0.1, (32, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.self_attention.v_proj.weight": rng.normal(0, 0.1, (32, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.self_attention.o_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.self_attention.q_norm.weight": np.ones((32,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.self_attention.k_norm.weight": np.ones((32,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.cross_norm.weight": np.ones((64,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.cross_attention.q_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.cross_attention.k_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.cross_attention.v_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.cross_attention.o_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.cross_attention.q_norm.weight": np.ones((32,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.cross_attention.k_norm.weight": np.ones((32,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.ffn_norm.weight": np.ones((64,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.ffn.gate_proj.weight": rng.normal(0, 0.1, (128, 64)).astype(np.float32),
+        "transf_decoder._decoder.layers.0.ffn.up_proj.weight": rng.normal(0, 0.4, (128, 64)).astype(np.float32),
+        "transf_decoder._decoder.layers.0.ffn.down_proj.weight": rng.normal(0, 0.007, (64, 128)).astype(np.float32),
+    }
+    out_v4 = tmp_path / "out_v4"
+    export_cpu_head_and_vocab(
+        model_dir,
+        weights_64,
+        cfg_64,
+        out_v4,
+        decoder_q4_policy=DecoderQ4Policy.HYBRID_W1A5,
+    )
+    meta_v4 = read_safetensors_metadata(out_v4 / "cpu_head.safetensors")
+    assert meta_v4["schema_version"] == "cohere_cpu_head_v4_w1a5"
+    assert meta_v4["decoder_swiglu_gauge"] == "8.0"
+    wg_v4 = audit_weight_artifact(out_v4 / "cpu_head.safetensors", ane_fp16=True, strict_trained=True)
+    assert wg_v4["passed"] is True, f"v4_w1a5 failed strict weight_guard: {wg_v4}"
+
+    # 4. PrecisionTier.W2_LUT & HYBRID_W1A5 footprint & op-tier validation.
+    fp_i8 = estimate_bundle_footprint_bytes(CohereConfig.cohere_2b(), decoder_q4_policy=DecoderQ4Policy.NONE)
+    fp_q4 = estimate_bundle_footprint_bytes(CohereConfig.cohere_2b(), decoder_q4_policy=DecoderQ4Policy.ALL)
+    fp_w1 = estimate_bundle_footprint_bytes(CohereConfig.cohere_2b(), decoder_q4_policy=DecoderQ4Policy.HYBRID_W1A5)
+    assert fp_w1["decoder_body_bytes"] < fp_q4["decoder_body_bytes"] - 19_000_000
+    assert fp_w1["decoder_body_bytes"] < fp_i8["decoder_body_bytes"] - 80_000_000
+    res_tiers = validate_encoder_op_precision_tiers(
+        {
+            "l0_ff1_gu": PrecisionTier.Q8_CHANNEL,
+            "l1_ff1_gu": PrecisionTier.W2_LUT,
+            "l2_ff1_gu": PrecisionTier.W1_LUT,
+        },
+        {"l0_ff1_gu": 10.0, "l1_ff1_gu": 12.0, "l2_ff1_gu": 15.0},
+        precision="q4",
+    )
+    assert res_tiers["tier_counts"]["w2_lut"] == 1 and res_tiers["tier_counts"]["w1_lut"] == 1
+
+    # 5. 1-Bit statistical weight tests (rank-1 Rademacher Matrix1, partial bit-collapse, bimodal QAT float pass)
+    from ane_weights.cohere.qat_heal import heal_encoder_bridge_procrustes, qat_retrain_conformer_layers
+    from ane_weights.cohere.quant_pack import exact_q1_lut_fn
+    from ane_weights.interp.solver import SimQuantMode, quantize_weight_f64
+
+    lut1, idx1 = exact_q1_lut_fn(np.array([[-0.5, 0.5, -0.5, 0.5]], dtype=np.float16))
+    assert lut1.shape == (2,) and int(np.max(idx1)) <= 1
+    p_lut1, p_u4_1, p_sh1, p_gs1 = pack_q4_lut_tensor(
+        np.where(rng.standard_normal((8, 64)) >= 0.0, 0.25, -0.25).astype(np.float16),
+        group_size=1,
+        n_centroids=2,
+    )
+    assert p_lut1.shape == (8, 2) and p_sh1 == (8, 64) and p_gs1 == 1 and p_u4_1.size == 256
+
+    u_sgn = np.where(np.arange(32) % 2 == 0, 1.0, -1.0)[:, None].astype(np.float32)
+    v_sgn = np.where(np.arange(64) % 2 == 0, 1.0, -1.0)[None, :].astype(np.float32)
+    r1_w1, r1_s1, r1_b1, r1_g1 = quantize_matrix1_b64(0.15 * (u_sgn @ v_sgn))
+    r1_m1_path = tmp_path / "m1_rademacher_rank1.safetensors"
+    save_file(
+        {
+            "dec.1.self.o.w1": r1_w1,
+            "dec.1.self.o.s1": r1_s1,
+            "dec.1.self.o.b1": r1_b1,
+            "dec.1.self.o.g1": r1_g1,
+        },
+        str(r1_m1_path),
+    )
+    wg_m1_r1 = audit_weight_artifact(r1_m1_path, ane_fp16=True, strict_trained=True)
+    assert wg_m1_r1["passed"] is False
+    assert any(i["code"] == "rank1_spectral_collapse" for i in wg_m1_r1["blocking_issues"])
+
+    qat_f_path = tmp_path / "bimodal_qat_float.safetensors"
+    save_file(
+        {
+            "enc.0.a.weight": (
+                np.where(rng.standard_normal((32, 32)) >= 0.0, 0.11, -0.11) * np.linspace(0.8, 1.2, 32)[:, None]
+            ).astype(np.float32),
+            "enc.0.b.weight": (
+                np.where(rng.standard_normal((32, 32)) >= 0.0, 0.08, -0.08) * np.linspace(0.7, 1.3, 32)[None, :]
+            ).astype(np.float32),
+        },
+        str(qat_f_path),
+    )
+    assert audit_weight_artifact(qat_f_path, ane_fp16=True, strict_trained=True)["passed"] is True
+
+    w_sim = rng.normal(0.0, 0.08, size=(32, 64))
+    q_m4 = quantize_weight_f64(w_sim, SimQuantMode.BF16_MATRIX4)
+    q_m1 = quantize_weight_f64(w_sim, SimQuantMode.BF16_W1A5)
+    assert q_m4.shape == (32, 64) and q_m1.shape == (32, 64)
+    assert float(np.sum(w_sim * q_m1) / (np.linalg.norm(w_sim) * np.linalg.norm(q_m1))) > 0.65
+
+    w_br = rng.normal(0.0, 0.05, size=(32, 64)).astype(np.float32)
+    ht_frames = [rng.normal(0.0, 1.0, size=(80, 64)).astype(np.float32) for _ in range(3)]
+    rot_drift = np.eye(64, dtype=np.float32) + np.float32(0.18) * rng.normal(0.0, 0.2, size=(64, 64)).astype(
+        np.float32
+    )
+    hs_frames = [h @ rot_drift + rng.normal(0.0, 0.05, size=h.shape).astype(np.float32) for h in ht_frames]
+    br_res = heal_encoder_bridge_procrustes(
+        w_br, hs_frames[:2], ht_frames[:2], student_val=hs_frames[2:], teacher_val=ht_frames[2:]
+    )
+    assert br_res.promoted is True and br_res.val_rel_err_after < br_res.val_rel_err_before
+
+    cfg_qat = CohereConfig(enc_hidden=64, enc_layers=1, enc_heads=2, enc_ffn=128)
+    p0 = "encoder.layers.0."
+    w_qat: dict[str, np.ndarray] = {
+        p0 + "norm_feed_forward1.weight": np.ones(64, dtype=np.float32),
+        p0 + "feed_forward1.gate_proj.weight": rng.normal(0, 0.12, (128, 64)).astype(np.float32),
+        p0 + "feed_forward1.gate_proj.bias": np.zeros(128, dtype=np.float32),
+        p0 + "feed_forward1.up_proj.weight": rng.normal(0, 0.12, (128, 64)).astype(np.float32),
+        p0 + "feed_forward1.up_proj.bias": np.zeros(128, dtype=np.float32),
+        p0 + "feed_forward1.down_proj.weight": rng.normal(0, 0.08, (64, 128)).astype(np.float32),
+        p0 + "feed_forward1.down_proj.bias": np.zeros(64, dtype=np.float32),
+        p0 + "norm_self_att.weight": np.ones(64, dtype=np.float32),
+        p0 + "self_attn.linear_q.weight": rng.normal(0, 0.12, (64, 64)).astype(np.float32),
+        p0 + "self_attn.linear_k.weight": rng.normal(0, 0.12, (64, 64)).astype(np.float32),
+        p0 + "self_attn.linear_v.weight": rng.normal(0, 0.12, (64, 64)).astype(np.float32),
+        p0 + "self_attn.q_norm.weight": np.ones(32, dtype=np.float32),
+        p0 + "self_attn.k_norm.weight": np.ones(32, dtype=np.float32),
+        p0 + "self_attn.linear_out.weight": rng.normal(0, 0.10, (64, 64)).astype(np.float32),
+        p0 + "self_attn.linear_out.bias": np.zeros(64, dtype=np.float32),
+        p0 + "norm_conv.weight": np.ones(64, dtype=np.float32),
+        p0 + "conv.pointwise_conv1.weight": rng.normal(0, 0.12, (128, 64, 1)).astype(np.float32),
+        p0 + "conv.pointwise_conv1.bias": np.zeros(128, dtype=np.float32),
+        p0 + "conv.depthwise_conv.weight": rng.normal(0, 0.10, (64, 1, 9)).astype(np.float32),
+        p0 + "conv.depthwise_conv.bias": np.zeros(64, dtype=np.float32),
+        p0 + "conv.batch_norm.weight": np.ones(64, dtype=np.float32),
+        p0 + "conv.batch_norm.bias": np.zeros(64, dtype=np.float32),
+        p0 + "conv.batch_norm.running_mean": np.zeros(64, dtype=np.float32),
+        p0 + "conv.batch_norm.running_var": np.ones(64, dtype=np.float32),
+        p0 + "conv.pointwise_conv2.weight": rng.normal(0, 0.10, (64, 64, 1)).astype(np.float32),
+        p0 + "conv.pointwise_conv2.bias": np.zeros(64, dtype=np.float32),
+        p0 + "norm_feed_forward2.weight": np.ones(64, dtype=np.float32),
+        p0 + "feed_forward2.gate_proj.weight": rng.normal(0, 0.12, (128, 64)).astype(np.float32),
+        p0 + "feed_forward2.gate_proj.bias": np.zeros(128, dtype=np.float32),
+        p0 + "feed_forward2.up_proj.weight": rng.normal(0, 0.12, (128, 64)).astype(np.float32),
+        p0 + "feed_forward2.up_proj.bias": np.zeros(128, dtype=np.float32),
+        p0 + "feed_forward2.down_proj.weight": rng.normal(0, 0.08, (64, 128)).astype(np.float32),
+        p0 + "feed_forward2.down_proj.bias": np.zeros(64, dtype=np.float32),
+    }
+    tiers_1b = {
+        f"l0_{s}": PrecisionTier.W1_LUT
+        for s in ("ff1_gu", "ff1_down", "qkv", "att_out", "pw1", "pw2", "ff2_gu", "ff2_down")
+    }
+    h_init_qat = [rng.normal(0, 1.0, (24, 64)).astype(np.float32) for _ in range(3)]
+    from ane_weights.cohere.qat_heal import project_distinct_fp16_lut, ste_free_row_lut_quantize
+
+    dup_c = np.array([[0.10, 0.10, 0.10, 0.10], [-0.25, -0.25, 0.25, 0.25]], dtype=np.float32)
+    proj_c = project_distinct_fp16_lut(dup_c)
+    assert proj_c.dtype == np.float16 and proj_c.shape == (2, 4)
+    assert all(np.unique(proj_c[r]).size == 4 for r in range(2))
+    wq_f, cq_f, idx_f, _, bw_f = ste_free_row_lut_quantize(rng.normal(0, 0.2, (2, 32)).astype(np.float32), dup_c)
+    assert wq_f.shape == (2, 32) and cq_f.shape == (2, 4) and idx_f.max() <= 3 and np.all(bw_f > 0)
+
+    packed_1b, biases_1b, norms_1b, qat_rep = qat_retrain_conformer_layers(
+        w_qat, cfg_qat, h_init_qat, tiers_1b, steps_per_layer=16, batch_clips=3
+    )
+    assert len(packed_1b) == 8 and len(biases_1b) == 7 and len(norms_1b) == 4
+    assert qat_rep["validated_on_holdout"] is False
+    assert qat_rep["mean_rel_mse_after"] < qat_rep["mean_rel_mse_before"]
+
+    # 6. Regression checks: matrix1_w1a5_round_f64 exact parity, QAT holdout + post-scale distinct centroids,
+    #    encoder_gptq w1_group_rows validation, and mil_encoder rejecting W1_LUT with per_tensor w4_row_scales.
+    from ane_weights.cohere.encoder_gptq import run_sequential_cohere_gptq_w4
+    from ane_weights.cohere.mil_encoder import build_stage_mil_program, compress_cohere_encoder
+    from ane_weights.cohere.quant_pack import dequantize_matrix1_b64
+
+    w_par = rng.normal(0.0, 0.08, size=(32, 128)).astype(np.float32)
+    w_ref_deq = dequantize_matrix1_b64(*quantize_matrix1_b64(w_par)).astype(np.float64)
+    w_sim_deq = quantize_weight_f64(w_par, SimQuantMode.BF16_W1A5)
+    # matrix1_w1a5_round_f64 matches quantize_matrix1_b64 on FP32 inputs (quantize_weight_f64 applies BF16 pre-round).
+    from ane_weights.interp.solver import matrix1_w1a5_round_f64
+
+    np.testing.assert_allclose(matrix1_w1a5_round_f64(w_par), w_ref_deq, rtol=0.0, atol=0.0)
+    assert w_sim_deq.shape == w_par.shape
+
+    h_val_qat = [rng.normal(0, 1.0, (24, 64)).astype(np.float32) for _ in range(2)]
+    cfg_small_scale = CohereConfig(enc_hidden=64, enc_layers=1, enc_heads=2, enc_ffn=128)
+    packed_val, _, _, qat_val_rep = qat_retrain_conformer_layers(
+        w_qat, cfg_small_scale, h_init_qat, tiers_1b, val_hidden_states=h_val_qat, steps_per_layer=6, batch_clips=3
+    )
+    assert qat_val_rep["validated_on_holdout"] is True
+    assert "val_rel_mse_before" in qat_val_rep["layers"]["l0"]
+    assert "val_rel_mse_after" in qat_val_rep["layers"]["l0"]
+    # Exported ANE centroids must stay strictly distinct even for scaled ops (ff1_down/ff2_down/pw2).
+    for op_k_check in ("l0_ff1_down", "l0_ff2_down", "l0_pw2", "l0_att_out", "l0_qkv"):
+        lut_exported, _ = packed_val.unpack_lut_and_indices(op_k_check)
+        for r_i in range(lut_exported.shape[0]):
+            assert np.unique(lut_exported[r_i]).size == 2, f"{op_k_check} row {r_i} collapsed after scaling"
+
+    with pytest.raises(ValueError, match="Invalid GPTQ block/group/centroid config"):
+        run_sequential_cohere_gptq_w4(
+            w_qat,
+            cfg_qat,
+            initial_hidden_states=h_init_qat,
+            q4_plan={k: (v, "w1_lut_test") for k, v in tiers_1b.items()},
+            w1_group_rows=0,
+        )
+
+    stage_mil = build_stage_mil_program(
+        w_qat, cfg_qat, layer_start=0, layer_end=1, t_frames=16, include_final_norm=False, include_attn_mask=True
+    )
+    with pytest.raises(ValueError, match="unsupported for W1_LUT"):
+        compress_cohere_encoder(
+            stage_mil,
+            cfg_qat,
+            precision="q4",
+            layer_start=0,
+            layer_end=1,
+            w1_ops={"l0_ff1_gu"},
+            w4_row_scales={"l0_ff1_gu": np.ones(128, dtype=np.float32)},
+        )

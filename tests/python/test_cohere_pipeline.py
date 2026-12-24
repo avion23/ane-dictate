@@ -540,7 +540,14 @@ def test_verify_cohere_bundle_pass_cli_and_rss_hwm(tmp_path: Path, capsys: pytes
     assert rep["passed"] is True
     assert rep["precision"] == "q4"
     assert rep["buckets"] == [16, 32]
-    assert rep["mac_law"]["tier_counts"] == {"w3_lut": 0, "w4_lut": 14, "q8_channel": 1, "fp16": 1}
+    assert rep["mac_law"]["tier_counts"] == {
+        "w1_lut": 0,
+        "w2_lut": 0,
+        "w3_lut": 0,
+        "w4_lut": 14,
+        "q8_channel": 1,
+        "fp16": 1,
+    }
     assert rep["mac_law"]["max_q8_fp8_scale"] == pytest.approx(12.0)
     assert rep["manifest"]["sha256_verified"] == rep["manifest"]["file_count"]
     assert [s["stage"] for s in rep["rss_hwm"]["stages"]] == [
@@ -561,6 +568,8 @@ def test_verify_cohere_bundle_pass_cli_and_rss_hwm(tmp_path: Path, capsys: pytes
     )
     rep_q8 = verify_cohere_bundle(b_q8, verify_sha256=True)
     assert rep_q8["passed"] is True and rep_q8["mac_law"]["tier_counts"] == {
+        "w1_lut": 0,
+        "w2_lut": 0,
         "w3_lut": 0,
         "w4_lut": 0,
         "q8_channel": 14,
@@ -1593,7 +1602,14 @@ def test_export_cpu_head_and_vocab_propagates_derived_provenance_only(tmp_path: 
     stock_out.mkdir()
     exporter.export_cpu_head_and_vocab(model_dir, weights, cfg, stock_out, source_meta={"residual_stream_scale": "64"})
     stock_head_meta = read_safetensors_metadata(stock_out / "cpu_head.safetensors")
-    assert set(stock_head_meta) == {"model_family", "schema_version", "quant_format", "ane_residual_scale"}
+    assert set(stock_head_meta) == {
+        "model_family",
+        "schema_version",
+        "quant_format",
+        "ane_residual_scale",
+        "decoder_swiglu_gauge",
+    }
+    assert stock_head_meta["decoder_swiglu_gauge"] == "8.0"
 
     # 2. Explicit derived source_meta propagates provenance keys into cpu_head.safetensors.
     derived_meta = derived_safetensors_metadata("cohere_weight_edit_combined", "b" * 64)

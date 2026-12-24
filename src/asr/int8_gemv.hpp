@@ -132,6 +132,62 @@ void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int3
 void gemm4_b64_isa(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
                    float *y, size_t lanes, GemmIsa isa);
 
+// Block-64 1-Bit SVID+FBI matrix [rows][cols] (cols > 0, cols % 64 == 0, cols <= max_k):
+//   W_hat[r, 64*b + j] = mean[r, b] + scale[r, b] * sign[r, 64*b + j] * col_gain[64*b + j], sign in {-1, +1}.
+// Packed 32x64 tiles (w1_tile_bytes = 256 B per tile) feed NEON vqtbl1q_s8 5-bit [-31, +31] LUT lookups directly:
+//   Inside tile (rt, b), byte [k4 * 16 + lane] holds low nibble = 4-bit negative-sign mask for row rt*32 + lane
+//   and high nibble = 4-bit negative-sign mask for row rt*32 + 16 + lane across cols 64*b + 4*k4 + {0, 1, 2, 3}.
+inline constexpr size_t w1_block_size = 64;
+inline constexpr size_t w1_row_tile = 32;
+inline constexpr size_t w1_tile_bytes = 256;
+static_assert(w1_block_size == act_block_size);
+
+constexpr size_t w1_row_tiles(size_t rows) noexcept { return (rows + w1_row_tile - 1u) / w1_row_tile; }
+constexpr size_t w1_packed_bytes(size_t rows, size_t cols) noexcept {
+    return w1_row_tiles(rows) * (cols / w1_block_size) * w1_tile_bytes;
+}
+constexpr size_t w1_packed_x_bytes(size_t cols, size_t batch) noexcept {
+    const size_t n_blocks = cols / w1_block_size;
+    return batch * n_blocks * (w1_tile_bytes + 2u * sizeof(float));
+}
+
+struct Matrix1 {
+    std::vector<uint8_t> w;          // [ceil(rows / 32) * (cols / 64) * 256]
+    std::vector<float16_t> scale;    // s1: [rows * (cols / 64)] (>= 0)
+    std::vector<float16_t> mean;     // b1: [rows * (cols / 64)] (signed block mean)
+    std::vector<float16_t> col_gain; // g1: [cols] (>= 0, unit-RMS SVID column gain)
+    std::vector<float> bias;         // optional [rows]
+    size_t rows = 0, cols = 0;
+};
+
+struct Matrix1View {
+    const uint8_t *w = nullptr;
+    const float16_t *scale = nullptr;
+    const float16_t *mean = nullptr;
+    const float16_t *col_gain = nullptr;
+    const float *bias = nullptr;
+    size_t rows = 0, cols = 0;
+
+    constexpr Matrix1View() noexcept = default;
+    constexpr Matrix1View(const uint8_t *w_, const float16_t *scale_, const float16_t *mean_,
+                          const float16_t *col_gain_, const float *bias_, size_t rows_, size_t cols_) noexcept
+        : w(w_), scale(scale_), mean(mean_), col_gain(col_gain_), bias(bias_), rows(rows_), cols(cols_) {}
+    Matrix1View(const Matrix1 &m) noexcept
+        : w(m.w.data()), scale(m.scale.data()), mean(m.mean.data()), col_gain(m.col_gain.data()),
+          bias(m.bias.empty() ? nullptr : m.bias.data()), rows(m.rows), cols(m.cols) {}
+};
+
+// Quantizes row-major float32 w[rows][cols] into block-64 1-Bit SVID+FBI Matrix1 (cols > 0, cols % 64 == 0).
+Matrix1 quantize_matrix1_b64(const float *w, const float *bias, size_t rows, size_t cols);
+
+// Block-64 activation-scaled Matrix1 GEMV/GEMM via NEON vqtbl1q_s8 5-bit LUTs (0-ULP gemv1_b64 == gemm1_b64 parity).
+void gemv1_b64(Matrix1View m, const int8_t *x, const float *x_scales, float *y, size_t lanes = 1);
+void gemm1_b64(Matrix1View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t lanes = 1);
+void gemv1_b64(Matrix1View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, float *y,
+               size_t lanes = 1);
+void gemm1_b64(Matrix1View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch, float *y,
+               size_t lanes = 1);
+
 // Interactive worker lane count clamped to [1, 8] (engages both P-core L2 clusters on 8P+ M-series Pro/Max/Ultra,
 // or P+E cores with dynamic stealing on 2P+4E iPhone chips).
 size_t perf_lanes();
@@ -172,6 +228,11 @@ class LaneTeam {
                    float *y);
     void gemm4_b64_isa(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
                        float *y, GemmIsa isa);
+    void gemv1_b64(Matrix1View m, const int8_t *x, const float *x_scales, float *y);
+    void gemm1_b64(Matrix1View m, const int8_t *x, const float *x_scales, size_t batch, float *y);
+    void gemv1_b64(Matrix1View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, float *y);
+    void gemm1_b64(Matrix1View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
+                   float *y);
 
   private:
     static constexpr uint64_t kPhaseMask = 3ull;
@@ -235,4 +296,10 @@ void team_gemm4_b64_scratch(LaneTeam &team, Matrix4View m, const int8_t *x, cons
                             size_t xp_scratch_bytes = 0, RowChunkHook hook = nullptr, void *hook_ctx = nullptr,
                             GemmIsa isa = GemmIsa::auto_dispatch, size_t hook_tile = hook_row_tile,
                             const int8_t *prepacked_xp = nullptr);
+void team_gemv1_b64_hook(LaneTeam &team, Matrix1View m, const int8_t *x, const float *x_scales,
+                         const int32_t *x_bias8, float *y, RowChunkHook hook = nullptr, void *hook_ctx = nullptr);
+void team_gemm1_b64_scratch(LaneTeam &team, Matrix1View m, const int8_t *x, const float *x_scales,
+                            const int32_t *x_bias8, size_t batch, float *y, int8_t *xp_scratch = nullptr,
+                            size_t xp_scratch_bytes = 0, RowChunkHook hook = nullptr, void *hook_ctx = nullptr,
+                            size_t hook_tile = hook_row_tile);
 } // namespace dictate::simd

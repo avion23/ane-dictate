@@ -21,6 +21,7 @@ import numpy as np
 
 from ane_weights.mil_audit import (
     MIL_BLOB_RE,
+    MIL_FORBIDDEN_ANE_BINARY_POINT_RE,
     decode_milblob_tensor,
     index_milblob_v2,
     parse_mil_functions,
@@ -51,6 +52,7 @@ _UNREPAIRABLE_CODES: frozenset[str] = frozenset(
         "orphan_quant_payload",
         "forbidden_int8_neg128",
         "forbidden_int4_neg8",
+        "forbidden_ane_binary_point",
         "zero_scale_nonzero_quant",
         "quant_underflow_collapse",
         "rank1_spectral_collapse",
@@ -399,6 +401,52 @@ def _decollapse_slot_rows_leader_preserving(
     return out
 
 
+def _bernoulli_entropy_bits(p1: float) -> float:
+    if p1 <= 0.0 or p1 >= 1.0:
+        return 0.0
+    p0 = 1.0 - p1
+    return -(p1 * math.log2(p1) + p0 * math.log2(p0))
+
+
+def _unpack_and_dequantize_matrix1(
+    w1_u8: np.ndarray, s1_arr: np.ndarray, b1_arr: np.ndarray, g1_arr: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Unpacks active [rows, cols] 0/1 sign bits and reconstructs [rows, cols] FP32 Matrix1 operator."""
+    rows, n_blocks = s1_arr.shape
+    cols = n_blocks * 64
+    n_tiles = (rows + 31) // 32
+    tiles = np.asarray(w1_u8, dtype=np.uint8).reshape(n_tiles, n_blocks, 16, 16)
+    lo = tiles & np.uint8(0x0F)
+    hi = tiles >> np.uint8(4)
+    shifts = np.array([0, 1, 2, 3], dtype=np.uint8).reshape(1, 1, 1, 1, 4)
+    lo_bits = ((lo[:, :, :, :, None] >> shifts) & np.uint8(1)).transpose(0, 3, 1, 2, 4)
+    hi_bits = ((hi[:, :, :, :, None] >> shifts) & np.uint8(1)).transpose(0, 3, 1, 2, 4)
+    neg_bits = np.concatenate([lo_bits, hi_bits], axis=1).reshape(n_tiles * 32, cols)[:rows]
+    sgn = np.where(neg_bits == 0, np.float32(1.0), np.float32(-1.0)).reshape(rows, n_blocks, 64)
+    gg = np.asarray(g1_arr, dtype=np.float32).reshape(1, n_blocks, 64)
+    s1 = np.asarray(s1_arr, dtype=np.float32)[:, :, None]
+    b1 = np.asarray(b1_arr, dtype=np.float32)[:, :, None]
+    w_rec = (b1 + s1 * sgn * gg).reshape(rows, cols).astype(np.float32)
+    return neg_bits, w_rec
+
+
+def _is_untrained_uniform_2d(arr: np.ndarray) -> bool:
+    """Distinguishes untrained uniform U[-a, +a] init from trained 1-bit/2-bit bimodal QAT float weights."""
+    flat = arr.astype(np.float64).ravel()
+    if flat.size < 256:
+        return False
+    mu = float(np.mean(flat))
+    centered = flat - mu
+    std = math.sqrt(float(np.mean(centered * centered)))
+    if std <= 1e-12:
+        return False
+    kurt = float(np.mean((centered / std) ** 4) - 3.0)
+    if not (-1.45 <= kurt < -1.10):
+        return False
+    origin_frac = float(np.mean(np.abs(centered) < (0.25 * std)))
+    return origin_frac >= 0.095
+
+
 def _bounded_swiglu_k_opt(
     up_arr: np.ndarray,
     dn_arr: np.ndarray,
@@ -494,6 +542,11 @@ def _audit_safetensors_file(
             blocking.append({"code": "orphan_quant_payload", "target": int_name, "missing_scale": ".scale"})
         elif int_name.endswith(".q4") and (int_name[: -len(".q4")] + ".s4") not in float_tensors:
             blocking.append({"code": "orphan_quant_payload", "target": int_name, "missing_scale": ".s4"})
+        elif int_name.endswith(".w1"):
+            base_w1 = int_name[: -len(".w1")]
+            for req_s in (".s1", ".b1", ".g1"):
+                if (base_w1 + req_s) not in float_tensors:
+                    blocking.append({"code": "orphan_quant_payload", "target": int_name, "missing_scale": req_s})
 
     # Check Matrix8 (.scale + .q) and Matrix4 (.s4 + .q4) quantized pairs + continuous tensors
     for name, arr in sorted(float_tensors.items()):
@@ -575,6 +628,79 @@ def _audit_safetensors_file(
                     zero_blocks = arr == 0.0
                     if bool(np.any(zero_blocks)) and bool(np.any(q4_u8[zero_blocks] != np.uint8(0x88))):
                         blocking.append({"code": "zero_scale_nonzero_quant", "target": q4_key})
+            continue
+
+        if name.endswith(".b1"):
+            w1_key = name[: -len(".b1")] + ".w1"
+            if w1_key not in int_tensors:
+                blocking.append({"code": "orphan_quant_payload", "target": name, "missing_payload": w1_key})
+            continue
+
+        if name.endswith(".g1"):
+            if arr.size > 0 and float(np.min(arr)) < 0.0:
+                blocking.append({"code": "negative_quant_scale", "target": name})
+            if arr.size > 0 and float(np.max(arr)) <= 1e-12:
+                blocking.append({"code": "dead_zero_quant_scale", "target": name})
+            w1_key = name[: -len(".g1")] + ".w1"
+            if w1_key not in int_tensors:
+                blocking.append({"code": "orphan_quant_payload", "target": name, "missing_payload": w1_key})
+            continue
+
+        if name.endswith(".s1"):
+            if arr.size > 0 and float(np.min(arr)) < 0.0:
+                blocking.append({"code": "negative_quant_scale", "target": name})
+            if arr.size > 0 and float(np.max(arr)) <= 1e-12:
+                blocking.append({"code": "dead_zero_quant_scale", "target": name})
+            base_w1 = name[: -len(".s1")]
+            w1_key = base_w1 + ".w1"
+            b1_arr = float_tensors.get(base_w1 + ".b1")
+            g1_arr = float_tensors.get(base_w1 + ".g1")
+            if w1_key not in int_tensors or b1_arr is None or g1_arr is None:
+                blocking.append({"code": "orphan_quant_payload", "target": name, "missing_payload": w1_key})
+            else:
+                w1_dt, w1_shape, w1_blob = int_tensors[w1_key]
+                rows_1 = arr.shape[0] if arr.ndim == 2 else -1
+                n_blk_1 = arr.shape[1] if arr.ndim == 2 else -1
+                exp_tiles = (rows_1 + 31) // 32 if rows_1 > 0 else -1
+                if (
+                    w1_dt != "U8"
+                    or arr.ndim != 2
+                    or b1_arr.shape != arr.shape
+                    or g1_arr.shape != (n_blk_1 * 64,)
+                    or w1_shape != (exp_tiles, n_blk_1 * 256)
+                ):
+                    blocking.append(
+                        {"code": "corrupt_safetensors", "target": w1_key, "detail": f"bad Matrix1 shape {w1_shape}"}
+                    )
+                else:
+                    w1_u8 = np.frombuffer(w1_blob, dtype=np.uint8)
+                    neg_bits, w1_rec = _unpack_and_dequantize_matrix1(w1_u8, arr, b1_arr, g1_arr)
+                    if neg_bits.size >= 256:
+                        p1 = float(np.mean(neg_bits))
+                        ent1 = _bernoulli_entropy_bits(p1)
+                        dom_frac = max(p1, 1.0 - p1)
+                        s1_zf = float(np.mean(arr == 0.0))
+                        if (dom_frac > 0.990 and ent1 < 0.08) or s1_zf > 0.985:
+                            blocking.append(
+                                {
+                                    "code": "quant_underflow_collapse",
+                                    "target": w1_key,
+                                    "zero_frac": round(max(dom_frac, s1_zf), 5),
+                                    "entropy_bits": round(ent1, 4),
+                                }
+                            )
+                    if min(w1_rec.shape) >= 16 and float(np.linalg.norm(w1_rec)) > 1e-9:
+                        sr1 = _fast_stable_rank_f64(w1_rec)
+                        if sr1 < 1.05:
+                            r1_issue = {
+                                "code": "rank1_spectral_collapse",
+                                "target": w1_key,
+                                "stable_rank": round(sr1, 4),
+                            }
+                            if strict_trained:
+                                blocking.append(r1_issue)
+                            else:
+                                advisory.append(r1_issue)
             continue
 
         if arr.size == 0:
@@ -695,11 +821,11 @@ def _audit_safetensors_file(
         uniform_2d = [
             name
             for name, arr in sorted(float_tensors.items())
-            if not name.endswith((".scale", ".s4"))
+            if not name.endswith((".scale", ".s4", ".s1", ".b1", ".g1"))
             and arr.ndim == 2
             and arr.size >= 256
             and float(np.linalg.norm(arr)) > 1e-6
-            and _excess_kurtosis_f64(arr.astype(np.float64).ravel()) < -1.10
+            and _is_untrained_uniform_2d(arr)
         ]
         if len(uniform_2d) >= 2:
             blocking.append({"code": "untrained_uniform_weights", "targets": uniform_2d[:8]})
@@ -768,6 +894,17 @@ def _audit_coreml_stage(
             return blocking, [], 0
         return blocking, advisory, checked_blobs
     try:
+        mil_head_text = mil_path.read_text(encoding="utf-8")
+        if "ANEBinaryPoint" in mil_head_text and MIL_FORBIDDEN_ANE_BINARY_POINT_RE.search(mil_head_text) is not None:
+            blocking.append(
+                {
+                    "code": "forbidden_ane_binary_point",
+                    "target": f"{stage_dir.name}:model.mil",
+                    "detail": "private ANEBinaryPoint attribute crashes CoreML.framework (SIGSEGV)",
+                }
+            )
+            return blocking, [], 0
+        del mil_head_text
         funcs = parse_mil_functions(mil_path)
         seen_lut_offsets: set[int] = set()
         with blob_path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
@@ -875,7 +1012,16 @@ def _audit_coreml_stage(
                             if k_lut in (2, 4, 8, 16, 64) and float(np.max(np.abs(lut_arr))) > 0.0:
                                 lut_2d = lut_arr.reshape(n_g, k_lut)
                                 dup_g = sum(1 for g_i in range(n_g) if np.unique(lut_2d[g_i]).size < k_lut)
-                                if dup_g > 0:
+                                if k_lut == 2 and dup_g == n_g:
+                                    blocking.append(
+                                        {
+                                            "code": "quant_underflow_collapse",
+                                            "target": f"{stage_dir.name}:{op_name}.lut",
+                                            "zero_frac": 1.0,
+                                            "entropy_bits": 0.0,
+                                        }
+                                    )
+                                elif dup_g > 0:
                                     advisory.append(
                                         {
                                             "code": "duplicate_lut_centroids",
@@ -884,6 +1030,27 @@ def _audit_coreml_stage(
                                             "total_groups": n_g,
                                         }
                                     )
+                                if (
+                                    "indices" in decoded_by_key
+                                    and decoded_by_key["indices"][0].size >= 256
+                                    and decoded_by_key["indices"][0].size % n_g == 0
+                                ):
+                                    idx_2d = decoded_by_key["indices"][0].reshape(n_g, -1)
+                                    deq_z = np.abs(lut_2d[np.arange(n_g)[:, None], idx_2d]) <= 1e-7
+                                    zf_lut = float(np.mean(deq_z))
+                                    counts = np.bincount(idx_2d.ravel(), minlength=k_lut).astype(np.float64)
+                                    probs = counts / float(idx_2d.size)
+                                    nz_p = probs[probs > 0.0]
+                                    ent_idx = float(-np.sum(nz_p * np.log2(nz_p)))
+                                    if zf_lut > 0.985 and ent_idx < (0.08 * math.log2(float(k_lut))):
+                                        blocking.append(
+                                            {
+                                                "code": "quant_underflow_collapse",
+                                                "target": f"{stage_dir.name}:{op_name}.indices",
+                                                "zero_frac": round(zf_lut, 5),
+                                                "entropy_bits": round(ent_idx, 4),
+                                            }
+                                        )
             if checked_blobs == 0:
                 blocking.append(
                     {

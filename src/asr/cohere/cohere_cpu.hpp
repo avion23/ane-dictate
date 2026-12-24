@@ -63,41 +63,106 @@ template <class TWeight, class TScale, class TMatrix, class TView> struct Cohere
 using CohereMatrix8 = CohereMatrix<int8_t, float, simd::Matrix8, simd::Matrix8View>;
 using CohereMatrix4 = CohereMatrix<uint8_t, float16_t, simd::Matrix4, simd::Matrix4View>;
 
-// Exhaustive tagged linear weight matrix (I8 per-row or Q4 block-64) with zero virtual dispatch.
+// Block-64 1-Bit SVID+FBI matrix supporting zero-copy mmap views (.w1/.s1/.b1/.g1) and heap-owned matrices.
+struct CohereMatrix1 {
+    std::vector<uint8_t> owned_w;
+    const uint8_t *w_ptr = nullptr;
+    std::vector<float16_t> scale;
+    const float16_t *scale_ptr = nullptr;
+    std::vector<float16_t> mean;
+    const float16_t *mean_ptr = nullptr;
+    std::vector<float16_t> col_gain;
+    const float16_t *col_gain_ptr = nullptr;
+    std::vector<float> bias;
+    size_t rows = 0, cols = 0;
+
+    CohereMatrix1() = default;
+    CohereMatrix1(simd::Matrix1 m)
+        : owned_w(std::move(m.w)), w_ptr(nullptr), scale(std::move(m.scale)), scale_ptr(nullptr),
+          mean(std::move(m.mean)), mean_ptr(nullptr), col_gain(std::move(m.col_gain)), col_gain_ptr(nullptr),
+          bias(std::move(m.bias)), rows(m.rows), cols(m.cols) {}
+    CohereMatrix1 &operator=(simd::Matrix1 m) {
+        owned_w = std::move(m.w);
+        w_ptr = nullptr;
+        scale = std::move(m.scale);
+        scale_ptr = nullptr;
+        mean = std::move(m.mean);
+        mean_ptr = nullptr;
+        col_gain = std::move(m.col_gain);
+        col_gain_ptr = nullptr;
+        bias = std::move(m.bias);
+        rows = m.rows;
+        cols = m.cols;
+        return *this;
+    }
+
+    const uint8_t *weights() const noexcept { return owned_w.empty() ? w_ptr : owned_w.data(); }
+    const float16_t *scales() const noexcept { return scale.empty() ? scale_ptr : scale.data(); }
+    const float16_t *means() const noexcept { return mean.empty() ? mean_ptr : mean.data(); }
+    const float16_t *col_gains() const noexcept { return col_gain.empty() ? col_gain_ptr : col_gain.data(); }
+    bool is_mapped_weights() const noexcept { return owned_w.empty() && w_ptr != nullptr; }
+    simd::Matrix1View view() const noexcept {
+        return simd::Matrix1View(weights(), scales(), means(), col_gains(), bias.empty() ? nullptr : bias.data(), rows,
+                                 cols);
+    }
+};
+
+// Exhaustive tagged linear weight matrix (I8 per-row, Q4 block-64, or W1A5 block-64 SVID+FBI) with zero virtual dispatch.
 struct CohereLinear {
-    enum class Kind : uint8_t { i8, q4 };
+    enum class Kind : uint8_t { i8, q4, w1 };
     Kind kind = Kind::i8;
     CohereMatrix8 m8;
     CohereMatrix4 m4;
+    CohereMatrix1 m1;
 
     CohereLinear() = default;
     CohereLinear(CohereMatrix8 m) : kind(Kind::i8), m8(std::move(m)) {}
     CohereLinear(simd::Matrix8 m) : kind(Kind::i8), m8(std::move(m)) {}
     CohereLinear(CohereMatrix4 m) : kind(Kind::q4), m4(std::move(m)) {}
     CohereLinear(simd::Matrix4 m) : kind(Kind::q4), m4(std::move(m)) {}
+    CohereLinear(CohereMatrix1 m) : kind(Kind::w1), m1(std::move(m)) {}
+    CohereLinear(simd::Matrix1 m) : kind(Kind::w1), m1(std::move(m)) {}
 
     CohereLinear &operator=(CohereMatrix8 m) {
         kind = Kind::i8;
         m8 = std::move(m);
         m4 = CohereMatrix4{};
+        m1 = CohereMatrix1{};
         return *this;
     }
     CohereLinear &operator=(simd::Matrix8 m) {
         kind = Kind::i8;
         m8 = std::move(m);
         m4 = CohereMatrix4{};
+        m1 = CohereMatrix1{};
         return *this;
     }
     CohereLinear &operator=(CohereMatrix4 m) {
         kind = Kind::q4;
         m4 = std::move(m);
         m8 = CohereMatrix8{};
+        m1 = CohereMatrix1{};
         return *this;
     }
     CohereLinear &operator=(simd::Matrix4 m) {
         kind = Kind::q4;
         m4 = std::move(m);
         m8 = CohereMatrix8{};
+        m1 = CohereMatrix1{};
+        return *this;
+    }
+    CohereLinear &operator=(CohereMatrix1 m) {
+        kind = Kind::w1;
+        m1 = std::move(m);
+        m8 = CohereMatrix8{};
+        m4 = CohereMatrix4{};
+        return *this;
+    }
+    CohereLinear &operator=(simd::Matrix1 m) {
+        kind = Kind::w1;
+        m1 = std::move(m);
+        m8 = CohereMatrix8{};
+        m4 = CohereMatrix4{};
         return *this;
     }
 
@@ -107,6 +172,8 @@ struct CohereLinear {
             return m8.is_mapped_weights();
         case Kind::q4:
             return m4.is_mapped_weights();
+        case Kind::w1:
+            return m1.is_mapped_weights();
         }
     }
 };

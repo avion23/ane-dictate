@@ -5277,7 +5277,182 @@ void test_propose_suffix_draft_rules() {
     }
 }
 
+void test_hybrid_w1a5_v4_loader_and_decode_parity() {
+    using namespace dictate::cohere;
+    const fs::path tmp_st = fs::temp_directory_path() / "cohere_v4_w1a5_test.safetensors";
+    CohereVocab v{};
+    v.enc_hidden = 64;
+    v.enc_layers = 1;
+    v.enc_heads = 2;
+    v.dec_hidden = 64;
+    v.dec_layers = 2;
+    v.dec_q_heads = 2;
+    v.dec_kv_heads = 1;
+    v.dec_head_dim = 32;
+    v.dec_ffn = 128;
+    v.dec_vocab = 16;
+    v.eos_id = 3;
+    v.nospeech_id = 1;
+    v.max_length = 24;
+    v.control_ids = {
+        {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+        {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+        {"<|verbatim|>", 10}, {"<|en|>", 11},
+    };
+    v.is_special.assign(16, 0);
+    for (int id : {1, 3, 4, 5, 7, 8, 9, 10, 11})
+        v.is_special[size_t(id)] = 1;
+    v.decoded_bytes.assign(16, "x");
+    v.decoded_bytes[0] = " ";
+    v.decoded_bytes[2] = " w1a5";
+
+    auto build_v4_tensors = [&](bool bad_neg_s1, bool bad_neg_g1) {
+        std::vector<SyntheticTensorSpec> ts;
+        auto add_f32 = [&](const std::string &name, std::vector<int64_t> sh, float val) {
+            push_f32_tensor(ts, name, std::move(sh), val);
+        };
+        auto add_m8 = [&](const std::string &base, int rows, int cols, float phase) {
+            std::vector<float> wf(size_t(rows) * size_t(cols));
+            for (size_t i = 0; i < wf.size(); ++i)
+                wf[i] = 0.05f * std::sin(float(i + 1) * 0.11f + phase);
+            auto m8 = dictate::simd::quantize_matrix(wf.data(), nullptr, size_t(rows), size_t(cols));
+            std::vector<uint8_t> qb(m8.w.size()), sb(m8.scale.size() * sizeof(float));
+            std::memcpy(qb.data(), m8.w.data(), qb.size());
+            std::memcpy(sb.data(), m8.scale.data(), sb.size());
+            ts.push_back({base + ".q", "I8", {rows, cols}, std::move(qb)});
+            ts.push_back({base + ".scale", "F32", {rows}, std::move(sb)});
+        };
+        auto add_q4 = [&](const std::string &base, int rows, int cols, float phase) {
+            std::vector<float> wf(size_t(rows) * size_t(cols));
+            for (size_t i = 0; i < wf.size(); ++i)
+                wf[i] = 0.04f * std::cos(float(i + 1) * 0.09f + phase);
+            auto m4 = dictate::simd::quantize_matrix4_b64(wf.data(), nullptr, size_t(rows), size_t(cols));
+            std::vector<uint8_t> sb(m4.scale.size() * sizeof(float16_t));
+            std::memcpy(sb.data(), m4.scale.data(), sb.size());
+            ts.push_back({base + ".q4", "U8", {rows, cols / 2}, std::move(m4.w)});
+            ts.push_back({base + ".s4", "F16", {rows, cols / 64}, std::move(sb)});
+        };
+        auto add_w1 = [&](const std::string &base, int rows, int cols, float phase) {
+            std::vector<float> wf(size_t(rows) * size_t(cols));
+            for (size_t i = 0; i < wf.size(); ++i)
+                wf[i] = 0.04f * std::sin(float(i + 3) * 0.07f + phase);
+            auto m1 = dictate::simd::quantize_matrix1_b64(wf.data(), nullptr, size_t(rows), size_t(cols));
+            if (bad_neg_s1 && !m1.scale.empty())
+                m1.scale[0] = static_cast<float16_t>(-0.25f);
+            if (bad_neg_g1 && !m1.col_gain.empty())
+                m1.col_gain[0] = static_cast<float16_t>(-0.5f);
+            const int n_tiles = (rows + 31) / 32;
+            const int n_blk = cols / 64;
+            std::vector<uint8_t> sb(m1.scale.size() * sizeof(float16_t));
+            std::vector<uint8_t> bb(m1.mean.size() * sizeof(float16_t));
+            std::vector<uint8_t> gb(m1.col_gain.size() * sizeof(float16_t));
+            std::memcpy(sb.data(), m1.scale.data(), sb.size());
+            std::memcpy(bb.data(), m1.mean.data(), bb.size());
+            std::memcpy(gb.data(), m1.col_gain.data(), gb.size());
+            ts.push_back({base + ".w1", "U8", {n_tiles, n_blk * 256}, std::move(m1.w)});
+            ts.push_back({base + ".s1", "F16", {rows, n_blk}, std::move(sb)});
+            ts.push_back({base + ".b1", "F16", {rows, n_blk}, std::move(bb)});
+            ts.push_back({base + ".g1", "F16", {cols}, std::move(gb)});
+        };
+
+        append_minimal_frontend_tensors(ts, 64);
+        add_m8("dec.lm_head", 16, 64, 0.1f);
+        ts.push_back({"dec.embed_special.ids", "U16", {2}, make_u16_tensor_bytes({3, 11})});
+        add_f32("dec.embed_special.vecs", {2, 64}, 0.25f);
+        add_f32("dec.final_norm", {64}, 1.0f);
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "dec." + std::to_string(l);
+            add_f32(p + ".self_norm", {64}, 1.0f);
+            add_w1(p + ".self.qkv", 128, 64, float(l) + 0.1f);
+            add_w1(p + ".self.o", 64, 64, float(l) + 0.2f);
+            add_f32(p + ".self.qn", {32}, 1.0f);
+            add_f32(p + ".self.kn", {32}, 1.0f);
+            add_f32(p + ".cross_norm", {64}, 1.0f);
+            add_q4(p + ".cross.q", 64, 64, float(l) + 0.3f);
+            add_q4(p + ".cross.kv", 128, 64, float(l) + 0.4f);
+            add_q4(p + ".cross.o", 64, 64, float(l) + 0.5f);
+            add_f32(p + ".cross.qn", {32}, 1.0f);
+            add_f32(p + ".cross.kn", {32}, 1.0f);
+            add_f32(p + ".ffn_norm", {64}, 1.0f);
+            add_w1(p + ".ffn.gu", 256, 64, float(l) + 0.6f);
+            add_q4(p + ".ffn.down", 64, 128, float(l) + 0.7f);
+        }
+        return ts;
+    };
+
+    const auto ts_ok = build_v4_tensors(false, false);
+    for (size_t pad = 0; pad < 4u; ++pad) {
+        write_synthetic_safetensors(tmp_st, ts_ok, pad, "cohere_cpu_head_v4_w1a5");
+        auto head = load_cohere_cpu_head(tmp_st.string(), v);
+        for (int l = 0; l < 2; ++l) {
+            const auto &ly = head.decoder.layers[size_t(l)];
+            check(ly.self_qkv.kind == CohereLinear::Kind::w1 && ly.self_o.kind == CohereLinear::Kind::w1 &&
+                      ly.ffn_gu.kind == CohereLinear::Kind::w1 && ly.ffn_down.kind == CohereLinear::Kind::q4 &&
+                      ly.cross_kv.kind == CohereLinear::Kind::q4 && ly.self_qkv.is_mapped_weights(),
+                  "v4_w1a5 maps self.qkv/self.o/ffn.gu as zero-copy Matrix1 and cross.*/ffn.down as Q4_b64");
+        }
+        check(head.decoder.quantized_weight_bytes() > 0u, "v4_w1a5 quantized_weight_bytes accounts Matrix1 tensors");
+        std::vector<float> enc_row(10 * 64, 0.1f);
+        CohereDecoder::Scratch sc1{}, sc4{};
+        const auto w1 = head.decoder.decode(enc_row.data(), 10, 10 * frame_samples, dictate::Language::en, true, 1, sc1);
+        const auto w4 = head.decoder.decode(enc_row.data(), 10, 10 * frame_samples, dictate::Language::en, true, 4, sc4);
+        check(sc1.gen_ids == sc4.gen_ids && sc1.gen_probs == sc4.gen_probs && w1.size() == w4.size(),
+              "v4_w1a5 1-lane and 4-lane decode outputs are 0-ULP identical");
+        const std::array<int, 2> draft2 = {2, 2};
+        const std::array<int, 8> draft8 = {2, 2, 2, 2, 2, 2, 2, 2};
+        (void)head.decoder.decode(enc_row.data(), 10, 10 * frame_samples, dictate::Language::en, true, 4, sc4,
+                                  draft2.data(), draft2.size(), 0, nullptr, 777);
+        check(sc4.gen_ids == sc1.gen_ids && sc4.gen_probs == sc1.gen_probs,
+              "v4_w1a5 speculative draft_len=2 matches greedy 0-ULP");
+        const size_t cap_after_draft8_init = [&] {
+            (void)head.decoder.decode(enc_row.data(), 10, 10 * frame_samples, dictate::Language::en, true, 4, sc4,
+                                      draft8.data(), draft8.size(), 0, nullptr, 777);
+            return sc4.capacity_bytes();
+        }();
+        check(sc4.gen_ids == sc1.gen_ids && sc4.gen_probs == sc1.gen_probs,
+              "v4_w1a5 speculative draft_len=8 matches greedy 0-ULP");
+        (void)head.decoder.decode(enc_row.data(), 10, 10 * frame_samples, dictate::Language::en, true, 4, sc4,
+                                  draft8.data(), draft8.size(), 0, nullptr, 777);
+        check(sc4.capacity_bytes() == cap_after_draft8_init, "v4_w1a5 repeated draft_len=8 incurs zero heap growth");
+    }
+
+    // Reject negative .s1 and negative .g1 loudly.
+    for (const bool neg_s1 : {true, false}) {
+        write_synthetic_safetensors(tmp_st, build_v4_tensors(neg_s1, !neg_s1), 0, "cohere_cpu_head_v4_w1a5");
+        bool threw = false;
+        try {
+            (void)load_cohere_cpu_head(tmp_st.string(), v);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        check(threw, "v4_w1a5 loader rejects negative Matrix1 .s1 or .g1 scales");
+    }
+    // Reject non-finite (NaN / +Inf / -Inf) signed .b1 means loudly.
+    for (const uint16_t bad_b1_bits : {uint16_t(0x7E00u), uint16_t(0x7C00u), uint16_t(0xFC00u)}) {
+        auto ts_bad_b1 = build_v4_tensors(false, false);
+        bool patched = false;
+        for (auto &t : ts_bad_b1) {
+            if (t.name == "dec.0.self.qkv.b1" && t.bytes.size() >= sizeof(uint16_t)) {
+                std::memcpy(t.bytes.data(), &bad_b1_bits, sizeof(bad_b1_bits));
+                patched = true;
+                break;
+            }
+        }
+        check(patched, "v4_w1a5 test patched dec.0.self.qkv.b1");
+        write_synthetic_safetensors(tmp_st, ts_bad_b1, 0, "cohere_cpu_head_v4_w1a5");
+        bool threw = false;
+        try {
+            (void)load_cohere_cpu_head(tmp_st.string(), v);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        check(threw, "v4_w1a5 loader rejects non-finite Matrix1 .b1 mean");
+    }
+    fs::remove(tmp_st);
+}
+
 int main() try {
+    test_hybrid_w1a5_v4_loader_and_decode_parity();
     test_propose_suffix_draft_rules();
     test_cohere_detail_kernels_direct();
     dictate::test_support::test_coreml_strided_iosurface_runtime();

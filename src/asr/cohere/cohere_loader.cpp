@@ -15,14 +15,58 @@ namespace {
 
 // --- Weight Accounting & CPU Head Loader Helpers ---
 
-template <typename Matrix8BytesFn, typename Matrix4BytesFn>
-size_t sum_decoder_matrix_bytes(const CohereDecoder &dec, Matrix8BytesFn &&fn8, Matrix4BytesFn &&fn4) {
+void verify_nonneg_finite_f16(const float16_t *sc_ptr, size_t total_sc, const std::string &what) {
+    // Fused IEEE-754 binary16 finite + non-negative check: accepts +0.0..65504 (< 0x7C00) and -0.0 (0x8000).
+    const uint16x8_t exp_lim_f16 = vdupq_n_u16(0x7C00u);
+    const uint16x8_t neg_zero_f16 = vdupq_n_u16(0x8000u);
+    uint16x8_t all_ok = vdupq_n_u16(0xFFFFu);
+    size_t i = 0;
+    for (; i + 8 <= total_sc; i += 8) {
+        const uint16x8_t v = vreinterpretq_u16_f16(vld1q_f16(sc_ptr + i));
+        all_ok = vandq_u16(all_ok, vorrq_u16(vcltq_u16(v, exp_lim_f16), vceqq_u16(v, neg_zero_f16)));
+    }
+    bool ok = (vminvq_u16(all_ok) == 0xFFFFu);
+    for (; ok && i < total_sc; ++i) {
+        uint16_t bits = 0;
+        std::memcpy(&bits, sc_ptr + i, sizeof(bits));
+        if (!(bits < 0x7C00u || bits == 0x8000u))
+            ok = false;
+    }
+    if (!ok)
+        throw std::runtime_error(what);
+}
+
+void verify_finite_f16(const float16_t *ptr, size_t n, const std::string &what) {
+    // Signed IEEE-754 binary16 finiteness check: rejects NaN and +/-Inf ((bits & 0x7C00) == 0x7C00).
+    const uint16x8_t exp_mask = vdupq_n_u16(0x7C00u);
+    uint16x8_t all_ok = vdupq_n_u16(0xFFFFu);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const uint16x8_t v = vreinterpretq_u16_f16(vld1q_f16(ptr + i));
+        all_ok = vandq_u16(all_ok, vcltq_u16(vandq_u16(v, exp_mask), exp_mask));
+    }
+    bool ok = (vminvq_u16(all_ok) == 0xFFFFu);
+    for (; ok && i < n; ++i) {
+        uint16_t bits = 0;
+        std::memcpy(&bits, ptr + i, sizeof(bits));
+        if ((bits & 0x7C00u) == 0x7C00u)
+            ok = false;
+    }
+    if (!ok)
+        throw std::runtime_error(what);
+}
+
+template <typename Matrix8BytesFn, typename Matrix4BytesFn, typename Matrix1BytesFn>
+size_t sum_decoder_matrix_bytes(const CohereDecoder &dec, Matrix8BytesFn &&fn8, Matrix4BytesFn &&fn4,
+                                Matrix1BytesFn &&fn1) {
     const auto add_lin = [&](const CohereLinear &lin) -> size_t {
         switch (lin.kind) {
         case CohereLinear::Kind::i8:
             return fn8(lin.m8);
         case CohereLinear::Kind::q4:
             return fn4(lin.m4);
+        case CohereLinear::Kind::w1:
+            return fn1(lin.m1);
         }
     };
     size_t total = fn8(dec.lm_head);
@@ -156,6 +200,24 @@ CohereDecoder load_decoder_weights(ane_io::SafetensorsFile &st, const std::share
     };
 
     const auto take_linear = [&](const std::string &base, int rows, int cols) -> CohereLinear {
+        if (st.contains(base + ".w1")) {
+            if (rows <= 0 || cols <= 0 || cols % int(simd::w1_block_size) != 0)
+                throw std::runtime_error("cohere: invalid Matrix1 shape for " + base);
+            CohereMatrix1 m{};
+            m.rows = size_t(rows);
+            m.cols = size_t(cols);
+            const int n_tiles = (rows + int(simd::w1_row_tile) - 1) / int(simd::w1_row_tile);
+            const int n_blk = cols / int(simd::w1_block_size);
+            m.w_ptr = st.take_u8_view(base + ".w1", {n_tiles, n_blk * int(simd::w1_tile_bytes)});
+            m.scale_ptr = st.take_f16_view(base + ".s1", {rows, n_blk}, m.scale);
+            m.mean_ptr = st.take_f16_view(base + ".b1", {rows, n_blk}, m.mean);
+            m.col_gain_ptr = st.take_f16_view(base + ".g1", {cols}, m.col_gain);
+            verify_nonneg_finite_f16(m.scales(), size_t(rows) * size_t(n_blk),
+                                     "cohere: invalid Matrix1 scale in " + base);
+            verify_nonneg_finite_f16(m.col_gains(), size_t(cols), "cohere: invalid Matrix1 col_gain in " + base);
+            verify_finite_f16(m.means(), size_t(rows) * size_t(n_blk), "cohere: non-finite Matrix1 mean in " + base);
+            return CohereLinear(std::move(m));
+        }
         if (st.contains(base + ".q4")) {
             if (rows <= 0 || cols <= 0 || cols % int(simd::q4_block_size) != 0)
                 throw std::runtime_error("cohere: invalid Matrix4 shape for " + base);
@@ -165,26 +227,8 @@ CohereDecoder load_decoder_weights(ane_io::SafetensorsFile &st, const std::share
             m.w_ptr = st.take_u8_view(base + ".q4", {rows, cols / 2});
             const int n_blk = cols / int(simd::q4_block_size);
             m.scale_ptr = st.take_f16_view(base + ".s4", {rows, n_blk}, m.scale);
-            const float16_t *sc_ptr = m.scales();
-            const size_t total_sc = size_t(rows) * size_t(n_blk);
-            // Fused IEEE-754 binary16 finite + non-negative check: accepts +0.0..65504 (< 0x7C00) and -0.0 (0x8000).
-            const uint16x8_t exp_lim_f16 = vdupq_n_u16(0x7C00u);
-            const uint16x8_t neg_zero_f16 = vdupq_n_u16(0x8000u);
-            uint16x8_t all_ok = vdupq_n_u16(0xFFFFu);
-            size_t i = 0;
-            for (; i + 8 <= total_sc; i += 8) {
-                const uint16x8_t v = vreinterpretq_u16_f16(vld1q_f16(sc_ptr + i));
-                all_ok = vandq_u16(all_ok, vorrq_u16(vcltq_u16(v, exp_lim_f16), vceqq_u16(v, neg_zero_f16)));
-            }
-            bool ok = (vminvq_u16(all_ok) == 0xFFFFu);
-            for (; ok && i < total_sc; ++i) {
-                uint16_t bits = 0;
-                std::memcpy(&bits, sc_ptr + i, sizeof(bits));
-                if (!(bits < 0x7C00u || bits == 0x8000u))
-                    ok = false;
-            }
-            if (!ok)
-                throw std::runtime_error("cohere: invalid Matrix4 scale in " + base);
+            verify_nonneg_finite_f16(m.scales(), size_t(rows) * size_t(n_blk),
+                                     "cohere: invalid Matrix4 scale in " + base);
             return CohereLinear(std::move(m));
         }
         return CohereLinear(take_matrix8(base, rows, cols));
@@ -267,6 +311,13 @@ size_t CohereDecoder::quantized_weight_bytes() const {
             const size_t n_blk = m.cols / simd::q4_block_size;
             return (m.weights() ? m.rows * (m.cols >> 1) * sizeof(uint8_t) : 0) +
                    (m.scales() ? m.rows * n_blk * sizeof(float16_t) : 0);
+        },
+        [](const CohereMatrix1 &m) -> size_t {
+            const size_t n_blk = m.cols / simd::w1_block_size;
+            return (m.weights() ? simd::w1_packed_bytes(m.rows, m.cols) : 0) +
+                   (m.scales() ? m.rows * n_blk * sizeof(float16_t) : 0) +
+                   (m.means() ? m.rows * n_blk * sizeof(float16_t) : 0) +
+                   (m.col_gains() ? m.cols * sizeof(float16_t) : 0);
         });
 }
 
@@ -281,6 +332,11 @@ size_t CohereDecoder::heap_weight_bytes() const {
                },
                [](const CohereMatrix4 &m) -> size_t {
                    return m.owned_w.size() * sizeof(uint8_t) + m.scale.size() * sizeof(float16_t) +
+                          m.bias.size() * sizeof(float);
+               },
+               [](const CohereMatrix1 &m) -> size_t {
+                   return m.owned_w.size() * sizeof(uint8_t) + m.scale.size() * sizeof(float16_t) +
+                          m.mean.size() * sizeof(float16_t) + m.col_gain.size() * sizeof(float16_t) +
                           m.bias.size() * sizeof(float);
                }) +
            unquantized_weight_bytes(*this);

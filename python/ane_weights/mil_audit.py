@@ -31,6 +31,7 @@ MIL_NONFINITE_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])[+-]?(?:nan|inf|infinity)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
+MIL_FORBIDDEN_ANE_BINARY_POINT_RE = re.compile(r"\bANEBinaryPoint\b")
 MIL_KV_RE = re.compile(r"\b(\w+)\s*=\s*(\w+)\b")
 
 _MIL_DTYPE_TO_BLOB: dict[str, tuple[int, int]] = {
@@ -236,7 +237,22 @@ def decode_milblob_tensor(
         arr = unpacked[:n_elems]
         if dtype == 8:
             arr = ((arr.astype(np.int8) ^ np.int8(8)) - np.int8(8)).astype(np.int8)
-    elif dtype in (9, 10, 12, 13):
+    elif dtype == 9:
+        raw = np.frombuffer(mm, dtype=np.uint8, count=payload_bytes, offset=data_start)
+        n_bits = payload_bytes * 8 - padding_bits
+        arr = np.unpackbits(raw, bitorder="little")[:n_bits]
+    elif dtype == 10:
+        raw = np.frombuffer(mm, dtype=np.uint8, count=payload_bytes, offset=data_start)
+        n_bits = payload_bytes * 8 - padding_bits
+        if n_bits % 2 != 0:
+            raise ValueError(f"MILBlob offset {offset}: 2-bit payload has {n_bits} bits (not divisible by 2)")
+        unp2 = np.empty(raw.size * 4, dtype=np.uint8)
+        unp2[0::4] = raw & np.uint8(0x03)
+        unp2[1::4] = (raw >> np.uint8(2)) & np.uint8(0x03)
+        unp2[2::4] = (raw >> np.uint8(4)) & np.uint8(0x03)
+        unp2[3::4] = (raw >> np.uint8(6)) & np.uint8(0x03)
+        arr = unp2[: n_bits // 2]
+    elif dtype in (12, 13):
         elem_bits = _SUBBYTE_BLOB_BITS[dtype]
         raw = np.frombuffer(mm, dtype=np.uint8, count=payload_bytes, offset=data_start)
         bits = np.unpackbits(raw, bitorder="little")
@@ -294,6 +310,10 @@ def parse_mil_functions(
     with mil_path.open("r", encoding="utf-8") as fh:
         for raw_line in fh:
             line = raw_line.rstrip("\r\n")
+            if "ANEBinaryPoint" in line and MIL_FORBIDDEN_ANE_BINARY_POINT_RE.search(line) is not None:
+                raise ValueError(
+                    f"{mil_path}: forbidden private ANEBinaryPoint attribute (causes SIGSEGV in CoreML.framework)"
+                )
             if "func" in line:
                 hm = MIL_FUNC_HEADER_RE.match(line)
                 if hm is not None:
@@ -436,6 +456,10 @@ def audit_mil_file_streaming(
     with mil_path.open("r", encoding="utf-8") as fh:
         for raw_line in fh:
             line = raw_line.rstrip("\r\n")
+            if "ANEBinaryPoint" in line and MIL_FORBIDDEN_ANE_BINARY_POINT_RE.search(line) is not None:
+                raise ValueError(
+                    f"{mil_path}: forbidden private ANEBinaryPoint attribute (causes SIGSEGV in CoreML.framework)"
+                )
             if "func" in line:
                 hm = MIL_FUNC_HEADER_RE.match(line)
                 if hm is not None:

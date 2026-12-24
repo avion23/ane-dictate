@@ -155,8 +155,23 @@ struct DecodeSession {
         dsp::reset_buf(sc.scores, sa_score_slots * align_up_32(size_t(max_pos)));
         dsp::reset_buf(sc.cross_scores, cross_score_slots * cross_score_stride);
         dsp::reset_buf(sc.cos_tab, size_t(hd));
+        size_t max_w1_xp = 0;
+        const auto acc_w1_xp = [&](const CohereLinear &lin, size_t max_b) {
+            if (lin.kind == CohereLinear::Kind::w1 && lin.m1.cols >= simd::w1_block_size)
+                max_w1_xp = std::max(max_w1_xp, simd::w1_packed_x_bytes(lin.m1.cols, max_b));
+        };
+        for (const auto &ly : dec.layers) {
+            acc_w1_xp(ly.self_qkv, size_t(pf_cap));
+            acc_w1_xp(ly.self_o, size_t(pf_cap));
+            acc_w1_xp(ly.cross_q, size_t(pf_cap));
+            acc_w1_xp(ly.cross_kv, size_t(valid_t));
+            acc_w1_xp(ly.cross_o, size_t(pf_cap));
+            acc_w1_xp(ly.ffn_gu, size_t(pf_cap));
+            acc_w1_xp(ly.ffn_down, size_t(pf_cap));
+        }
         dsp::reset_buf(sc.q_buf, q_buf_bytes);
-        dsp::reset_buf(sc.xp_buf, q_buf_bytes + size_t(std::max({d_dec, cq_dim, d_ffn, d_enc})) + 128u);
+        dsp::reset_buf(sc.xp_buf,
+                       std::max(q_buf_bytes + size_t(std::max({d_dec, cq_dim, d_ffn, d_enc})), max_w1_xp) + 128u);
         dsp::reset_buf(sc.pf_s, size_t(pf_cap) * max_pf_blocks);
         dsp::reset_buf(sc.pf_b8, std::max(size_t(pf_cap) * max_pf_blocks, size_t(valid_t) * enc_blocks));
         dsp::reset_buf(sc.pf_x, size_t(pf_cap) * size_t(d_dec));
@@ -210,6 +225,13 @@ struct DecodeSession {
                 simd::team_gemm4_b64_scratch(team, m.m4.view(), x, x_scales, x_bias8, size_t(batch), y,
                                              sc.xp_buf.data(), sc.xp_buf.size(), hook, hook_ctx,
                                              simd::GemmIsa::auto_dispatch, q4_hook_tile, prepacked_xp);
+            return;
+        case CohereLinear::Kind::w1:
+            if (batch == 1)
+                simd::team_gemv1_b64_hook(team, m.m1.view(), x, x_scales, x_bias8, y, hook, hook_ctx);
+            else
+                simd::team_gemm1_b64_scratch(team, m.m1.view(), x, x_scales, x_bias8, size_t(batch), y,
+                                             sc.xp_buf.data(), sc.xp_buf.size(), hook, hook_ctx, q4_hook_tile);
             return;
         }
     }
@@ -1026,8 +1048,11 @@ struct DecodeSession {
             dsp::reset_buf(sc.pf_gu, size_t(B) * work_stride);
         if (sc.q_buf.size() < size_t(B) * size_t(std::max({d_dec, cq_dim, d_ffn})))
             dsp::reset_buf(sc.q_buf, size_t(B) * size_t(std::max({d_dec, cq_dim, d_ffn})));
-        if (sc.xp_buf.size() < size_t(B) * size_t(std::max({d_dec, cq_dim, d_ffn})) + 128u)
-            dsp::reset_buf(sc.xp_buf, size_t(B) * size_t(std::max({d_dec, cq_dim, d_ffn})) + 128u);
+        const size_t max_beam_k = size_t(std::max({d_dec, cq_dim, d_ffn, d_enc}));
+        const size_t beam_xp_need =
+            std::max(size_t(B) * max_beam_k, simd::w1_packed_x_bytes(max_beam_k, size_t(B))) + 128u;
+        if (sc.xp_buf.size() < beam_xp_need)
+            dsp::reset_buf(sc.xp_buf, beam_xp_need);
         if (sc.pf_s.size() < size_t(B) * max_pf_blocks)
             dsp::reset_buf(sc.pf_s, size_t(B) * max_pf_blocks);
         if (sc.pf_b8.size() < size_t(B) * max_pf_blocks)

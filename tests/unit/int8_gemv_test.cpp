@@ -753,6 +753,250 @@ void verify_q4_b64_prepacked_multiblock_and_hooks() {
         check(wy_sdot == wy_i8mm, "wide cols=4096 128B-linear FEAT_I8MM 4x8 matches SDOT 0-ULP");
     }
 }
+
+void verify_w1_b64_exactness_and_hooks() {
+    const auto scalar_w1_ref = [](dictate::simd::Matrix1View m, const int8_t *x_row, const float *xs_row, float *y_out) {
+        const size_t n_blocks = m.cols / dictate::simd::w1_block_size;
+        const size_t tile_row_bytes = n_blocks * dictate::simd::w1_tile_bytes;
+        std::vector<int8_t> q5_all(m.cols, 0);
+        std::vector<float> lsc(n_blocks, 0.f), xsum(n_blocks, 0.f);
+        for (size_t b = 0; b < n_blocks; ++b) {
+            const float xs = xs_row[b];
+            if (!(xs != 0.f))
+                continue;
+            int32_t sq = 0;
+            float peak = 0.f;
+            std::array<float, 64> xg{};
+            for (size_t j = 0; j < 64u; ++j) {
+                const int8_t qv = x_row[b * 64u + j];
+                sq += int32_t(qv);
+                xg[j] = float(qv) * static_cast<float>(m.col_gain[b * 64u + j]);
+                peak = std::max(peak, std::fabs(xg[j]));
+            }
+            xsum[b] = float(sq) * xs;
+            if (!(peak >= 0x1p-100f))
+                continue;
+            lsc[b] = xs * (peak * (1.f / 31.f));
+            const float inv = 31.f / peak;
+            for (size_t j = 0; j < 64u; ++j) {
+                const int32_t qi = std::clamp(int32_t(std::nearbyint(xg[j] * inv)), -31, 31);
+                q5_all[b * 64u + j] = static_cast<int8_t>(qi);
+            }
+        }
+        for (size_t r = 0; r < m.rows; ++r) {
+            const size_t rt = r / dictate::simd::w1_row_tile;
+            const size_t rem = r % dictate::simd::w1_row_tile;
+            const size_t lane = rem & 15u;
+            const bool hi_half = (rem >= 16u);
+            float acc = 0.f;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const uint8_t *tp = m.w + rt * tile_row_bytes + b * dictate::simd::w1_tile_bytes;
+                int32_t dot = 0;
+                for (size_t k4 = 0; k4 < 16u; ++k4) {
+                    const uint8_t packed = tp[k4 * 16u + lane];
+                    const uint8_t nib = hi_half ? uint8_t(packed >> 4u) : uint8_t(packed & 0x0Fu);
+                    for (size_t i = 0; i < 4u; ++i) {
+                        const int32_t qv = int32_t(q5_all[b * 64u + k4 * 4u + i]);
+                        dot += ((nib & (1u << i)) != 0u) ? -qv : qv;
+                    }
+                }
+                const float b1 = static_cast<float>(m.mean[r * n_blocks + b]);
+                const float s1 = static_cast<float>(m.scale[r * n_blocks + b]);
+                acc = std::fma(b1, xsum[b], acc);
+                acc = std::fma(float(dot), s1 * lsc[b], acc);
+            }
+            y_out[r] = m.bias ? (m.bias[r] + acc) : acc;
+        }
+    };
+
+    for (const size_t cols : {size_t(64), size_t(128), size_t(1024), size_t(4160)}) {
+        const size_t n_blk = cols / dictate::simd::w1_block_size;
+        for (const size_t rows : {size_t(1), size_t(13), size_t(32), size_t(35), size_t(129)}) {
+            if (cols == 4160u && rows > 35u)
+                continue;
+            for (const bool with_bias : {false, true}) {
+                std::vector<float> wf(rows * cols), bias(rows);
+                for (size_t r = 0; r < rows; ++r) {
+                    bias[r] = float(int(r % 7) - 3) * 0.25f;
+                    const float row_amp = 0.05f + 0.02f * float(r % 5);
+                    for (size_t c = 0; c < cols; ++c) {
+                        const float col_amp = 0.4f + 1.8f * float((c % 17) + 1) / 17.f;
+                        wf[r * cols + c] = row_amp * col_amp * std::sin(float((r + 2) * 19 + c * 11) * 0.13f) -
+                                           0.03f * float(int((r + c) % 3) - 1);
+                    }
+                }
+                const auto m1 = dictate::simd::quantize_matrix1_b64(wf.data(), with_bias ? bias.data() : nullptr, rows,
+                                                                    cols);
+                constexpr size_t batch = 19; // spans kW1BatchBlk=16 + 2 + 1 tail
+                std::vector<float> xf(batch * cols), xs(batch * n_blk);
+                std::vector<int8_t> xq(batch * cols);
+                std::vector<int32_t> xb(batch * n_blk);
+                for (size_t b = 0; b < batch; ++b) {
+                    for (size_t c = 0; c < cols; ++c)
+                        xf[b * cols + c] = (b == 3 && c < 64u) ? 0.f : std::cos(float((b + 1) * 23 + c * 7) * 0.09f);
+                    (void)dictate::simd::quantize_vec_b64(xf.data() + b * cols, xq.data() + b * cols,
+                                                          xs.data() + b * n_blk, xb.data() + b * n_blk, cols);
+                }
+
+                for (const size_t lanes : {size_t(1), size_t(4), size_t(8)}) {
+                    dictate::simd::LaneTeam team(lanes);
+                    std::vector<float> yg_free(batch * rows, -11.f), yg_team(batch * rows, -22.f),
+                        yg_xb(batch * rows + 4u, -77.f);
+                    dictate::simd::gemm1_b64(m1, xq.data(), xs.data(), batch, yg_free.data(), lanes);
+                    team.gemm1_b64(m1, xq.data(), xs.data(), batch, yg_team.data());
+                    team.gemm1_b64(m1, xq.data(), xs.data(), xb.data(), batch, yg_xb.data());
+                    for (size_t c_i = 0; c_i < 4u; ++c_i)
+                        check(yg_xb[batch * rows + c_i] == -77.f, "gemm1_b64 preserves trailing output canary");
+                    for (size_t b = 0; b < batch; ++b) {
+                        std::vector<float> y_ref(rows, 0.f), yv_free(rows, -1.f), yv_team(rows, -2.f),
+                            yv_xb(rows + 3u, -55.f);
+                        scalar_w1_ref(m1, xq.data() + b * cols, xs.data() + b * n_blk, y_ref.data());
+                        dictate::simd::gemv1_b64(m1, xq.data() + b * cols, xs.data() + b * n_blk, yv_free.data(),
+                                                 lanes);
+                        team.gemv1_b64(m1, xq.data() + b * cols, xs.data() + b * n_blk, yv_team.data());
+                        team.gemv1_b64(m1, xq.data() + b * cols, xs.data() + b * n_blk, xb.data() + b * n_blk,
+                                       yv_xb.data());
+                        check(yv_xb[rows] == -55.f && yv_xb[rows + 1u] == -55.f, "gemv1_b64 preserves tail canary");
+                        for (size_t r = 0; r < rows; ++r) {
+                            const float exp_v = y_ref[r];
+                            check(yv_free[r] == exp_v, "gemv1_b64 matches scalar ref 0-ULP");
+                            check(yv_team[r] == exp_v, "LaneTeam::gemv1_b64 matches scalar ref 0-ULP");
+                            check(yv_xb[r] == exp_v, "LaneTeam::gemv1_b64(x_bias8) matches scalar ref 0-ULP");
+                            check(yg_free[b * rows + r] == exp_v, "gemm1_b64 matches gemv1_b64 0-ULP");
+                            check(yg_team[b * rows + r] == exp_v, "LaneTeam::gemm1_b64 matches gemv1_b64 0-ULP");
+                            check(yg_xb[b * rows + r] == exp_v, "LaneTeam::gemm1_b64(x_bias8) matches gemv1_b64 0-ULP");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify RowChunkHook alignment (128 and 32), caller misaligned scratch, and all-zero x_scales / all-zero weights.
+    {
+        constexpr size_t rows = 384, cols = 1024, batch = 17;
+        constexpr size_t n_blk = cols / dictate::simd::w1_block_size;
+        std::vector<float> wf(rows * cols, 0.f), bias(rows, 0.375f);
+        const auto m1_zero = dictate::simd::quantize_matrix1_b64(wf.data(), bias.data(), rows, cols);
+        for (size_t i = 0; i < wf.size(); ++i)
+            wf[i] = 0.08f * std::sin(float(i + 5) * 0.037f);
+        const auto m1 = dictate::simd::quantize_matrix1_b64(wf.data(), bias.data(), rows, cols);
+        std::vector<float> xf(batch * cols), xs(batch * n_blk);
+        std::vector<int8_t> xq(batch * cols);
+        std::vector<int32_t> xb(batch * n_blk);
+        for (size_t b = 0; b < batch; ++b) {
+            for (size_t c = 0; c < cols; ++c)
+                xf[b * cols + c] = std::cos(float((b + 2) * 17 + c * 9) * 0.05f);
+            (void)dictate::simd::quantize_vec_b64(xf.data() + b * cols, xq.data() + b * cols, xs.data() + b * n_blk,
+                                                  xb.data() + b * n_blk, cols);
+        }
+        struct W1HookCtx {
+            size_t total_rows = rows;
+            size_t tile = dictate::simd::hook_row_tile;
+            std::array<std::atomic<uint32_t>, rows> seen{};
+            std::atomic<bool> aligned{true};
+        };
+        const auto hook_fn = [](void *raw, size_t /*lane*/, size_t r0, size_t r1) {
+            auto &c = *static_cast<W1HookCtx *>(raw);
+            if ((r0 % c.tile) != 0u || (r1 != c.total_rows && (r1 % c.tile) != 0u))
+                c.aligned.store(false, std::memory_order_relaxed);
+            for (size_t r = r0; r < r1; ++r)
+                c.seen[r].fetch_add(1u, std::memory_order_relaxed);
+        };
+        dictate::simd::LaneTeam team(8);
+        std::vector<int8_t> xp_arena(dictate::simd::w1_packed_x_bytes(cols, batch) + 256u, int8_t(0x3C));
+        std::vector<float> y_gv(rows, -1.f), y_gm(batch * rows, -2.f), y_zero(rows, -3.f);
+        W1HookCtx hv{}, hm{};
+        dictate::simd::team_gemv1_b64_hook(team, m1, xq.data(), xs.data(), xb.data(), y_gv.data(), hook_fn, &hv);
+        dictate::simd::team_gemm1_b64_scratch(team, m1, xq.data(), xs.data(), xb.data(), batch, y_gm.data(),
+                                              xp_arena.data() + 29, xp_arena.size() - 29u, hook_fn, &hm);
+        check(hv.aligned.load(std::memory_order_relaxed) && hm.aligned.load(std::memory_order_relaxed),
+              "W1 RowChunkHook chunks align to hook_row_tile");
+        for (size_t r = 0; r < rows; ++r) {
+            check(hv.seen[r].load(std::memory_order_relaxed) == 1u && hm.seen[r].load(std::memory_order_relaxed) == 1u,
+                  "W1 RowChunkHook visits every row once");
+            check(y_gm[r] == y_gv[r], "hooked team_gemm1_b64_scratch token 0 matches team_gemv1_b64_hook 0-ULP");
+        }
+        std::vector<float> z_scales(n_blk, 0.f);
+        W1HookCtx hz{};
+        dictate::simd::team_gemv1_b64_hook(team, m1, xq.data(), z_scales.data(), nullptr, y_zero.data(), hook_fn, &hz);
+        for (size_t r = 0; r < rows; ++r)
+            check(hz.seen[r].load(std::memory_order_relaxed) == 1u && y_zero[r] == 0.375f,
+                  "gemv1_b64 all-zero scales returns exact bias and fires hook");
+        team.gemv1_b64(m1_zero, xq.data(), xs.data(), xb.data(), y_zero.data());
+        for (size_t r = 0; r < rows; ++r)
+            check(y_zero[r] == 0.375f, "all-zero Matrix1 returns exact bias");
+    }
+
+    // Reject invalid K and non-finite weights loudly.
+    std::array<float, 64> bad{};
+    bad.fill(0.5f);
+    for (const size_t bad_k : {size_t(0), size_t(16), size_t(32), size_t(48)}) {
+        bool threw = false;
+        try {
+            (void)dictate::simd::quantize_matrix1_b64(bad.data(), nullptr, 2, bad_k);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        check(threw, "quantize_matrix1_b64 rejects K not multiple of 64");
+    }
+    bad[7] = std::numeric_limits<float>::infinity();
+    bool threw_inf = false;
+    try {
+        (void)dictate::simd::quantize_matrix1_b64(bad.data(), nullptr, 1, 64);
+    } catch (const std::invalid_argument &) {
+        threw_inf = true;
+    }
+    check(threw_inf, "quantize_matrix1_b64 rejects non-finite weights");
+
+    // NaN in x_scales or col_gain must propagate NaN (never silently zero the block).
+    {
+        std::array<float, 64> w_ok{};
+        for (size_t i = 0; i < w_ok.size(); ++i)
+            w_ok[i] = 0.25f * std::sin(float(i + 1) * 0.37f);
+        auto m1_ok = dictate::simd::quantize_matrix1_b64(w_ok.data(), nullptr, 1, 64);
+        std::array<int8_t, 64> xq{};
+        xq.fill(7);
+        const float xs_nan = std::numeric_limits<float>::quiet_NaN();
+        float y_nan = 0.f;
+        dictate::simd::gemv1_b64(m1_ok, xq.data(), &xs_nan, nullptr, &y_nan, 1);
+        check(std::isnan(y_nan), "gemv1_b64 propagates NaN in x_scales");
+
+        auto m1_nan_g = m1_ok;
+        m1_nan_g.col_gain[3] = static_cast<float16_t>(std::numeric_limits<float>::quiet_NaN());
+        const float xs_ok = 0.125f;
+        y_nan = 0.f;
+        dictate::simd::gemv1_b64(m1_nan_g, xq.data(), &xs_ok, nullptr, &y_nan, 1);
+        check(std::isnan(y_nan), "gemv1_b64 propagates NaN in col_gain");
+
+        // Null pointer and rows * cols overflow checks.
+        bool threw_null_y = false;
+        try {
+            dictate::simd::gemv1_b64(m1_ok, xq.data(), &xs_ok, nullptr, nullptr, 1);
+        } catch (const std::invalid_argument &) {
+            threw_null_y = true;
+        }
+        check(threw_null_y, "gemv1_b64 rejects null output pointer");
+
+        bool threw_null_x = false;
+        try {
+            dictate::simd::gemv1_b64(m1_ok, nullptr, &xs_ok, nullptr, &y_nan, 1);
+        } catch (const std::invalid_argument &) {
+            threw_null_x = true;
+        }
+        check(threw_null_x, "gemv1_b64 rejects null input pointer");
+
+        dictate::simd::Matrix1View m_ovf(m1_ok.w.data(), m1_ok.scale.data(), m1_ok.mean.data(), m1_ok.col_gain.data(),
+                                         nullptr, std::numeric_limits<size_t>::max() / 16u + 1u, 64u);
+        bool threw_ovf = false;
+        try {
+            dictate::simd::gemm1_b64(m_ovf, xq.data(), &xs_ok, nullptr, 2u, &y_nan, 1);
+        } catch (const std::invalid_argument &) {
+            threw_ovf = true;
+        }
+        check(threw_ovf, "gemm1_b64 rejects rows * cols overflow");
+    }
+}
 } // namespace
 
 int main() {
@@ -762,6 +1006,7 @@ int main() {
     verify_q4_b64_exactness();
     verify_i8mm_batch15_q4_extremes();
     verify_q4_b64_prepacked_multiblock_and_hooks();
+    verify_w1_b64_exactness_and_hooks();
     verify_k_contract_and_canary();
     verify_nonfinite_rejection();
     verify_wide_scale_product();

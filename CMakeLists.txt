@@ -116,6 +116,7 @@ target_compile_definitions(dictate_ane_io PRIVATE DICTATE_PURE_CXX_TU=1 DICTATE_
 add_library(dictate_int8 STATIC
   src/asr/int8_gemv.cpp
   src/asr/q4_b64_gemv.cpp
+  src/asr/w1_b64_gemv.cpp
   src/asr/lane_team.cpp)
 target_include_directories(dictate_int8 PUBLIC src)
 target_compile_options(dictate_int8 PRIVATE ${strict_flags} ${fsm_switch_flags})

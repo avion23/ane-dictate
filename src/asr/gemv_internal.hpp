@@ -147,5 +147,12 @@ void gemm4_b64_dispatch(Matrix4View m, const int8_t *x, const float *x_scales, c
                         int8_t *xp_scratch, size_t xp_scratch_bytes, RowChunkHook hook, void *hook_ctx,
                         size_t hook_tile, const char *ctx, DispatchFn dispatch, void *dispatch_ctx,
                         const int8_t *prepacked_xp = nullptr);
+void gemv1_b64_dispatch(Matrix1View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, float *y,
+                        size_t max_lanes_cap, size_t min_parallel_weights, bool static_split, RowChunkHook hook,
+                        void *hook_ctx, size_t hook_tile, const char *ctx, DispatchFn dispatch, void *dispatch_ctx);
+void gemm1_b64_dispatch(Matrix1View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
+                        float *y, size_t max_lanes_cap, size_t min_parallel_weights, int8_t *xp_scratch,
+                        size_t xp_scratch_bytes, RowChunkHook hook, void *hook_ctx, size_t hook_tile, const char *ctx,
+                        DispatchFn dispatch, void *dispatch_ctx);
 
 } // namespace dictate::simd::detail
