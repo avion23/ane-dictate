@@ -102,6 +102,21 @@ def release_allowed(evidence: GateEvidence) -> bool:
     return evidence.quality is True and evidence.latency is True
 
 
+def _enforce_shipping_encoder_tiers(bundle_verify: Mapping[str, Any]) -> None:
+    """Rejects sub-4-bit encoder LUT tiers (W1_LUT/W2_LUT) from shipping `cohere-pipeline` bundles."""
+    mac_law = bundle_verify.get("mac_law")
+    tc = mac_law.get("tier_counts") if isinstance(mac_law, Mapping) else None
+    if not isinstance(tc, Mapping):
+        return
+    n_w1 = int(tc.get("w1_lut", 0))
+    n_w2 = int(tc.get("w2_lut", 0))
+    if n_w1 > 0 or n_w2 > 0:
+        raise ValueError(
+            f"Shipping cohere-pipeline forbids sub-4-bit encoder LUT tiers "
+            f"(found W1_LUT={n_w1}, W2_LUT={n_w2}); use W4_LUT GPTQ"
+        )
+
+
 def _elapsed_seconds(t_start_ns: int) -> float:
     return round((time.monotonic_ns() - t_start_ns) / 1e9, 3)
 
@@ -994,6 +1009,7 @@ def run_cohere_pipeline(
             allow_missing_fp8_scales=allow_missing_fp8_scales,
             verify_sha256=True,
         )
+        _enforce_shipping_encoder_tiers(report["bundle_verify"])
         report["canonical_weight_guard"] = run_canonical_weight_guard_gate(
             staging_bundle, ane_fp16=True, emit_receipt=False
         )
@@ -1395,6 +1411,7 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
                     require_manifest=not bool(getattr(args, "allow_missing_manifest", False)),
                     report_json=args.json,
                 )
+                _enforce_shipping_encoder_tiers(res)
                 ml = res["mac_law"]
                 tc = ml["tier_counts"]
                 jb = res["jetsam_budget"]

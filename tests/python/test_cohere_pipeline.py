@@ -2954,3 +2954,14 @@ def test_p06_honest_latency_bench_and_pipeline_gate(
             artifacts_dir=tmp_path / "art_nototal_b",
         )
     assert sys.executable
+
+
+def test_shipping_pipeline_forbids_w1_and_w2_encoder_tiers() -> None:
+    """Shipping cohere-pipeline must reject sub-4-bit W1_LUT/W2_LUT encoder tiers in favor of W4_LUT GPTQ."""
+    from ane_weights.cohere.pipeline import _enforce_shipping_encoder_tiers
+
+    _enforce_shipping_encoder_tiers({"mac_law": {"tier_counts": {"w4_lut": 335, "w2_lut": 0, "w1_lut": 0}}})
+    with pytest.raises(ValueError, match=r"W1_LUT=1, W2_LUT=0"):
+        _enforce_shipping_encoder_tiers({"mac_law": {"tier_counts": {"w4_lut": 200, "w2_lut": 0, "w1_lut": 1}}})
+    with pytest.raises(ValueError, match=r"W1_LUT=0, W2_LUT=1"):
+        _enforce_shipping_encoder_tiers({"mac_law": {"tier_counts": {"w4_lut": 200, "w2_lut": 1, "w1_lut": 0}}})
