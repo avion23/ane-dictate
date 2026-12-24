@@ -97,7 +97,7 @@ def apply_gptaq_teacher_shift(
     )
     tr_mean = max(float(np.trace(s_reg)) / float(s_reg.shape[0]), 1e-12)
     s_reg[np.diag_indices(s_reg.shape[0])] += 0.10 * tr_mean
-    c_fac = cho_factor(s_reg, lower=True, check_finite=False)
+    c_fac = cho_factor(s_reg, lower=True, overwrite_a=True, check_finite=False)
     delta_t = cho_solve(c_fac, cross_rx_mean.T, check_finite=False)
     del c_fac, s_reg
     delta_w = float(alpha) * delta_t.T

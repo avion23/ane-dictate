@@ -228,34 +228,35 @@ def solve_moment_gptq_w4(
 
     chol_l: np.ndarray | None = None
     max_eig = _estimate_spectral_top_eig(m)
-    try:
-        chol_l = np.linalg.cholesky(m)
-    except np.linalg.LinAlgError:
-        psd_probe = 0.25 * 1e-10 * float(in_c) * max_eig
+    if not (covariance_is_psd and oas_shrink):
         try:
-            if psd_probe > 0.0:
-                np.linalg.cholesky(m + psd_probe * np.eye(in_c, dtype=np.float64))
-                m = m + psd_probe * np.eye(in_c, dtype=np.float64)
-            else:
-                raise np.linalg.LinAlgError("non-positive probe")
+            chol_l = np.linalg.cholesky(m)
         except np.linalg.LinAlgError:
-            eigvals = np.linalg.eigvalsh(m)
-            max_eig = float(eigvals[-1])
-            min_eig = float(eigvals[0])
-            if not (math.isfinite(max_eig) and math.isfinite(min_eig)):
-                raise ValueError("moment matrix eigenvalues are non-finite") from None
-            if max_eig <= 0.0:
-                raise ValueError(f"moment matrix has zero or non-positive max eigenvalue: {max_eig}") from None
-            psd_tol = 1e-10 * float(in_c) * max_eig
-            if min_eig < -psd_tol:
-                raise ValueError(
-                    f"moment matrix is indefinite (min_eig={min_eig:.3e} < -{psd_tol:.3e}, max_eig={max_eig:.3e})"
-                ) from None
-            if min_eig < 0.0:
-                e_vals, e_vecs = np.linalg.eigh(m)
-                e_vals = np.maximum(e_vals, 0.0)
-                m = (e_vecs * e_vals) @ e_vecs.T
-                m = 0.5 * (m + m.T)
+            psd_probe = 0.25 * 1e-10 * float(in_c) * max_eig
+            try:
+                if psd_probe > 0.0:
+                    np.linalg.cholesky(m + psd_probe * np.eye(in_c, dtype=np.float64))
+                    m = m + psd_probe * np.eye(in_c, dtype=np.float64)
+                else:
+                    raise np.linalg.LinAlgError("non-positive probe")
+            except np.linalg.LinAlgError:
+                eigvals = np.linalg.eigvalsh(m)
+                max_eig = float(eigvals[-1])
+                min_eig = float(eigvals[0])
+                if not (math.isfinite(max_eig) and math.isfinite(min_eig)):
+                    raise ValueError("moment matrix eigenvalues are non-finite") from None
+                if max_eig <= 0.0:
+                    raise ValueError(f"moment matrix has zero or non-positive max eigenvalue: {max_eig}") from None
+                psd_tol = 1e-10 * float(in_c) * max_eig
+                if min_eig < -psd_tol:
+                    raise ValueError(
+                        f"moment matrix is indefinite (min_eig={min_eig:.3e} < -{psd_tol:.3e}, max_eig={max_eig:.3e})"
+                    ) from None
+                if min_eig < 0.0:
+                    e_vals, e_vecs = np.linalg.eigh(m)
+                    e_vals = np.maximum(e_vals, 0.0)
+                    m = (e_vecs * e_vals) @ e_vecs.T
+                    m = 0.5 * (m + m.T)
 
     if oas_shrink:
         eff_n = float(in_c) if n_eff is None else float(n_eff)

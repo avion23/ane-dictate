@@ -769,12 +769,101 @@ def batched_greedy_d2_kmeans_1d_fp16(
         if (uniform_weights and edges is not None)
         else None
     )
-    use_u64_key_sort = (not uniform_weights) and m_elems <= np.iinfo(np.uint32).max
+    use_hist_f16 = (not uniform_weights) and m_elems >= 32768 and n_groups <= 4
+    use_u64_key_sort = (not uniform_weights) and (not use_hist_f16) and m_elems <= np.iinfo(np.uint32).max
     idx_u64 = np.arange(m_elems, dtype=np.uint64)[None, :] if use_u64_key_sort else None
     pow2_cols = (n_cols & (n_cols - 1)) == 0
     tile_g = max(1, min(n_groups, max(1, (4 * 1024 * 1024) // max(1, m_elems * 8)) * 8))
+    if use_hist_f16:
+        b_len_h = 1024
+        b_v = np.empty((n_groups, b_len_h), dtype=np.float64)
+        b_w = np.empty((n_groups, b_len_h), dtype=np.float64)
+        b_wv = np.empty((n_groups, b_len_h), dtype=np.float64)
+        cw_pos = np.maximum(cw, 1e-30)
+        for gg in range(n_groups):
+            vf_g = np.clip(raw_arr[gg], -FP16_MAX, FP16_MAX).astype(np.float32, copy=False)
+            f16_g = vf_g.astype(np.float16)
+            u16 = f16_g.view(np.uint16).ravel()
+            # Strict ascending order over finite FP16 domain [-65504, +65504], merging -0.0 into +0.0 at 32768.
+            key = np.where(u16 >= np.uint16(0x8000), np.uint16(0xFFFF) - u16, u16 + np.uint16(0x8000))
+            key[u16 == np.uint16(0x8000)] = np.uint16(0x8000)
+            if rw is None:
+                wf_g = np.broadcast_to(cw_pos[None, :], (n_rows, n_cols)).ravel()
+            else:
+                wf_g = (np.maximum(rw[gg], 1e-30)[:, None] * cw_pos[None, :]).ravel()
+            cnt_h = np.bincount(key, minlength=65536)
+            nz = np.flatnonzero(cnt_h)
+            if nz.size == 0:
+                b_v[gg] = 0.0
+                b_w[gg] = 1e-30
+                b_wv[gg] = 0.0
+                continue
+            w_h_all = np.bincount(key, weights=wf_g, minlength=65536)
+            wv_h_all = np.bincount(key, weights=wf_g * vf_g.ravel().astype(np.float64), minlength=65536)
+            u_cnt = cnt_h[nz].astype(np.int64)
+            u_w = w_h_all[nz]
+            u_wv = wv_h_all[nz]
+            u_v = u_wv / np.maximum(u_w, 1e-300)
+            n_nz = int(nz.size)
+            if n_nz <= b_len_h:
+                b_v[gg, :n_nz] = u_v
+                b_w[gg, :n_nz] = u_w
+                b_wv[gg, :n_nz] = u_wv
+                if n_nz < b_len_h:
+                    b_v[gg, n_nz:] = u_v[-1]
+                    b_w[gg, n_nz:] = 0.0
+                    b_wv[gg, n_nz:] = 0.0
+                continue
+            # Preserve exact extreme tail elements (by cumulative count, not unique FP16 value count).
+            cum_all = np.cumsum(u_cnt)
+            tot_all = int(cum_all[-1])
+            k_lo = min(n_nz // 4, int(np.searchsorted(cum_all, tail_k, side="right")) + 1)
+            k_hi_pos = int(np.searchsorted(cum_all, max(tot_all - tail_k, 0), side="left"))
+            k_hi = min(n_nz // 4, max(1, n_nz - k_hi_pos))
+            mid_n = b_len_h - k_lo - k_hi
+            mid_cnt = u_cnt[k_lo : n_nz - k_hi]
+            mid_w = u_w[k_lo : n_nz - k_hi]
+            mid_wv = u_wv[k_lo : n_nz - k_hi]
+            mid_v = u_v[k_lo : n_nz - k_hi]
+            if mid_cnt.size <= mid_n:
+                b_v[gg, :n_nz] = u_v
+                b_w[gg, :n_nz] = u_w
+                b_wv[gg, :n_nz] = u_wv
+                if n_nz < b_len_h:
+                    b_v[gg, n_nz:] = u_v[-1]
+                    b_w[gg, n_nz:] = 0.0
+                    b_wv[gg, n_nz:] = 0.0
+                continue
+            cum_c = np.cumsum(mid_cnt)
+            tot_c = int(cum_c[-1])
+            bin_id = np.clip((cum_c * mid_n - 1) // max(tot_c, 1), 0, mid_n - 1)
+            m_w = np.bincount(bin_id, weights=mid_w, minlength=mid_n)
+            m_wv = np.bincount(bin_id, weights=mid_wv, minlength=mid_n)
+            m_active = m_w > 0.0
+            m_v = np.empty(mid_n, dtype=np.float64)
+            m_v[m_active] = m_wv[m_active] / np.maximum(m_w[m_active], 1e-300)
+            if not bool(np.all(m_active)):
+                last_v = float(mid_v[0])
+                for bi in range(mid_n):
+                    if m_active[bi]:
+                        last_v = float(m_v[bi])
+                    else:
+                        m_v[bi] = last_v
+            b_v[gg, :k_lo] = u_v[:k_lo]
+            b_v[gg, k_lo : k_lo + mid_n] = m_v
+            b_v[gg, k_lo + mid_n :] = u_v[n_nz - k_hi :]
+            b_w[gg, :k_lo] = u_w[:k_lo]
+            b_w[gg, k_lo : k_lo + mid_n] = m_w
+            b_w[gg, k_lo + mid_n :] = u_w[n_nz - k_hi :]
+            b_wv[gg, :k_lo] = u_wv[:k_lo]
+            b_wv[gg, k_lo : k_lo + mid_n] = m_wv
+            b_wv[gg, k_lo + mid_n :] = u_wv[n_nz - k_hi :]
+        b_len = b_len_h
+        g_loop_skip = True
+    else:
+        g_loop_skip = False
 
-    for g0 in range(0, n_groups, tile_g):
+    for g0 in ([] if g_loop_skip else range(0, n_groups, tile_g)):
         g1 = min(n_groups, g0 + tile_g)
         tg = g1 - g0
         if uniform_weights:
@@ -1367,6 +1456,8 @@ def gptq_quantize_matrix(
         eb_buf = np.empty((blocksize, out_c), dtype=np.float32)
         ib_buf = np.empty((blocksize, out_c), dtype=np.uint8)
         upd_t = np.empty((blocksize, out_c), dtype=np.float32)
+        from ane_weights._gptq_native import native_q4_even_pass_block_f32
+
         for b1 in range(0, in_c, blocksize):
             b2 = min(b1 + blocksize, in_c)
             cnt = b2 - b1
@@ -1376,38 +1467,55 @@ def gptq_quantize_matrix(
             eb_t = eb_buf[:cnt]
             ib_t = ib_buf[:cnt]
             ub = u_f32_mat[b1:b2, b1:b2]
-            for kk in range(cnt):
-                col_v = wb_t[kk]
-                dk = max(float(ub[kk, kk]), dk_f32)
-                col_grp = col_v.reshape(n_groups, group_size)
-                if use_bsearch_pow2:
-                    if mids_flat is None or m_root is None or g_m_off is None:
-                        raise RuntimeError("use_bsearch_pow2 requires initialized midpoint tables")
-                    if n_centroids == 16:
-                        idx_c = (col_grp > m_root).astype(np.int32) << 3
-                        idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 3)]).astype(np.int32) << 2
-                        idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 1)]).astype(np.int32) << 1
-                        idx_c += (col_grp > mids_flat[g_m_off + idx_c]).astype(np.int32)
-                    elif n_centroids == 8:
-                        idx_c = (col_grp > m_root).astype(np.int32) << 2
-                        idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 1)]).astype(np.int32) << 1
-                        idx_c += (col_grp > mids_flat[g_m_off + idx_c]).astype(np.int32)
-                    elif n_centroids == 4:
-                        idx_c = (col_grp > m_root).astype(np.int32) << 1
-                        idx_c += (col_grp > mids_flat[g_m_off + idx_c]).astype(np.int32)
+            ran_native = False
+            if use_bsearch_pow2 and mids_flat is not None and m_root is not None:
+                ran_native = native_q4_even_pass_block_f32(
+                    wb_t,
+                    ub,
+                    n_groups,
+                    group_size,
+                    c_flat,
+                    mids_flat,
+                    m_root.ravel(),
+                    n_centroids,
+                    dk_f32,
+                    qb_t,
+                    eb_t,
+                    ib_t,
+                )
+            if not ran_native:
+                for kk in range(cnt):
+                    col_v = wb_t[kk]
+                    dk = max(float(ub[kk, kk]), dk_f32)
+                    col_grp = col_v.reshape(n_groups, group_size)
+                    if use_bsearch_pow2:
+                        if mids_flat is None or m_root is None or g_m_off is None:
+                            raise RuntimeError("use_bsearch_pow2 requires initialized midpoint tables")
+                        if n_centroids == 16:
+                            idx_c = (col_grp > m_root).astype(np.int32) << 3
+                            idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 3)]).astype(np.int32) << 2
+                            idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 1)]).astype(np.int32) << 1
+                            idx_c += (col_grp > mids_flat[g_m_off + idx_c]).astype(np.int32)
+                        elif n_centroids == 8:
+                            idx_c = (col_grp > m_root).astype(np.int32) << 2
+                            idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 1)]).astype(np.int32) << 1
+                            idx_c += (col_grp > mids_flat[g_m_off + idx_c]).astype(np.int32)
+                        elif n_centroids == 4:
+                            idx_c = (col_grp > m_root).astype(np.int32) << 1
+                            idx_c += (col_grp > mids_flat[g_m_off + idx_c]).astype(np.int32)
+                        else:
+                            idx_c = (col_grp > m_root).astype(np.int32)
                     else:
-                        idx_c = (col_grp > m_root).astype(np.int32)
-                else:
-                    idx_c = np.argmin(np.abs(col_grp[:, :, None] - c_f32[:, None, :]), axis=2).astype(np.int32)
-                ib_t[kk] = idx_c.astype(np.uint8).ravel()
-                qc = c_flat[g_c_off + idx_c].ravel()
-                qb_t[kk] = qc
-                ek = (col_v - qc) * np.float32(1.0 / dk)
-                eb_t[kk] = ek
-                if kk + 1 < cnt:
-                    tail_upd = upd_t[: cnt - (kk + 1)]
-                    np.multiply(ub[kk, kk + 1 :][:, None], ek[None, :], out=tail_upd)
-                    wb_t[kk + 1 :] -= tail_upd
+                        idx_c = np.argmin(np.abs(col_grp[:, :, None] - c_f32[:, None, :]), axis=2).astype(np.int32)
+                    ib_t[kk] = idx_c.astype(np.uint8).ravel()
+                    qc = c_flat[g_c_off + idx_c].ravel()
+                    qb_t[kk] = qc
+                    ek = (col_v - qc) * np.float32(1.0 / dk)
+                    eb_t[kk] = ek
+                    if kk + 1 < cnt:
+                        tail_upd = upd_t[: cnt - (kk + 1)]
+                        np.multiply(ub[kk, kk + 1 :][:, None], ek[None, :], out=tail_upd)
+                        wb_t[kk + 1 :] -= tail_upd
             q_res_t_f16[b1:b2] = qb_t.astype(np.float16)
             idx_res_t_u8[b1:b2] = ib_t
             if b2 < in_c:
@@ -1551,19 +1659,25 @@ def gptq_quantize_matrix(
 
         def _group_loss_many(q_cands: Sequence[np.ndarray]) -> list[np.ndarray]:
             k_c = len(q_cands)
-            diff_cat = np.empty((k_c * out_c, in_c), dtype=np.float64)
-            for ci, qc_f16 in enumerate(q_cands):
-                np.subtract(w_orig, qc_f16, out=diff_cat[ci * out_c : (ci + 1) * out_c], casting="unsafe")
             if use_r_eval:
-                if r_scaled is None:
-                    raise RuntimeError("use_r_eval requires non-null r_scaled")
-                dr_cat = diff_cat @ r_scaled
-                quad = np.einsum("ij,ij->i", dr_cat, dr_cat).reshape(k_c, out_c)
+                if r_scaled_f32 is None:
+                    raise RuntimeError("use_r_eval requires non-null r_scaled_f32")
+                diff_cat_f32 = np.empty((k_c * out_c, in_c), dtype=np.float32)
+                w_f32_mat = np.asarray(w_sort, dtype=np.float32)
+                for ci, qc_f16 in enumerate(q_cands):
+                    np.subtract(w_f32_mat, qc_f16, out=diff_cat_f32[ci * out_c : (ci + 1) * out_c], casting="unsafe")
+                dr_cat = diff_cat_f32 @ r_scaled_f32
+                quad = np.einsum("ij,ij->i", dr_cat, dr_cat, dtype=np.float64).reshape(k_c, out_c)
                 if damp_scaled != 0.0:
-                    quad -= damp_scaled * np.einsum("ij,ij->i", diff_cat, diff_cat).reshape(k_c, out_c)
+                    quad -= damp_scaled * np.einsum("ij,ij->i", diff_cat_f32, diff_cat_f32, dtype=np.float64).reshape(
+                        k_c, out_c
+                    )
             else:
                 if h_eval is None:
                     raise RuntimeError("non-Cholesky eval requires non-null h_eval")
+                diff_cat = np.empty((k_c * out_c, in_c), dtype=np.float64)
+                for ci, qc_f16 in enumerate(q_cands):
+                    np.subtract(w_orig, qc_f16, out=diff_cat[ci * out_c : (ci + 1) * out_c], casting="unsafe")
                 dh_cat = diff_cat @ h_eval
                 quad = np.einsum("ij,ij->i", dh_cat, diff_cat).reshape(k_c, out_c)
             weighted = (quad * eval_rw[None, :]).reshape(k_c, n_groups, group_size).sum(axis=2)
@@ -1723,6 +1837,8 @@ def gptq_quantize_matrix(
                     q_refit_f16[r0:r1] = c_refit_f16[inv_2d[g].reshape(group_size, in_c)]
             del m_batch
         else:
+            from ane_weights._gptq_native import native_q4_refit_gram_f32
+
             elem_bytes = 4 if use_r_eval else 8
             chunk_rows_max = max(1, (16 * 1024 * 1024) // max(1, n_centroids * in_c * elem_bytes))
             for g in range(n_groups):
@@ -1730,29 +1846,35 @@ def gptq_quantize_matrix(
                 k_eff = int(keff_all[g])
                 inv_g = inv_2d[g].reshape(group_size, in_c)
                 rw_g = eval_rw[r0:r1]
-                g_mat = np.zeros((k_eff, k_eff), dtype=np.float64)
-                for c0 in range(0, group_size, chunk_rows_max):
-                    c1 = min(group_size, c0 + chunk_rows_max)
-                    cnt_r = c1 - c0
-                    inv_c = inv_g[c0:c1]
-                    rw_c = rw_g[c0:c1]
-                    rc_c = np.arange(cnt_r * in_c, dtype=np.int64)
-                    if use_r_eval:
-                        if r_scaled_f32 is None:
-                            raise RuntimeError("use_r_eval requires non-null r_scaled_f32")
-                        m_c32 = np.zeros((k_eff, cnt_r * in_c), dtype=np.float32)
-                        m_c32.ravel()[inv_c.ravel().astype(np.int64) * (cnt_r * in_c) + rc_c] = np.repeat(
-                            np.sqrt(rw_c).astype(np.float32), in_c
-                        )
-                        s_f = (m_c32.reshape(k_eff * cnt_r, in_c) @ r_scaled_f32).reshape(k_eff, cnt_r * in_c)
-                        g_mat += (s_f @ s_f.T).astype(np.float64)
-                    else:
-                        if h_eval is None:
-                            raise RuntimeError("non-Cholesky eval requires non-null h_eval")
-                        m_c = np.zeros((k_eff, cnt_r * in_c), dtype=np.float64)
-                        m_c.ravel()[inv_c.ravel().astype(np.int64) * (cnt_r * in_c) + rc_c] = 1.0
-                        t_c = (m_c.reshape(k_eff * cnt_r, in_c) @ h_eval).reshape(k_eff, cnt_r, in_c)
-                        g_mat += (t_c * rw_c[None, :, None]).reshape(k_eff, cnt_r * in_c) @ m_c.T
+                g_native: np.ndarray | None = None
+                if use_r_eval and r_scaled_f32 is not None:
+                    g_native = native_q4_refit_gram_f32(inv_g, rw_g.astype(np.float32), r_scaled_f32, k_eff)
+                if g_native is not None:
+                    g_mat = g_native
+                else:
+                    g_mat = np.zeros((k_eff, k_eff), dtype=np.float64)
+                    for c0 in range(0, group_size, chunk_rows_max):
+                        c1 = min(group_size, c0 + chunk_rows_max)
+                        cnt_r = c1 - c0
+                        inv_c = inv_g[c0:c1]
+                        rw_c = rw_g[c0:c1]
+                        rc_c = np.arange(cnt_r * in_c, dtype=np.int64)
+                        if use_r_eval:
+                            if r_scaled_f32 is None:
+                                raise RuntimeError("use_r_eval requires non-null r_scaled_f32")
+                            m_c32 = np.zeros((k_eff, cnt_r * in_c), dtype=np.float32)
+                            m_c32.ravel()[inv_c.ravel().astype(np.int64) * (cnt_r * in_c) + rc_c] = np.repeat(
+                                np.sqrt(rw_c).astype(np.float32), in_c
+                            )
+                            s_f = (m_c32.reshape(k_eff * cnt_r, in_c) @ r_scaled_f32).reshape(k_eff, cnt_r * in_c)
+                            g_mat += (s_f @ s_f.T).astype(np.float64)
+                        else:
+                            if h_eval is None:
+                                raise RuntimeError("non-Cholesky eval requires non-null h_eval")
+                            m_c = np.zeros((k_eff, cnt_r * in_c), dtype=np.float64)
+                            m_c.ravel()[inv_c.ravel().astype(np.int64) * (cnt_r * in_c) + rc_c] = 1.0
+                            t_c = (m_c.reshape(k_eff * cnt_r, in_c) @ h_eval).reshape(k_eff, cnt_r, in_c)
+                            g_mat += (t_c * rw_c[None, :, None]).reshape(k_eff, cnt_r * in_c) @ m_c.T
                 if wcnt_all is not None:
                     g_mat[np.diag_indices(k_eff)] -= damp_scaled * wcnt_all[g, :k_eff]
                 g_mat = 0.5 * (g_mat + g_mat.T)
@@ -2012,7 +2134,8 @@ def oas_uncentered_moment(
         return 0.5 * (s_zero + s_zero.T)
 
     n = max(float(n_eff), 1.0 + 1e-6)
-    tr_c2 = float(np.sum(cov * cov))
+    cov_flat = cov.ravel()
+    tr_c2 = float(cov_flat @ cov_flat)
     tr2 = tr_c * tr_c
     if d == 1:
         alpha = float(min_shrink)

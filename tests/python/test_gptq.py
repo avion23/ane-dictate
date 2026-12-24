@@ -690,3 +690,88 @@ def test_dtrtri_cholesky_inv_and_l2_tiled_lut16_projection_exact_parity() -> Non
     q_ref = c_mat[g_idx, idx_ref].reshape(n_groups * group_size, in_c)
     q_got = quantize_groups_to_sorted_lut(vals, c_mat, group_size)
     np.testing.assert_array_equal(q_got, q_ref)
+
+
+def test_gptq_native_kernels_match_numpy_reference() -> None:
+    """Differential parity between optional C99/GCD kernels and pure-NumPy references across odd shapes."""
+    from ane_weights._gptq_native import (
+        load_gptq_native_lib,
+        native_als_row_scale_step_f32,
+        native_q4_even_pass_block_f32,
+        native_q4_refit_gram_f32,
+    )
+    from ane_weights.cohere.quant_pack import _searchsorted_left_branchless_1d
+
+    if load_gptq_native_lib() is None:
+        pytest.skip("clang/Darwin native GPTQ kernels unavailable")
+
+    rng = np.random.default_rng(20261224)
+    # 1. als_row_scale_step_f32 across n_centroids in (2, 4, 8, 16) with non-power-of-two shape.
+    out_c, in_c = 137, 193
+    w_f32 = rng.normal(0.0, 0.25, size=(out_c, in_c)).astype(np.float32)
+    inv_r = rng.uniform(0.5, 2.0, size=out_c).astype(np.float32)
+    cw = rng.uniform(0.1, 3.0, size=in_c).astype(np.float32)
+    for k in (2, 4, 8, 16):
+        lut = np.sort(rng.normal(0.0, 0.4, size=k).astype(np.float32))
+        mids = np.ascontiguousarray(0.5 * (lut[:-1] + lut[1:]), dtype=np.float32)
+        num_c = np.empty(out_c, dtype=np.float64)
+        den_c = np.empty(out_c, dtype=np.float64)
+        assert native_als_row_scale_step_f32(w_f32, inv_r, lut, mids, cw, num_c, den_c)
+        wn = w_f32 * inv_r[:, None]
+        q_ref = lut[_searchsorted_left_branchless_1d(mids, wn)]
+        q_cw = q_ref * cw[None, :]
+        num_ref = np.sum(w_f32 * q_cw, axis=1, dtype=np.float64)
+        den_ref = np.sum(q_ref * q_cw, axis=1, dtype=np.float64)
+        np.testing.assert_allclose(num_c, num_ref, rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(den_c, den_ref, rtol=1e-6, atol=1e-7)
+
+    # 2. q4_even_pass_block_f32 for n_groups=1 and n_groups>1 across n_centroids in (2, 4, 8, 16).
+    for n_groups, group_size in ((1, 139), (3, 47)):
+        rows = n_groups * group_size
+        cnt = 37
+        for k in (2, 4, 8, 16):
+            wb_ref = rng.normal(0.0, 0.3, size=(cnt, rows)).astype(np.float32)
+            wb_c = wb_ref.copy()
+            ub = np.triu(rng.uniform(0.05, 0.4, size=(cnt, cnt)).astype(np.float32))
+            np.fill_diagonal(ub, rng.uniform(0.5, 2.0, size=cnt).astype(np.float32))
+            c_mat = np.sort(rng.normal(0.0, 0.3, size=(n_groups, k)).astype(np.float32), axis=1)
+            mids = np.ascontiguousarray(0.5 * (c_mat[:, :-1] + c_mat[:, 1:]), dtype=np.float32)
+            half_k = k >> 1
+            m_root = np.ascontiguousarray(0.5 * (c_mat[:, half_k - 1 : half_k] + c_mat[:, half_k : half_k + 1]))
+            qb_c = np.empty((cnt, rows), dtype=np.float32)
+            eb_c = np.empty((cnt, rows), dtype=np.float32)
+            ib_c = np.empty((cnt, rows), dtype=np.uint8)
+            assert native_q4_even_pass_block_f32(
+                wb_c, ub, n_groups, group_size, c_mat.ravel(), mids.ravel(), m_root.ravel(), k, 1e-6, qb_c, eb_c, ib_c
+            )
+            qb_ref = np.empty_like(qb_c)
+            eb_ref = np.empty_like(eb_c)
+            ib_ref = np.empty_like(ib_c)
+            for kk in range(cnt):
+                dk = max(float(ub[kk, kk]), 1e-6)
+                for g in range(n_groups):
+                    sl = slice(g * group_size, (g + 1) * group_size)
+                    idx = _searchsorted_left_branchless_1d(mids[g], wb_ref[kk, sl])
+                    ib_ref[kk, sl] = idx.astype(np.uint8)
+                    qb_ref[kk, sl] = c_mat[g, idx]
+                eb_ref[kk] = (wb_ref[kk] - qb_ref[kk]) * np.float32(1.0 / dk)
+                if kk + 1 < cnt:
+                    wb_ref[kk + 1 :] -= ub[kk, kk + 1 :][:, None] * eb_ref[kk][None, :]
+            np.testing.assert_array_equal(ib_c, ib_ref)
+            np.testing.assert_array_equal(qb_c, qb_ref)
+            np.testing.assert_allclose(eb_c, eb_ref, rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(wb_c, wb_ref, rtol=1e-5, atol=1e-6)
+
+    # 3. q4_refit_gram_f32 vs dense upper-triangular reference on non-power-of-two shape with rw != 1.
+    r_rows, r_cols, k_eff = 73, 149, 13
+    inv_2d = rng.integers(0, k_eff, size=(r_rows, r_cols), dtype=np.int32)
+    rw = rng.uniform(0.2, 3.5, size=r_rows).astype(np.float32)
+    r_triu = np.ascontiguousarray(np.triu(rng.normal(0.0, 0.2, size=(r_cols, r_cols)).astype(np.float32)))
+    g_c = native_q4_refit_gram_f32(inv_2d, rw, r_triu, k_eff)
+    assert g_c is not None
+    m_dense = np.zeros((k_eff, r_rows * r_cols), dtype=np.float32)
+    flat_idx = inv_2d.ravel().astype(np.int64) * (r_rows * r_cols) + np.arange(r_rows * r_cols, dtype=np.int64)
+    m_dense.ravel()[flat_idx] = np.repeat(np.sqrt(rw), r_cols)
+    s_ref = (m_dense.reshape(k_eff * r_rows, r_cols) @ r_triu).reshape(k_eff, r_rows * r_cols)
+    g_ref = (s_ref @ s_ref.T).astype(np.float64)
+    np.testing.assert_allclose(g_c, g_ref, rtol=1e-4, atol=1e-4)

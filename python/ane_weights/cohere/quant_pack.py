@@ -217,6 +217,60 @@ def compute_w4_row_scales(
     return np.ascontiguousarray(r_f16, dtype=np.float16)
 
 
+def _searchsorted_left_branchless_1d(mids: np.ndarray, vals: np.ndarray) -> np.ndarray:
+    """Exact `np.searchsorted(mids, vals, side='left')` via branchless binary search for <= 16-entry LUTs."""
+    n_m = int(mids.size)
+    if n_m == 15:
+        idx = (vals > mids[7]).astype(np.intp) << 3
+        idx += (vals > mids[idx + 3]).astype(np.intp) << 2
+        idx += (vals > mids[idx + 1]).astype(np.intp) << 1
+        idx += (vals > mids[idx]).astype(np.intp)
+        return idx
+    if n_m == 7:
+        idx = (vals > mids[3]).astype(np.intp) << 2
+        idx += (vals > mids[idx + 1]).astype(np.intp) << 1
+        idx += (vals > mids[idx]).astype(np.intp)
+        return idx
+    if n_m == 3:
+        idx = (vals > mids[1]).astype(np.intp) << 1
+        idx += (vals > mids[idx]).astype(np.intp)
+        return idx
+    if n_m == 1:
+        return (vals > mids[0]).astype(np.intp)
+    return np.searchsorted(mids, vals)
+
+
+def _als_lloyd_lut_f16(
+    w2d: np.ndarray,
+    r_cur: np.ndarray,
+    rw_base: np.ndarray,
+    cw_vec: np.ndarray,
+    n_centroids: int,
+    n_lloyd: int,
+    qs: np.ndarray,
+    step: int,
+    max_samples: int,
+) -> np.ndarray:
+    """Subsampled weighted 1D Lloyd-Max FP16 LUT fit using branchless left-searchsorted."""
+    # Strided 1D view matches `w2d.ravel()[::step][:max_samples]` without allocating full `w2d / r_cur[:, None]`.
+    in_c = int(w2d.shape[1])
+    sample_lin = np.arange(0, w2d.size, step, dtype=np.intp)[:max_samples]
+    s_row = sample_lin // in_c
+    s_col = sample_lin - s_row * in_c
+    r_s = r_cur[s_row]
+    ws = (w2d[s_row, s_col] / r_s).astype(np.float32)
+    wts = (r_s * r_s) * rw_base[s_row] * cw_vec[s_col]
+    c = np.sort(np.quantile(ws, qs).astype(np.float32))
+    for _ll in range(max(1, int(n_lloyd))):
+        mids = 0.5 * (c[:-1] + c[1:])
+        idx = _searchsorted_left_branchless_1d(mids, ws)
+        cnt = np.bincount(idx, weights=wts, minlength=n_centroids)
+        sm = np.bincount(idx, weights=ws * wts, minlength=n_centroids)
+        upd = np.where(cnt > 0.0, sm / np.maximum(cnt, 1e-30), c)
+        c = np.sort(upd.astype(np.float16).astype(np.float32))
+    return np.sort(c.astype(np.float16))
+
+
 def compute_w4_row_scales_als(
     w_mat: np.ndarray,
     col_weights: np.ndarray,
@@ -263,31 +317,33 @@ def compute_w4_row_scales_als(
     max_samples = 131072
     total_elems = out_c * in_c
     step = max(1, total_elems // max_samples)
-    cw_floor = cw[None, :]
+    w_f32 = w2d.astype(np.float32)
+    cw_f32 = cw.astype(np.float32)
+    tile_r = max(64, min(out_c, (2 * 1024 * 1024) // max(1, in_c * 4)))
     last_lut_f16 = np.zeros((1, n_centroids), dtype=np.float16)
 
     for _ in range(max(1, int(n_iters))):
         r_f16 = np.clip(r, 1e-4, 1e4).astype(np.float16)
         r_cur = np.where(r_f16 > np.float16(0.0), r_f16.astype(np.float64), r_init)
-        wn = (w2d / r_cur[:, None]).astype(np.float32)
-        wt = ((r_cur * r_cur) * rw_base)[:, None] * cw_floor
-        ws = wn.ravel()[::step][:max_samples]
-        wts = wt.ravel()[::step][:max_samples]
-        c = np.sort(np.quantile(ws, qs).astype(np.float32))
-        for _ll in range(max(1, int(n_lloyd))):
-            mids = 0.5 * (c[:-1] + c[1:])
-            idx = np.searchsorted(mids, ws)
-            cnt = np.bincount(idx, weights=wts, minlength=n_centroids)
-            sm = np.bincount(idx, weights=ws * wts, minlength=n_centroids)
-            upd = np.where(cnt > 0.0, sm / np.maximum(cnt, 1e-30), c)
-            c = np.sort(upd.astype(np.float16).astype(np.float32))
-        lut_f16_iter = np.sort(c.astype(np.float16))
+        lut_f16_iter = _als_lloyd_lut_f16(w2d, r_cur, rw_base, cw, n_centroids, n_lloyd, qs, step, max_samples)
         last_lut_f16 = lut_f16_iter.reshape(1, n_centroids)
         lut_f32 = lut_f16_iter.astype(np.float32)
         mids = 0.5 * (lut_f32[:-1] + lut_f32[1:])
-        q = lut_f32[np.searchsorted(mids, wn)].astype(np.float64)
-        num = np.sum(w2d * q * cw_floor, axis=1)
-        den = np.sum(q * q * cw_floor, axis=1)
+        inv_r_f32 = (1.0 / r_cur).astype(np.float32)
+        num = np.empty(out_c, dtype=np.float64)
+        den = np.empty(out_c, dtype=np.float64)
+        from ane_weights._gptq_native import native_als_row_scale_step_f32
+
+        if not native_als_row_scale_step_f32(w_f32, inv_r_f32, lut_f32, mids, cw_f32, num, den):
+            for r0 in range(0, out_c, tile_r):
+                r1 = min(out_c, r0 + tile_r)
+                wt = w_f32[r0:r1]
+                wn_t = wt * inv_r_f32[r0:r1, None]
+                idx_t = _searchsorted_left_branchless_1d(mids, wn_t)
+                q_t = lut_f32[idx_t]
+                q_cw = q_t * cw_f32[None, :]
+                num[r0:r1] = np.sum(wt * q_cw, axis=1, dtype=np.float64)
+                den[r0:r1] = np.sum(q_t * q_cw, axis=1, dtype=np.float64)
         r_next = np.where((den > 1e-18) & (num > 0.0), num / den, r_cur)
         med = float(np.median(r_next[pos])) if np.any(pos) else 1.0
         if not (math.isfinite(med) and med > 0.0):
@@ -314,19 +370,8 @@ def compute_w4_row_scales_als(
         return r_out
     if fallback_used:
         r_fb64 = r_out.astype(np.float64)
-        wn_fb = (w2d / r_fb64[:, None]).astype(np.float32)
-        wt_fb = ((r_fb64 * r_fb64) * rw_base)[:, None] * cw_floor
-        ws_fb = wn_fb.ravel()[::step][:max_samples]
-        wts_fb = wt_fb.ravel()[::step][:max_samples]
-        c_fb = np.sort(np.quantile(ws_fb, qs).astype(np.float32))
-        for _ll in range(max(1, int(n_lloyd))):
-            mids_fb = 0.5 * (c_fb[:-1] + c_fb[1:])
-            idx_fb = np.searchsorted(mids_fb, ws_fb)
-            cnt_fb = np.bincount(idx_fb, weights=wts_fb, minlength=n_centroids)
-            sm_fb = np.bincount(idx_fb, weights=ws_fb * wts_fb, minlength=n_centroids)
-            upd_fb = np.where(cnt_fb > 0.0, sm_fb / np.maximum(cnt_fb, 1e-30), c_fb)
-            c_fb = np.sort(upd_fb.astype(np.float16).astype(np.float32))
-        last_lut_f16 = np.sort(c_fb.astype(np.float16)).reshape(1, n_centroids)
+        fb_lut = _als_lloyd_lut_f16(w2d, r_fb64, rw_base, cw, n_centroids, n_lloyd, qs, step, max_samples)
+        last_lut_f16 = fb_lut.reshape(1, n_centroids)
     return r_out, np.ascontiguousarray(last_lut_f16, dtype=np.float16)
 
 
@@ -532,11 +577,12 @@ class StreamingHessian:
             if n_b < 3:
                 t_eff = max(1.0, n_b_kish)
             else:
-                var_tot = float(np.sum(centered_b * centered_b))
+                cb_flat = centered_b.ravel()
+                var_tot = float(cb_flat @ cb_flat)
                 if var_tot <= 1e-30:
                     t_eff = 1.0
                 else:
-                    lag1 = float(np.sum(centered_b[:-1] * centered_b[1:]))
+                    lag1 = float(centered_b[:-1].ravel() @ centered_b[1:].ravel())
                     denom = var_tot * (float(n_b - 1) / float(n_b))
                     rho1 = float(np.clip(lag1 / max(denom, 1e-30), 0.0, 0.98))
                     t_eff = max(1.0, n_b_kish * ((1.0 - rho1) / (1.0 + rho1)))
@@ -1122,8 +1168,10 @@ def dequantize_matrix1_b64(
 def checked_f16(values: np.ndarray, name: str) -> np.ndarray:
     with np.errstate(over="ignore"):
         narrowed = values.astype(np.float16)
-    if not np.isfinite(narrowed).all():
-        raise ValueError(f"{name}: non-finite after FP16 conversion")
+    if narrowed.size > 0:
+        u16 = narrowed.view(np.uint16)
+        if int(np.max(u16 & np.uint16(0x7FFF))) >= 0x7C00:
+            raise ValueError(f"{name}: non-finite after FP16 conversion")
     return narrowed
 
 
@@ -1156,13 +1204,13 @@ def cohere_ane_rmsnorm(
 
 
 def silu_np(x: np.ndarray) -> np.ndarray:
-    x64 = np.asarray(x, dtype=np.float64)
-    return (x64 / (1.0 + np.exp(-np.clip(x64, -60.0, 60.0)))).astype(np.float32)
+    x32 = np.asarray(x, dtype=np.float32)
+    return x32 / (np.float32(1.0) + np.exp(-np.clip(x32, np.float32(-60.0), np.float32(60.0))))
 
 
 def sigmoid_np(x: np.ndarray) -> np.ndarray:
-    x64 = np.asarray(x, dtype=np.float64)
-    return (1.0 / (1.0 + np.exp(-np.clip(x64, -60.0, 60.0)))).astype(np.float32)
+    x32 = np.asarray(x, dtype=np.float32)
+    return np.float32(1.0) / (np.float32(1.0) + np.exp(-np.clip(x32, np.float32(-60.0), np.float32(60.0))))
 
 
 def cohere_q8_sym_codes(w_mat: np.ndarray) -> np.ndarray:
