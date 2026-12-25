@@ -243,6 +243,9 @@ struct alignas(128) dictate_engine_c {
     Language session_language{Language::detect};
     std::string session_committed;
     std::vector<float> session_committed_confs;
+    size_t reconcile_byte_offset = 0;
+    size_t reconcile_conf_offset = 0;
+    bool can_reconcile_current_window = true;
     std::vector<float> tent_confs_scratch;
     SessionMetrics metrics{};
     std::string vocab_path;
@@ -337,6 +340,9 @@ struct alignas(128) dictate_engine_c {
         session_language = Language::detect;
         session_committed.clear();
         session_committed_confs.clear();
+        reconcile_byte_offset = 0;
+        reconcile_conf_offset = 0;
+        can_reconcile_current_window = true;
         if (reserve_audio)
             tent_confs_scratch.clear();
         else
@@ -410,6 +416,9 @@ struct alignas(128) dictate_engine_c {
                 stream = LiveStream{};
                 session_committed.clear();
                 session_committed_confs.clear();
+                reconcile_byte_offset = 0;
+                reconcile_conf_offset = 0;
+                can_reconcile_current_window = true;
                 tent_confs_scratch.clear();
                 metrics = {};
             }
@@ -578,6 +587,7 @@ struct alignas(128) dictate_engine_c {
         const float rms = telemetry.latest_rms.load(std::memory_order_relaxed);
         try {
             bool ran = false;
+            const size_t offset_before_step = stream.offset();
             // plan_tick() only populates step.settled on utterance-pause settle(), which returns Action::skip
             // immediately without mutating stream.last_hypothesis(), so zero per-tick vector<Word> copy is needed.
             const auto step =
@@ -590,6 +600,15 @@ struct alignas(128) dictate_engine_c {
             if (!step.typed.empty()) {
                 const auto &src = step.words.empty() ? stream.last_hypothesis() : step.words;
                 append_committed(step.typed, src, step.typed_word_begin, step.typed_word_end);
+            }
+            if (stream.offset() > offset_before_step) {
+                if (stream.agreement().committed.empty()) {
+                    reconcile_byte_offset = session_committed.size();
+                    reconcile_conf_offset = session_committed_confs.size();
+                    can_reconcile_current_window = true;
+                } else {
+                    can_reconcile_current_window = false;
+                }
             }
             fill_snapshot(out_snapshot, /*finished=*/false, ran, rms, audio_sec, {});
         } catch (const std::exception &e) {
@@ -1347,36 +1366,52 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
                 const auto &src = step.words.empty() ? cached_words : step.words;
                 engine->append_committed(step.text(), src);
             }
-            // Zero-cost single-window full-context reconciliation: when the entire session stayed within one untrimmed
-            // window (offset_before == 0, <= ~8.4 s), the whole-window hypothesis (step.words, or cached_words when no
-            // unheard audio arrived after the last live evaluation) saw 100% bidirectional context, upgrading any early
-            // partial-context live commit ('principle' -> 'principles,') to full batch accuracy.
+            // Zero-cost current-window full-context reconciliation: whenever the active utterance window has not
+            // undergone a mid-utterance sliding trim (`can_reconcile_current_window`), the whole-window hypothesis
+            // (step.words, or cached_words when no unheard audio arrived after the last live evaluation) saw 100%
+            // bidirectional context, upgrading any early partial-context live commit ('principle' -> 'principles,')
+            // even after leading silence or a prior compact_pause utterance advanced stream.offset() > 0.
             engine->metrics.stop_reconciled_words = 0;
             const auto &full_words = !step.words.empty() ? step.words : cached_words;
-            if (offset_before == 0 && !full_words.empty() && full_words.front().end_sample > 0 &&
-                full_words.size() + 1 >= engine->session_committed_confs.size()) {
-                const std::string full_joined = join_words(full_words);
-                const auto prev_words = split_words(engine->session_committed);
-                // Conservation guard: never replace a non-empty committed transcript with one dropping > 25% of the
-                // committed word count (e.g. a mid-sentence code-switch pass that dropped L1 or L2).
-                const bool shrinks_severely = !prev_words.empty() && full_words.size() * 4 < prev_words.size() * 3;
-                if (!shrinks_severely) {
-                    if (full_joined != engine->session_committed) {
-                        const size_t min_n = std::min(prev_words.size(), full_words.size());
-                        size_t pref = 0;
-                        while (pref < min_n && prev_words[pref] == full_words[pref].text)
-                            ++pref;
-                        size_t suff = 0;
-                        while (suff < (min_n - pref) &&
-                               prev_words[prev_words.size() - 1 - suff] == full_words[full_words.size() - 1 - suff].text)
-                            ++suff;
-                        engine->metrics.stop_reconciled_words =
-                            uint64_t(std::max(prev_words.size() - pref - suff, full_words.size() - pref - suff));
-                        engine->session_committed = full_joined;
+            if (engine->can_reconcile_current_window && !full_words.empty() && full_words.front().end_sample > 0 &&
+                engine->reconcile_byte_offset <= engine->session_committed.size() &&
+                engine->reconcile_conf_offset <= engine->session_committed_confs.size()) {
+                const size_t tail_conf_count = engine->session_committed_confs.size() - engine->reconcile_conf_offset;
+                if (full_words.size() + 1 >= tail_conf_count) {
+                    std::string_view tail_view_str =
+                        std::string_view(engine->session_committed).substr(engine->reconcile_byte_offset);
+                    while (!tail_view_str.empty() && tail_view_str.front() == ' ')
+                        tail_view_str.remove_prefix(1);
+                    const auto prev_words = split_words(tail_view_str);
+                    const std::string full_joined = join_words(full_words);
+                    // Conservation guard: never replace a non-empty committed transcript with one dropping > 25% of
+                    // the committed word count (e.g. a mid-sentence code-switch pass that dropped L1 or L2).
+                    const bool shrinks_severely = !prev_words.empty() && full_words.size() * 4 < prev_words.size() * 3;
+                    if (!shrinks_severely) {
+                        if (full_joined != tail_view_str) {
+                            const size_t min_n = std::min(prev_words.size(), full_words.size());
+                            size_t pref = 0;
+                            while (pref < min_n && prev_words[pref] == full_words[pref].text)
+                                ++pref;
+                            size_t suff = 0;
+                            while (suff < (min_n - pref) &&
+                                   prev_words[prev_words.size() - 1 - suff] ==
+                                       full_words[full_words.size() - 1 - suff].text)
+                                ++suff;
+                            engine->metrics.stop_reconciled_words =
+                                uint64_t(std::max(prev_words.size() - pref - suff, full_words.size() - pref - suff));
+                            std::string rebuilt = engine->session_committed.substr(0, engine->reconcile_byte_offset);
+                            if (!rebuilt.empty() && rebuilt.back() != ' ' && !full_joined.empty())
+                                rebuilt.push_back(' ');
+                            rebuilt.append(full_joined);
+                            engine->session_committed = std::move(rebuilt);
+                        }
+                        engine->session_committed_confs.resize(engine->reconcile_conf_offset + full_words.size());
+                        for (size_t i = 0; i < full_words.size(); ++i) {
+                            engine->session_committed_confs[engine->reconcile_conf_offset + i] =
+                                std::clamp(full_words[i].confidence, 0.f, 1.f);
+                        }
                     }
-                    engine->session_committed_confs.resize(full_words.size());
-                    for (size_t i = 0; i < full_words.size(); ++i)
-                        engine->session_committed_confs[i] = std::clamp(full_words[i].confidence, 0.f, 1.f);
                 }
             }
         } catch (const std::exception &e) {

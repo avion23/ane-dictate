@@ -2095,6 +2095,224 @@ int main() {
         dictate_poll_snapshot_free(&fin);
         dictate_engine_destroy(eng);
     }
+    // Stop-time reconciliation after (a) leading silence advancing offset > 0, (b) compact_pause separating two
+    // utterances (reconciles sentence 2 while preserving sentence 1 verbatim), and (c) mid-utterance sliding trim
+    // (> 8.4 s) disabling reconciliation so earlier committed words are never overwritten.
+    {
+        class OffsetReconcilingMockTranscriber final : public dictate::Transcriber {
+          public:
+            const char *encoder_device() const override { return "OffsetReconcileMock"; }
+          protected:
+            std::string transcribe(const float *, size_t, dictate::Language) override { return ""; }
+            std::vector<dictate::Word> transcribe_words(const float *samples, size_t n, dictate::Language) override {
+                size_t first_voiced = n;
+                size_t voiced_count = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if (std::fabs(samples[i]) > 0.01f) {
+                        if (first_voiced == n)
+                            first_voiced = i;
+                        ++voiced_count;
+                    }
+                }
+                const size_t base = (first_voiced < n) ? first_voiced : 0u;
+                if (voiced_count < 20000) {
+                    return {
+                        {"first", base, base + 4800, 0.92f, 0.8f},
+                        {"principle", base + 4800, base + 9600, 0.61f, 0.2f},
+                        {"every", base + 9600, base + 14400, 0.90f, 0.7f},
+                    };
+                }
+                return {
+                    {"first", base, base + 4800, 0.97f, 0.9f},
+                    {"principles,", base + 4800, base + 9600, 0.96f, 0.9f},
+                    {"every", base + 9600, base + 14400, 0.95f, 0.9f},
+                    {"boundary.", base + 14400, base + 19200, 0.98f, 0.9f},
+                };
+            }
+        };
+        auto tr = std::make_unique<OffsetReconcilingMockTranscriber>();
+        dictate_engine_c *eng = dictate_engine_create();
+        dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+        char err[256]{};
+        dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0,
+              "start stream for leading-silence stop reconcile");
+        std::vector<float> silence(1280, 0.0f);
+        std::vector<float> voiced(1280);
+        for (size_t i = 0; i < voiced.size(); ++i)
+            voiced[i] = (i & 1u) ? 0.2f : -0.2f;
+        // > 4.0 s of leading silence advances LiveStream::offset() > 0 while agreement().committed is empty.
+        for (size_t t = 0; t < 60; ++t) {
+            dictate_engine_push_audio(eng, silence.data(), silence.size(), 0.0f);
+            dictate_poll_snapshot_c snap{};
+            dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
+            dictate_poll_snapshot_free(&snap);
+        }
+        for (size_t t = 0; t < 15; ++t) {
+            dictate_engine_push_audio(eng, voiced.data(), voiced.size(), 0.2f);
+            dictate_poll_snapshot_c snap{};
+            dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
+            dictate_poll_snapshot_free(&snap);
+        }
+        for (size_t t = 0; t < 5; ++t)
+            dictate_engine_push_audio(eng, voiced.data(), voiced.size(), 0.2f);
+        dictate_poll_snapshot_c fin{};
+        dictate_engine_stop_stream(eng, &fin);
+        check(fin.committed_text &&
+                  std::strcmp(fin.committed_text, "first principles, every boundary.") == 0 &&
+                  fin.committed_confidence_count == 4u &&
+                  std::fabs(fin.committed_confidences[1] - 0.96f) < 1e-5f &&
+                  fin.stop_reconciled_words == 1u,
+              "stop_stream still reconciles utterance after leading silence advances stream offset > 0");
+        dictate_poll_snapshot_free(&fin);
+        dictate_engine_destroy(eng);
+    }
+    {
+        class TwoUtteranceReconcileMock final : public dictate::Transcriber {
+            int phase_ = 0;
+          public:
+            const char *encoder_device() const override { return "TwoUttReconcileMock"; }
+          protected:
+            std::string transcribe(const float *, size_t, dictate::Language) override { return ""; }
+            std::vector<dictate::Word> transcribe_words(const float *samples, size_t n, dictate::Language) override {
+                size_t first_voiced = n;
+                size_t last_voiced = 0;
+                size_t voiced_count = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if (std::fabs(samples[i]) > 0.01f) {
+                        if (first_voiced == n)
+                            first_voiced = i;
+                        last_voiced = i;
+                        ++voiced_count;
+                    }
+                }
+                const size_t base = (first_voiced < n) ? first_voiced : 0u;
+                // Detect transition to utterance 2 after compact_pause drops utterance 1's audio.
+                if (phase_ == 0 && voiced_count > 0 && (n - last_voiced) > 20000) {
+                    return {
+                        {"Hello", base, base + 4800, 0.96f, 0.9f},
+                        {"world.", base + 4800, base + 9600, 0.97f, 0.9f},
+                    };
+                }
+                if (phase_ == 0 && voiced_count > 0 && first_voiced < n && last_voiced < 20000) {
+                    return {
+                        {"Hello", base, base + 4800, 0.96f, 0.9f},
+                        {"world.", base + 4800, base + 9600, 0.97f, 0.9f},
+                    };
+                }
+                phase_ = 1;
+                if (voiced_count < 16000) {
+                    return {
+                        {"Next", base, base + 4800, 0.93f, 0.8f},
+                        {"principle", base + 4800, base + 9600, 0.62f, 0.2f},
+                        {"works", base + 9600, base + 14400, 0.91f, 0.8f},
+                    };
+                }
+                return {
+                    {"Next", base, base + 4800, 0.96f, 0.9f},
+                    {"principles,", base + 4800, base + 9600, 0.95f, 0.9f},
+                    {"works", base + 9600, base + 14400, 0.95f, 0.9f},
+                    {"better.", base + 14400, base + 19200, 0.98f, 0.9f},
+                };
+            }
+        };
+        auto tr = std::make_unique<TwoUtteranceReconcileMock>();
+        dictate_engine_c *eng = dictate_engine_create();
+        dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+        char err[256]{};
+        dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0,
+              "start stream for two-utterance compact_pause reconcile");
+        std::vector<float> silence(1280, 0.0f);
+        std::vector<float> voiced(1280);
+        for (size_t i = 0; i < voiced.size(); ++i)
+            voiced[i] = (i & 1u) ? 0.2f : -0.2f;
+        // Utterance 1 (~0.96 s voiced + ~2.7 s silence > compact_pause).
+        for (size_t t = 0; t < 12; ++t) {
+            dictate_engine_push_audio(eng, voiced.data(), voiced.size(), 0.2f);
+            dictate_poll_snapshot_c snap{};
+            dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
+            dictate_poll_snapshot_free(&snap);
+        }
+        for (size_t t = 0; t < 34; ++t) {
+            dictate_engine_push_audio(eng, silence.data(), silence.size(), 0.0f);
+            dictate_poll_snapshot_c snap{};
+            dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
+            dictate_poll_snapshot_free(&snap);
+        }
+        // Utterance 2.
+        for (size_t t = 0; t < 12; ++t) {
+            dictate_engine_push_audio(eng, voiced.data(), voiced.size(), 0.2f);
+            dictate_poll_snapshot_c snap{};
+            dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
+            dictate_poll_snapshot_free(&snap);
+        }
+        for (size_t t = 0; t < 4; ++t)
+            dictate_engine_push_audio(eng, voiced.data(), voiced.size(), 0.2f);
+        dictate_poll_snapshot_c fin{};
+        dictate_engine_stop_stream(eng, &fin);
+        check(fin.committed_text &&
+                  std::strcmp(fin.committed_text, "Hello world. Next principles, works better.") == 0 &&
+                  fin.committed_confidence_count == 6u &&
+                  std::fabs(fin.committed_confidences[0] - 0.96f) < 1e-5f &&
+                  std::fabs(fin.committed_confidences[3] - 0.95f) < 1e-5f &&
+                  fin.stop_reconciled_words == 1u,
+              "stop_stream reconciles utterance 2 after compact_pause while preserving utterance 1 verbatim");
+        dictate_poll_snapshot_free(&fin);
+        dictate_engine_destroy(eng);
+    }
+    {
+        class SlidingTrimNoReconcileMock final : public dictate::Transcriber {
+            bool saw_long_ = false;
+          public:
+            const char *encoder_device() const override { return "SlidingTrimMock"; }
+          protected:
+            std::string transcribe(const float *, size_t, dictate::Language) override { return ""; }
+            std::vector<dictate::Word> transcribe_words(const float *, size_t n, dictate::Language) override {
+                if (n > 120000)
+                    saw_long_ = true;
+                if (!saw_long_) {
+                    return {
+                        {"alpha", 1600, 16000, 0.95f, 0.9f},
+                        {"beta", 16000, 32000, 0.95f, 0.9f},
+                        {"gamma", 32000, 48000, 0.95f, 0.9f},
+                        {"delta", 48000, 64000, 0.95f, 0.9f},
+                        {"epsilon", 64000, 80000, 0.95f, 0.9f},
+                        {"zeta", 80000, 96000, 0.95f, 0.9f},
+                    };
+                }
+                return {
+                    {"CORRUPTED", 1600, 16000, 0.99f, 0.9f},
+                    {"TAIL", 16000, 32000, 0.99f, 0.9f},
+                };
+            }
+        };
+        auto tr = std::make_unique<SlidingTrimNoReconcileMock>();
+        dictate_engine_c *eng = dictate_engine_create();
+        dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+        char err[256]{};
+        dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0,
+              "start stream for sliding-trim non-reconcile guard");
+        std::vector<float> voiced(1600);
+        for (size_t i = 0; i < voiced.size(); ++i)
+            voiced[i] = (i & 1u) ? 0.2f : -0.2f;
+        // > 8.4 s continuous voiced speech triggers a mid-utterance sliding trim with non-empty committed words.
+        for (size_t t = 0; t < 96; ++t) {
+            dictate_engine_push_audio(eng, voiced.data(), voiced.size(), 0.2f);
+            dictate_poll_snapshot_c snap{};
+            dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
+            dictate_poll_snapshot_free(&snap);
+        }
+        dictate_poll_snapshot_c fin{};
+        dictate_engine_stop_stream(eng, &fin);
+        check(fin.committed_text &&
+                  std::string(fin.committed_text).find("alpha beta gamma delta epsilon zeta") == 0 &&
+                  fin.stop_reconciled_words == 0u,
+              "stop_stream disables reconciliation after mid-utterance sliding trim so earlier words are preserved");
+        dictate_poll_snapshot_free(&fin);
+        dictate_engine_destroy(eng);
+    }
     {
         class DraftTelemetryMockTranscriber final : public dictate::Transcriber {
             uint64_t call_idx_ = 0;
