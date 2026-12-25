@@ -1437,7 +1437,8 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
                 print(
                     f"[cohere-pipeline verify] PASS variant={res['model_variant']} precision={res['precision']} "
                     f"buckets={res['buckets']} stages={res['stages_per_bucket']} "
-                    f"FP16={tc['fp16']} Q8={tc['q8_channel']} W4={tc['w4_lut']} W3={tc.get('w3_lut', 0)} "
+                    f"FP16={tc['fp16']} Q8={tc['q8_channel']} W4={tc['w4_lut']} "
+                    f"W4L={tc.get('w4_linear', 0)} W3={tc.get('w3_lut', 0)} "
                     f"max_q8_fp8={ml['max_q8_fp8_scale']} vitality_cos={vit.get('max_unused_centroid_cos')} "
                     f"peak_rss={rss_mib:.1f} MiB elapsed={res['elapsed_s']}s"
                 )

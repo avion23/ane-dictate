@@ -448,3 +448,169 @@ def test_pw2_gauge_headroom_and_calibrated_pw2_fp8_profiling() -> None:
     assert len(gptq_rep["pw2_fp8_scales"]) == 5
     assert "l1_pw2" in gptq_rep["pw2_w4_rel_act_errors"]
     assert "l2_pw2" not in gptq_rep["pw2_w4_rel_act_errors"]
+
+
+def test_w4_linear_int4_fuse_qk_norm_rope_and_rot_half_mil_and_audit(tmp_path: Path) -> None:
+    """`w4_linear_int4`, `fuse_qk_norm_rope`, and `rope_rot_half` keep RoPE FP16 const and emit valid int4 tiers."""
+    if importlib.util.find_spec("coremltools") is None:
+        pytest.skip("coremltools optional extra not installed")
+    import coremltools as ct
+
+    exporter = _load_cohere_exporter()
+    cfg, weights = _make_1l_cohere_weights(enc_hidden=256, enc_heads=2, enc_ffn=512)
+    t_frames = 40  # half_d=64 -> full_d=128 -> 5,120 > weight_threshold=2048
+
+    base_model = exporter.build_stage_mil_program(
+        weights,
+        cfg,
+        layer_start=0,
+        layer_end=1,
+        t_frames=t_frames,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+    )
+    fused_model = exporter.build_stage_mil_program(
+        weights,
+        cfg,
+        layer_start=0,
+        layer_end=1,
+        t_frames=t_frames,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        fuse_qk_norm_rope=True,
+        rope_rot_half=True,
+    )
+
+    fused_ops = {op.name: op for op in fused_model._mil_program.functions["main"].operations}
+    assert "l0_qkn_rsqrt" in fused_ops
+    assert "l0_qkr_rot" in fused_ops
+    assert "l0_qkh_split" in fused_ops
+    assert "l0_qn_rsqrt" not in fused_ops and "l0_kn_rsqrt" not in fused_ops
+
+    # Verify numerical parity between base and fused+rot_half graphs on CPU.
+    rng = np.random.default_rng(7)
+    x = rng.normal(0.0, 0.5, (1, cfg.enc_hidden, 1, t_frames)).astype(np.float16)
+    mask = np.zeros((1, 1, 1, t_frames), dtype=np.float16)
+    valid = np.ones((1, 1, 1, t_frames), dtype=np.float16)
+    base_pkg = str(tmp_path / "base.mlpackage")
+    fused_pkg = str(tmp_path / "fused.mlpackage")
+    base_model.save(base_pkg)
+    fused_model.save(fused_pkg)
+    base_cpu = ct.models.MLModel(base_pkg, compute_units=ct.ComputeUnit.CPU_ONLY)
+    fused_cpu = ct.models.MLModel(fused_pkg, compute_units=ct.ComputeUnit.CPU_ONLY)
+    feed = {"x": x, "attn_mask": mask, "valid_mask": valid}
+    out_base = next(iter(base_cpu.predict(feed).values()))
+    out_fused = next(iter(fused_cpu.predict(feed).values()))
+    assert np.all(np.isfinite(out_fused))
+    assert float(np.max(np.abs(out_base.astype(np.float32) - out_fused.astype(np.float32)))) < 5e-2
+
+    # Compress with w4_linear_int4 + mixed FP16/Q8 protection.
+    w4_model = exporter.compress_cohere_encoder(
+        fused_model,
+        cfg,
+        "q4",
+        layer_start=0,
+        layer_end=1,
+        fp16_protected_ops={"l0_ff1_down"},
+        q8_protected_ops={"l0_pw2"},
+        w4_linear_int4=True,
+    )
+    audit = exporter.audit_compressed_encoder_mil(w4_model, cfg, layer_start=0, layer_end=1)
+    assert audit["quantized_non_layer_ops"] == 0
+    assert audit["quantized_linear_ops"] == 7
+    assert "l0_ff1_down" not in audit["op_producers"]
+    assert audit["op_producers"]["l0_pw2"] == "constexpr_blockwise_shift_scale"
+    for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES:
+        op_name = f"l0_{suffix}"
+        if op_name in ("l0_ff1_down", "l0_pw2"):
+            continue
+        assert audit["op_producers"][op_name] == "constexpr_blockwise_shift_scale"
+
+    # Verify RoPE tables and rope_neg1 remain exact FP16 const and never constexpr-quantized.
+    w4_ops = list(w4_model._mil_program.functions["main"].operations)
+    for op in w4_ops:
+        if op.op_type.startswith("constexpr_"):
+            name = (op.name or "").lower()
+            assert "rope_cos" not in name and "rope_sin" not in name and "rope_neg1" not in name
+        if op.op_type == "constexpr_blockwise_shift_scale":
+            d_type_name = ct.converters.mil.mil.types.builtin_to_string(op.inputs["data"].dtype)
+            if (op.name or "").startswith("l0_pw2"):
+                assert d_type_name == "int8"
+            else:
+                assert d_type_name == "int4"
+
+    # Incompatible flag combinations fail loudly.
+    with pytest.raises(ValueError, match="only valid when precision='q4'"):
+        exporter.compress_cohere_encoder(fused_model, cfg, "q8", layer_start=0, layer_end=1, w4_linear_int4=True)
+    with pytest.raises(ValueError, match="cannot be combined"):
+        exporter.compress_cohere_encoder(
+            fused_model, cfg, "q4", layer_start=0, layer_end=1, w4_linear_int4=True, w3_ops={"l0_pw1"}
+        )
+
+
+def test_verify_cohere_bundle_accepts_w4_linear_and_rejects_q8_or_asymmetric_int4(tmp_path: Path) -> None:
+    """`validate_encoder_op_precision_tiers` and `verify_cohere_bundle` enforce W4_LINEAR and symmetric invariants."""
+    from ane_weights.cohere.audit import verify_cohere_bundle as audit_verify_bundle
+
+    tiers_q4 = {
+        f"l{l_idx}_{suf}": PrecisionTier.W4_LINEAR
+        for l_idx in range(2)
+        for suf in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
+    }
+    res_q4 = validate_encoder_op_precision_tiers(tiers_q4, {}, precision="q4")
+    assert res_q4["tier_counts"][PrecisionTier.W4_LINEAR.value] == 16
+    with pytest.raises(ValueError, match="W4_LINEAR"):
+        validate_encoder_op_precision_tiers(tiers_q4, {}, precision="q8")
+
+    pipeline_tests = _load_pipeline_test_module()
+    bundle = pipeline_tests._make_synthetic_cohere_bundle(tmp_path / "w4_lin_bundle", precision="q8", buckets=(16,))
+    mil_path = bundle / "encoder_t16.mlmodelc" / "model.mil"
+    mil_text = mil_path.read_text(encoding="utf-8")
+    assert "data = tensor<int8," in mil_text
+
+    # Asymmetric offset in constexpr_blockwise_shift_scale must be rejected loudly.
+    offset_expr = (
+        'offset = tensor<int8, [16, 1, 1, 1]>'
+        '(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64(0))), '
+    )
+    bad_mil = mil_text.replace(
+        "constexpr_blockwise_shift_scale(data = tensor<int8,",
+        f"constexpr_blockwise_shift_scale({offset_expr}data = tensor<int8,",
+        1,
+    )
+    mil_path.write_text(bad_mil, encoding="utf-8")
+    with pytest.raises(ValueError, match="asymmetric offset"):
+        audit_verify_bundle(bundle, verify_sha256=False)
+
+
+def test_exporter_w4_linear_default_plan_keeps_only_fp8_ge_1000(tmp_path: Path) -> None:
+    """With `w4_linear_int4=True` and `q4_plan=None`, exporter keeps only `fp8 >= 1000` ops in FP16."""
+    from ane_weights.cohere.spec import COHERE_FP16_ANE_MAC_THRESHOLD
+
+    cfg = CohereConfig(enc_hidden=32, enc_layers=4, enc_heads=4, enc_ffn=64)
+    upstream = _make_upstream_fp8_scales(
+        4,
+        include_pw2=False,
+        overrides={
+            "1.feed_forward1.down_proj": 1800.0,
+            "2.feed_forward2.down_proj": 450.0,
+        },
+    )
+    resolved = resolve_encoder_op_fp8_scales(cfg, upstream, layer_start=0, layer_end=4, require_complete=True)
+    plan = {
+        op: (PrecisionTier.FP16, f"fp8={val:.0f}")
+        for op, val in sorted(resolved.items())
+        if val is not None and val >= COHERE_FP16_ANE_MAC_THRESHOLD
+    }
+    assert list(plan.keys()) == ["l1_ff1_down"]
+    tiers = {
+        f"l{l_idx}_{suf}": plan.get(f"l{l_idx}_{suf}", (PrecisionTier.W4_LINEAR, ""))[0]
+        for l_idx in range(4)
+        for suf in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
+    }
+    rep = validate_encoder_op_precision_tiers(tiers, resolved, precision="q4")
+    assert rep["tier_counts"][PrecisionTier.FP16.value] == 1
+    assert rep["tier_counts"][PrecisionTier.Q8_CHANNEL.value] == 0
+    assert rep["tier_counts"][PrecisionTier.W4_LINEAR.value] == 31

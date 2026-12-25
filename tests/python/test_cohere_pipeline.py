@@ -545,6 +545,7 @@ def test_verify_cohere_bundle_pass_cli_and_rss_hwm(tmp_path: Path, capsys: pytes
         "w2_lut": 0,
         "w3_lut": 0,
         "w4_lut": 14,
+        "w4_linear": 0,
         "q8_channel": 1,
         "fp16": 1,
     }
@@ -572,6 +573,7 @@ def test_verify_cohere_bundle_pass_cli_and_rss_hwm(tmp_path: Path, capsys: pytes
         "w2_lut": 0,
         "w3_lut": 0,
         "w4_lut": 0,
+        "w4_linear": 0,
         "q8_channel": 14,
         "fp16": 2,
     }

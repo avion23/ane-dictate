@@ -89,6 +89,7 @@ from ane_weights.cohere.quant_pack import (  # noqa: F401
 from ane_weights.cohere.spec import (
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
     COHERE_ENCODER_W2_SAFE_SUFFIXES,
+    COHERE_FP16_ANE_MAC_THRESHOLD,
     COHERE_Q8_MAX_SAFE_FP8_SCALE,
     COHERE_W4_REL_ACT_ERR_THRESHOLD,
     PW2_DOWN_GAUGE,
@@ -320,6 +321,9 @@ def _build_and_compress_stage(
     stage_w1_ops: set[str] | None = None,
     w1_group_size: int = 1,
     static_rmsnorm: bool = False,
+    w4_linear_int4: bool = False,
+    fuse_qk_norm_rope: bool = False,
+    rope_rot_half: bool = False,
 ):
     fp16_model = build_stage_mil_program(
         weights,
@@ -334,6 +338,8 @@ def _build_and_compress_stage(
         override_biases=override_biases,
         w4_row_scales=stage_w4_row_scales,
         static_rmsnorm=static_rmsnorm,
+        fuse_qk_norm_rope=fuse_qk_norm_rope,
+        rope_rot_half=rope_rot_half,
     )
     compressed = compress_cohere_encoder(
         fp16_model,
@@ -351,6 +357,7 @@ def _build_and_compress_stage(
         pre_palettized_ops=stage_pre_pal_ops,
         cached_q4_luts=cached_q4_luts,
         w4_row_scales=stage_w4_row_scales,
+        w4_linear_int4=w4_linear_int4,
     )
     del fp16_model
     return compressed
@@ -417,6 +424,9 @@ def export_cohere_bundle(
     decoder_q4_policy: DecoderQ4Policy | str | None = None,
     w4_per_tensor_row_scale: bool = False,
     static_rmsnorm: bool = False,
+    w4_linear_int4: bool = False,
+    fuse_qk_norm_rope: bool = False,
+    rope_rot_half: bool = False,
     multifunction: bool = False,
     ignore_weight_edit_manifest: bool = False,
     allow_missing_fp8_scales: bool = False,
@@ -447,6 +457,8 @@ def export_cohere_bundle(
         raise ValueError(f"multifunction=True requires at least 2 distinct buckets, got {buckets!r}")
     if w4_per_tensor_row_scale and precision != "q4":
         raise ValueError(f"--w4-per-tensor-row-scale requires precision='q4', got {precision!r}")
+    if w4_linear_int4 and (precision != "q4" or w4_per_tensor_row_scale or gptq_w4):
+        raise ValueError("w4_linear_int4 requires precision='q4' without w4_per_tensor_row_scale or gptq_w4")
 
     clean_calib_audio: list[np.ndarray] | None = None
     loaded_calib_audio: list[np.ndarray] | None = None
@@ -589,19 +601,36 @@ def export_cohere_bundle(
         cpu_head_bytes = (out_dir / "cpu_head.safetensors").stat().st_size
 
         if q4_plan is None:
-            q4_plan_use = build_encoder_q4_protection_plan(
-                cfg,
-                weights_view,
-                fp8_scales,
-                precision=precision,
-                layer_start=0,
-                layer_end=cfg.enc_layers,
-                require_complete_fp8=bool(fp8_scales),
-            )
-            if precision == "q4" and w4_per_tensor_row_scale:
-                q4_plan_use = augment_per_tensor_q8_protection_plan(
-                    cfg, weights_view, fp8_scales, q4_plan_use
+            if precision == "q4" and w4_linear_int4:
+                # Per-channel int4 avoids the Q8 x127 MAC amplification and measured smaller/better than
+                # adding Q8 boundary/kurtosis ops; keep only fp8 >= 1000 massive-activation ops in FP16.
+                resolved_plan_fp8 = resolve_encoder_op_fp8_scales(
+                    cfg,
+                    fp8_scales,
+                    layer_start=0,
+                    layer_end=cfg.enc_layers,
+                    require_complete=bool(fp8_scales),
+                    include_unprofiled=bool(fp8_scales),
                 )
+                q4_plan_use = {
+                    op: (PrecisionTier.FP16, f"fp8={val:.0f}")
+                    for op, val in sorted(resolved_plan_fp8.items())
+                    if val is not None and val >= COHERE_FP16_ANE_MAC_THRESHOLD
+                }
+            else:
+                q4_plan_use = build_encoder_q4_protection_plan(
+                    cfg,
+                    weights_view,
+                    fp8_scales,
+                    precision=precision,
+                    layer_start=0,
+                    layer_end=cfg.enc_layers,
+                    require_complete_fp8=bool(fp8_scales),
+                )
+                if precision == "q4" and w4_per_tensor_row_scale:
+                    q4_plan_use = augment_per_tensor_q8_protection_plan(
+                        cfg, weights_view, fp8_scales, q4_plan_use
+                    )
         else:
             valid_ops = expected_encoder_linear_ops(cfg)
             unknown_plan_ops = sorted(set(q4_plan) - valid_ops)
@@ -661,7 +690,11 @@ def export_cohere_bundle(
                     q4_plan_use[op] = (PrecisionTier.W3_LUT, "kl_sensitivity")
         unprofiled_fp8_ops: list[str] = []
         if fp8_scales:
-            default_tier = PrecisionTier.W4_LUT if precision == "q4" else PrecisionTier.Q8_CHANNEL
+            default_tier = (
+                (PrecisionTier.W4_LINEAR if w4_linear_int4 else PrecisionTier.W4_LUT)
+                if precision == "q4"
+                else PrecisionTier.Q8_CHANNEL
+            )
             op_tiers = {
                 f"l{l_idx}_{suffix}": (
                     q4_plan_use[f"l{l_idx}_{suffix}"][0] if f"l{l_idx}_{suffix}" in q4_plan_use else default_tier
@@ -864,6 +897,9 @@ def export_cohere_bundle(
             "multifunction": bool(multifunction),
             "w4_per_tensor_row_scale": bool(w4_per_tensor_row_scale),
             "static_rmsnorm": bool(static_rmsnorm),
+            "w4_linear_int4": bool(w4_linear_int4),
+            "fuse_qk_norm_rope": bool(fuse_qk_norm_rope),
+            "rope_rot_half": bool(rope_rot_half),
             "cpu_head_bytes": cpu_head_bytes,
             "cpu_head_reconciliation": reconcile_report,
             "ane_residual_scale": cohere_ane_residual_scale(cfg),
@@ -951,8 +987,11 @@ def export_cohere_bundle(
                             stage_w1_ops=stage_w1_ops,
                             w1_group_size=w1_group_size,
                             static_rmsnorm=static_rmsnorm,
+                            w4_linear_int4=w4_linear_int4,
+                            fuse_qk_norm_rope=fuse_qk_norm_rope,
+                            rope_rot_half=rope_rot_half,
                         )
-                        if b_idx == 0 and precision == "q4":
+                        if b_idx == 0 and precision == "q4" and not w4_linear_int4:
                             cached_luts = extract_compressed_q4_luts(compressed)
                         sub_pkg = Path(tmp_s) / f"{stage_stem}_t{t_cap}.mlpackage"
                         compressed.save(str(sub_pkg))
@@ -1069,8 +1108,11 @@ def export_cohere_bundle(
                             stage_w1_ops=stage_w1_ops,
                             w1_group_size=w1_group_size,
                             static_rmsnorm=static_rmsnorm,
+                            w4_linear_int4=w4_linear_int4,
+                            fuse_qk_norm_rope=fuse_qk_norm_rope,
+                            rope_rot_half=rope_rot_half,
                         )
-                        if precision == "q4" and s_idx not in cached_luts_by_stage:
+                        if precision == "q4" and not w4_linear_int4 and s_idx not in cached_luts_by_stage:
                             cached_luts_by_stage[s_idx] = extract_compressed_q4_luts(compressed)
                         tmp_s = tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix=f"cohere_{stem}_"))
                         pkg_path = Path(tmp_s) / f"{stem}.mlpackage"
@@ -1304,6 +1346,21 @@ def main() -> None:
         help="Optional JSON file listing encoder op names to quantize to 1-bit ANE LUTs (PrecisionTier.W1_LUT)",
     )
     ap.add_argument(
+        "--w4-linear-int4",
+        action="store_true",
+        help="Compress unprotected q4 encoder ops with symmetric per-channel int4 linear quantization (zero LUT/_sc)",
+    )
+    ap.add_argument(
+        "--fuse-qk-norm-rope",
+        action="store_true",
+        help="Fuse Q and K head RMSNorm and RoPE into one [1, 2*H, D, T] pass per layer",
+    )
+    ap.add_argument(
+        "--rope-rot-half",
+        action="store_true",
+        help="Use shared full-width rot_half RoPE (mul*cos + mul*sin) instead of 4-mul form",
+    )
+    ap.add_argument(
         "--skip-enc-layers",
         default="",
         help="Optional comma-separated encoder layer indices to skip (e.g. '17,19,24,29')",
@@ -1397,6 +1454,9 @@ def main() -> None:
         decoder_q4_policy=args.decoder_q4_policy,
         w4_per_tensor_row_scale=args.w4_per_tensor_row_scale,
         static_rmsnorm=args.static_rmsnorm,
+        w4_linear_int4=args.w4_linear_int4,
+        fuse_qk_norm_rope=args.fuse_qk_norm_rope,
+        rope_rot_half=args.rope_rot_half,
         w3_ops=w3_ops_arg,
         w2_ops=w2_ops_arg,
         w2_policy=args.w2_policy,

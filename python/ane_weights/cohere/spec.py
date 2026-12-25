@@ -153,6 +153,7 @@ class PrecisionTier(StrEnum):
     W2_LUT = "w2_lut"
     W3_LUT = "w3_lut"
     W4_LUT = "w4_lut"
+    W4_LINEAR = "w4_linear"
     Q8_CHANNEL = "q8_channel"
     FP16 = "fp16"
 
@@ -911,23 +912,26 @@ def validate_encoder_op_precision_tiers(
     violations: list[str] = []
     if precision == "q8" and (
         tier_counts[PrecisionTier.W4_LUT.value] > 0
+        or tier_counts[PrecisionTier.W4_LINEAR.value] > 0
         or tier_counts[PrecisionTier.W3_LUT.value] > 0
         or tier_counts[PrecisionTier.W2_LUT.value] > 0
         or tier_counts[PrecisionTier.W1_LUT.value] > 0
     ):
         violations.append(
             f"q8 bundle unexpectedly contains {tier_counts[PrecisionTier.W4_LUT.value]} W4_LUT / "
+            f"{tier_counts[PrecisionTier.W4_LINEAR.value]} W4_LINEAR / "
             f"{tier_counts[PrecisionTier.W3_LUT.value]} W3_LUT / {tier_counts[PrecisionTier.W2_LUT.value]} W2_LUT / "
             f"{tier_counts[PrecisionTier.W1_LUT.value]} W1_LUT ops"
         )
     if (
         precision == "q4"
         and tier_counts[PrecisionTier.W4_LUT.value] == 0
+        and tier_counts[PrecisionTier.W4_LINEAR.value] == 0
         and tier_counts[PrecisionTier.W3_LUT.value] == 0
         and tier_counts[PrecisionTier.W2_LUT.value] == 0
         and tier_counts[PrecisionTier.W1_LUT.value] == 0
     ):
-        violations.append("q4 bundle contains 0 W4_LUT/W3_LUT/W2_LUT/W1_LUT ops")
+        violations.append("q4 bundle contains 0 W4_LUT/W4_LINEAR/W3_LUT/W2_LUT/W1_LUT ops")
 
     max_q8_fp8 = 0.0
     max_q8_op: str | None = None

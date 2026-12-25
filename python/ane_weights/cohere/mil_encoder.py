@@ -88,6 +88,8 @@ def build_stage_mil_program(
     static_rmsnorm: bool = False,
     use_split: bool = True,
     use_sdpa: bool = False,
+    fuse_qk_norm_rope: bool = False,
+    rope_rot_half: bool = False,
 ) -> object:
     """Builds a CoreML MIL FP16 program for `layers[layer_start:layer_end]` in 4D `[1, C, 1, T]` ANE layout.
 
@@ -132,6 +134,9 @@ def build_stage_mil_program(
     half_d = cfg.enc_head_dim // 2
     cos_c = None
     sin_c = None
+    cos_full_c = None
+    sin_full_c = None
+    neg1_c = None
 
     use_peak_guard = cohere_uses_rmsnorm_peak_guard(cfg)
     valid_ops = expected_encoder_linear_ops(cfg)
@@ -237,15 +242,28 @@ def build_stage_mil_program(
         g = checked_f16(gamma_hd, prefix).reshape(1, 1, cfg.enc_head_dim, 1)
         return mb.mul(x=mb.mul(x=qh, y=inv), y=g, name=f"{prefix}_out")
 
-    def mil_rope(qh, prefix: str):
+    def mil_rope(qh, prefix: str, *, n_heads: int = cfg.enc_heads):
         if use_split:
             q1, q2 = mb.split(x=qh, num_splits=2, axis=2, name=f"{prefix}_split")
         else:
             q1 = mb.slice_by_index(
-                x=qh, begin=[0, 0, 0, 0], end=[1, cfg.enc_heads, half_d, t_frames], name=f"{prefix}_1"
+                x=qh, begin=[0, 0, 0, 0], end=[1, n_heads, half_d, t_frames], name=f"{prefix}_1"
             )
             q2 = mb.slice_by_index(
-                x=qh, begin=[0, 0, half_d, 0], end=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames], name=f"{prefix}_2"
+                x=qh, begin=[0, 0, half_d, 0], end=[1, n_heads, cfg.enc_head_dim, t_frames], name=f"{prefix}_2"
+            )
+        if rope_rot_half:
+            nonlocal cos_full_c, sin_full_c, neg1_c
+            if cos_full_c is None:
+                cos_full_c = mb.const(val=np.concatenate([cos_tbl, cos_tbl], axis=2), name="rope_cos_full")
+                sin_full_c = mb.const(val=np.concatenate([sin_tbl, sin_tbl], axis=2), name="rope_sin_full")
+                neg1_c = mb.const(val=np.float16(-1.0), name="rope_neg1")
+            neg_q2 = mb.mul(x=q2, y=neg1_c, name=f"{prefix}_neg")
+            rot = mb.concat(values=[neg_q2, q1], axis=2, name=f"{prefix}_rh")
+            return mb.add(
+                x=mb.mul(x=qh, y=cos_full_c, name=f"{prefix}_mc"),
+                y=mb.mul(x=rot, y=sin_full_c, name=f"{prefix}_ms"),
+                name=f"{prefix}_rot",
             )
         nonlocal cos_c, sin_c
         if cos_c is None:
@@ -321,33 +339,56 @@ def build_stage_mil_program(
                 ),
             )
             qkv = mb.conv(x=na, weight=qkv_w, name=f"l{l_idx}_qkv")
-            if use_split:
-                q, k, v = mb.split(x=qkv, num_splits=3, axis=1, name=f"l{l_idx}_qkv_split")
-            else:
-                q = mb.slice_by_index(x=qkv, begin=[0, 0, 0, 0], end=[1, cfg.enc_hidden, 1, t_frames])
-                k = mb.slice_by_index(x=qkv, begin=[0, cfg.enc_hidden, 0, 0], end=[1, 2 * cfg.enc_hidden, 1, t_frames])
-                v = mb.slice_by_index(
-                    x=qkv, begin=[0, 2 * cfg.enc_hidden, 0, 0], end=[1, 3 * cfg.enc_hidden, 1, t_frames]
-                )
             q_norm_w = weights[p + "self_attn.q_norm.weight"]
-            if fold_qnorm_scale:
+            k_norm_w = weights[p + "self_attn.k_norm.weight"]
+            if fold_qnorm_scale or fuse_qk_norm_rope:
                 q_norm_w = (np.asarray(q_norm_w, dtype=np.float64) * float(inv_sqrt_d)).astype(np.float32)
-            qh = mil_rope(
-                mil_head_rmsnorm(
-                    mb.reshape(x=q, shape=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames]),
-                    q_norm_w,
-                    f"l{l_idx}_qn",
-                ),
-                f"l{l_idx}_qr",
-            )
-            kh = mil_rope(
-                mil_head_rmsnorm(
-                    mb.reshape(x=k, shape=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames]),
-                    weights[p + "self_attn.k_norm.weight"],
-                    f"l{l_idx}_kn",
-                ),
-                f"l{l_idx}_kr",
-            )
+            if fuse_qk_norm_rope:
+                qk_merged, v = mb.split(
+                    x=qkv, split_sizes=[2 * cfg.enc_hidden, cfg.enc_hidden], axis=1, name=f"l{l_idx}_qkv_split"
+                )
+                qk_r = mb.reshape(x=qk_merged, shape=[1, 2 * cfg.enc_heads, cfg.enc_head_dim, t_frames])
+                gq_rep = np.broadcast_to(
+                    q_norm_w.reshape(1, 1, cfg.enc_head_dim, 1), (1, cfg.enc_heads, cfg.enc_head_dim, 1)
+                )
+                gk_rep = np.broadcast_to(
+                    np.asarray(k_norm_w, dtype=np.float32).reshape(1, 1, cfg.enc_head_dim, 1),
+                    (1, cfg.enc_heads, cfg.enc_head_dim, 1),
+                )
+                g_qk = checked_f16(np.concatenate([gq_rep, gk_rep], axis=1), f"l{l_idx}_qkn")
+                q2 = mb.mul(x=qk_r, y=qk_r, name=f"l{l_idx}_qkn_q2")
+                ms = mb.reduce_mean(x=q2, axes=[2], keep_dims=True, name=f"l{l_idx}_qkn_ms")
+                inv = mb.rsqrt(x=ms, epsilon=eps_f16, name=f"l{l_idx}_qkn_rsqrt")
+                qk_normed = mb.mul(x=mb.mul(x=qk_r, y=inv), y=g_qk, name=f"l{l_idx}_qkn_out")
+                qk_rot = mil_rope(qk_normed, f"l{l_idx}_qkr", n_heads=2 * cfg.enc_heads)
+                qh, kh = mb.split(x=qk_rot, num_splits=2, axis=1, name=f"l{l_idx}_qkh_split")
+            else:
+                if use_split:
+                    q, k, v = mb.split(x=qkv, num_splits=3, axis=1, name=f"l{l_idx}_qkv_split")
+                else:
+                    q = mb.slice_by_index(x=qkv, begin=[0, 0, 0, 0], end=[1, cfg.enc_hidden, 1, t_frames])
+                    k = mb.slice_by_index(
+                        x=qkv, begin=[0, cfg.enc_hidden, 0, 0], end=[1, 2 * cfg.enc_hidden, 1, t_frames]
+                    )
+                    v = mb.slice_by_index(
+                        x=qkv, begin=[0, 2 * cfg.enc_hidden, 0, 0], end=[1, 3 * cfg.enc_hidden, 1, t_frames]
+                    )
+                qh = mil_rope(
+                    mil_head_rmsnorm(
+                        mb.reshape(x=q, shape=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames]),
+                        q_norm_w,
+                        f"l{l_idx}_qn",
+                    ),
+                    f"l{l_idx}_qr",
+                )
+                kh = mil_rope(
+                    mil_head_rmsnorm(
+                        mb.reshape(x=k, shape=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames]),
+                        k_norm_w,
+                        f"l{l_idx}_kn",
+                    ),
+                    f"l{l_idx}_kr",
+                )
             vh = mb.reshape(x=v, shape=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames])
             if use_sdpa:
                 # Experimental opt-in only: on real 16L Cohere 2.0B masked inputs (t32_masked_24, sink ch=1276 ~11,312),
@@ -366,7 +407,7 @@ def build_stage_mil_program(
                     )
                 ctx = mb.transpose(x=ctx_sdpa, perm=[0, 1, 3, 2], name=f"l{l_idx}_ctx")
             else:
-                qh_attn = qh if fold_qnorm_scale else mb.mul(x=qh, y=inv_sqrt_d)
+                qh_attn = qh if (fold_qnorm_scale or fuse_qk_norm_rope) else mb.mul(x=qh, y=inv_sqrt_d)
                 scores = mb.matmul(x=qh_attn, y=kh, transpose_x=True, name=f"l{l_idx}_scores_raw")
                 if attn_mask is not None:
                     scores = mb.add(x=scores, y=attn_mask, name=f"l{l_idx}_scores")
@@ -514,6 +555,7 @@ def audit_compressed_encoder_mil(
                 or "sin_tbl" in lower
                 or "rope_cos" in lower
                 or "rope_sin" in lower
+                or "rope_neg1" in lower
                 or (lower.startswith("mul_") and "_y" in lower)
             ):
                 violations.append(
@@ -663,6 +705,7 @@ def compress_cohere_encoder(
     pre_palettized_ops: set[str] | None = None,
     cached_q4_luts: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
     w4_row_scales: Mapping[str, np.ndarray] | None = None,
+    w4_linear_int4: bool = False,
 ):
     """Applies W4 group-32 palettization to general body ops, Q8 to low-activation protected ops, and FP16 to
     high-activation ops (`fp8_scale >= 150`) so ANE INT8 convs obey both the `|x_j| < 4096.0` (`2^12`, 16x
@@ -700,8 +743,8 @@ def compress_cohere_encoder(
     pre_pal_ops = set(pre_palettized_ops) if pre_palettized_ops is not None else set()
 
     if precision == "q8":
-        if pre_pal_ops or w4_row_scales:
-            raise ValueError("pre_palettized_ops/w4_row_scales are only valid when precision='q4'")
+        if pre_pal_ops or w4_row_scales or w4_linear_int4:
+            raise ValueError("pre_palettized_ops/w4_row_scales/w4_linear_int4 are only valid when precision='q4'")
         unknown_ops = sorted(fp16_ops - valid_all_linear_ops)
         if unknown_ops:
             raise ValueError(f"fp16_protected_ops contains unknown Cohere linear op(s): {unknown_ops[:5]}")
@@ -727,6 +770,50 @@ def compress_cohere_encoder(
 
     if precision == "q4":
         q8_ops = q8_ops_raw - fp16_ops
+        if w4_linear_int4:
+            if pre_pal_ops or w4_row_scales or w3_op_set or w2_op_set or w1_op_set:
+                raise ValueError(
+                    "w4_linear_int4 cannot be combined with pre_palettized_ops, w4_row_scales, or w1/w2/w3 LUT ops"
+                )
+            unknown_ops = sorted((fp16_ops | q8_ops_raw) - valid_all_linear_ops)
+            if unknown_ops:
+                raise ValueError(f"Protected ops contain unknown Cohere linear op(s): {unknown_ops[:5]}")
+            int4_cfg = ct.optimize.coreml.OpLinearQuantizerConfig(
+                mode="linear_symmetric",
+                dtype="int4",
+                granularity="per_channel",
+                weight_threshold=2048,
+            )
+            q4_configs: dict[str, object] = {
+                op_name: int4_cfg
+                for op_name in stage_linear_ops
+                if op_name not in fp16_ops and op_name not in q8_ops
+            }
+            compressed = (
+                ct.optimize.coreml.linear_quantize_weights(
+                    mlmodel,
+                    config=ct.optimize.coreml.OptimizationConfig(global_config=None, op_name_configs=q4_configs),
+                )
+                if q4_configs
+                else mlmodel
+            )
+            q8_promote = {
+                op_name: ct.optimize.coreml.OpLinearQuantizerConfig(
+                    mode="linear_symmetric",
+                    dtype="int8",
+                    granularity="per_channel",
+                    weight_threshold=2048,
+                )
+                for op_name in stage_linear_ops
+                if op_name in q8_ops
+            }
+            if q8_promote:
+                compressed = ct.optimize.coreml.linear_quantize_weights(
+                    compressed,
+                    config=ct.optimize.coreml.OptimizationConfig(global_config=None, op_name_configs=q8_promote),
+                )
+            audit_compressed_encoder_mil(compressed, cfg, layer_start=layer_start, layer_end=hi)
+            return compressed
         if pre_pal_ops:
             collision = sorted(pre_pal_ops & (fp16_ops | q8_ops | dw_op_names))
             if collision:

@@ -913,27 +913,30 @@ def audit_cohere_mlmodelc_stage(
                     tier = PrecisionTier.FP16
                 elif prod_op == "constexpr_blockwise_shift_scale":
                     blobs = mil_blob_args(prod_args + ", " + prod_attrs)
-                    _, d_shape, d_off = check_blob(blobs, "data", f"{op_name}.weight", ("int8",))
+                    d_dtype, d_shape, d_off = check_blob(blobs, "data", f"{op_name}.weight", ("int8", "int4"))
                     _, s_shape, s_off = check_blob(blobs, "scale", f"{op_name}.weight", ("fp16",))
                     if "offset" in blobs:
                         raise ValueError(
-                            f"{mlmodelc_dir.name}: {op_name} uses asymmetric offset Q8 (must be symmetric)"
+                            f"{mlmodelc_dir.name}: {op_name} uses asymmetric offset {d_dtype} (must be symmetric)"
                         )
                     if not d_shape or s_shape[0] != d_shape[0] or math.prod(s_shape[1:]) != 1:
                         raise ValueError(
-                            f"{mlmodelc_dir.name}: {op_name} Q8 scale shape {s_shape} incompatible with data {d_shape}"
+                            f"{mlmodelc_dir.name}: {op_name} {d_dtype} scale shape {s_shape} "
+                            f"incompatible with data {d_shape}"
                         )
-                    q8_scales = decode_milblob_tensor(mm, records, s_off, s_shape).reshape(-1)
-                    if not np.all(np.isfinite(q8_scales)) or np.any(q8_scales < 0.0):
-                        raise ValueError(f"{mlmodelc_dir.name}: {op_name} has negative or non-finite Q8 scale")
-                    if not bool(np.any(q8_scales > 0.0)):
-                        raise ValueError(f"{mlmodelc_dir.name}: dead all-zero Q8 scale vector on {op_name}")
-                    q8_data = decode_milblob_tensor(mm, records, d_off, d_shape).reshape(d_shape[0], -1)
-                    if not bool(np.any(q8_data != 0)):
-                        raise ValueError(f"{mlmodelc_dir.name}: dead all-zero Q8 int8 weights on {op_name}")
-                    if np.any(q8_scales == 0.0) and np.any(q8_data[q8_scales == 0.0] != 0):
-                        raise ValueError(f"{mlmodelc_dir.name}: {op_name} has non-zero Q8 codes under zero scale")
-                    tier = PrecisionTier.Q8_CHANNEL
+                    q_scales = decode_milblob_tensor(mm, records, s_off, s_shape).reshape(-1)
+                    if not np.all(np.isfinite(q_scales)) or np.any(q_scales < 0.0):
+                        raise ValueError(f"{mlmodelc_dir.name}: {op_name} has negative or non-finite {d_dtype} scale")
+                    if not bool(np.any(q_scales > 0.0)):
+                        raise ValueError(f"{mlmodelc_dir.name}: dead all-zero {d_dtype} scale vector on {op_name}")
+                    q_data = decode_milblob_tensor(mm, records, d_off, d_shape).reshape(d_shape[0], -1)
+                    if not bool(np.any(q_data != 0)):
+                        raise ValueError(f"{mlmodelc_dir.name}: dead all-zero {d_dtype} weights on {op_name}")
+                    if np.any(q_scales == 0.0) and np.any(q_data[q_scales == 0.0] != 0):
+                        raise ValueError(
+                            f"{mlmodelc_dir.name}: {op_name} has non-zero {d_dtype} codes under zero scale"
+                        )
+                    tier = PrecisionTier.W4_LINEAR if d_dtype == "int4" else PrecisionTier.Q8_CHANNEL
                 elif prod_op == "constexpr_lut_to_dense":
                     blobs = mil_blob_args(prod_args + ", " + prod_attrs)
                     _, lut_shape, lut_off = check_blob(blobs, "lut", f"{op_name}.weight", ("fp16",))
@@ -1515,7 +1518,10 @@ def verify_cohere_bundle(
         manifest_precision = load_strict_json_object(manifest_path).get("precision")
     inferred_precision = (
         "q4"
-        if any(t in (PrecisionTier.W4_LUT, PrecisionTier.W3_LUT) for t in primary_op_tiers.values())
+        if any(
+            t in (PrecisionTier.W4_LUT, PrecisionTier.W4_LINEAR, PrecisionTier.W3_LUT)
+            for t in primary_op_tiers.values()
+        )
         else "q8"
     )
     resolved_precision = precision or manifest_precision or inferred_precision
