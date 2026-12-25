@@ -14,6 +14,83 @@ namespace dictate::cohere {
 namespace {
 constexpr std::size_t kSeamDedupGap = 2 * kHoleSnapSamples; // 300 ms, matching +-150 ms hole-snap window
 
+enum class ScriptClass : uint8_t { none, latin, cjk, cyrillic, greek, arabic };
+
+uint32_t decode_utf8_cp(const std::string &s, std::size_t &i) noexcept {
+    const auto b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80u) {
+        ++i;
+        return b0;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        if ((b1 & 0xC0u) == 0x80u) {
+            i += 2;
+            return ((uint32_t(b0 & 0x1Fu) << 6) | uint32_t(b1 & 0x3Fu));
+        }
+    } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        const auto b2 = static_cast<unsigned char>(s[i + 2]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            i += 3;
+            return ((uint32_t(b0 & 0x0Fu) << 12) | (uint32_t(b1 & 0x3Fu) << 6) | uint32_t(b2 & 0x3Fu));
+        }
+    } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        const auto b2 = static_cast<unsigned char>(s[i + 2]);
+        const auto b3 = static_cast<unsigned char>(s[i + 3]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            i += 4;
+            return ((uint32_t(b0 & 0x07u) << 18) | (uint32_t(b1 & 0x3Fu) << 12) | (uint32_t(b2 & 0x3Fu) << 6) |
+                    uint32_t(b3 & 0x3Fu));
+        }
+    }
+    ++i;
+    return 0xFFFDu;
+}
+
+ScriptClass classify_codepoint_script(uint32_t cp) noexcept {
+    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || (cp >= 0x00C0u && cp <= 0x024Fu))
+        return ScriptClass::latin;
+    if ((cp >= 0x0370u && cp <= 0x03FFu) || (cp >= 0x1F00u && cp <= 0x1FFFu))
+        return ScriptClass::greek;
+    if (cp >= 0x0400u && cp <= 0x04FFu)
+        return ScriptClass::cyrillic;
+    if ((cp >= 0x0600u && cp <= 0x06FFu) || (cp >= 0x0750u && cp <= 0x077Fu))
+        return ScriptClass::arabic;
+    if ((cp >= 0x3040u && cp <= 0x30FFu) || (cp >= 0x3400u && cp <= 0x9FFFu) || (cp >= 0xAC00u && cp <= 0xD7AFu) ||
+        (cp >= 0xF900u && cp <= 0xFAFFu)) {
+        return ScriptClass::cjk;
+    }
+    return ScriptClass::none;
+}
+
+ScriptClass dominant_script(const std::vector<Word> &words) noexcept {
+    std::array<std::size_t, 6> counts{};
+    std::size_t total = 0;
+    for (const Word &w : words) {
+        std::size_t i = 0;
+        while (i < w.text.size()) {
+            const ScriptClass sc = classify_codepoint_script(decode_utf8_cp(w.text, i));
+            if (sc != ScriptClass::none) {
+                ++counts[static_cast<std::size_t>(sc)];
+                ++total;
+            }
+        }
+    }
+    if (total == 0)
+        return ScriptClass::none;
+    std::size_t best_idx = 0;
+    std::size_t best_cnt = 0;
+    for (std::size_t idx = 1; idx < counts.size(); ++idx) {
+        if (counts[idx] > best_cnt) {
+            best_cnt = counts[idx];
+            best_idx = idx;
+        }
+    }
+    return (best_cnt * 2 > total) ? static_cast<ScriptClass>(best_idx) : ScriptClass::none;
+}
+
 // Largest k in [1, min(4, left_n, right_n)] where left's trailing k words match right's leading k words
 // across an acoustically adjacent seam (skipping disjoint genuine repeats separated by > max_gap_samples).
 std::size_t seam_overlap_count(const Word *left, std::size_t left_n, const Word *right, std::size_t right_n,
@@ -54,7 +131,6 @@ Coverage detect_holes(const float *pcm, std::size_t samples, const float *attent
     std::array<float, kMaxCoverageFrames> robust_attn{};
     fill_voiced_frames(pcm, samples, frame_samples, voiced.data(), frames);
     const double piece_rms = ac_level(pcm, samples);
-    const double hole_min_rms = std::max(audio::speech_gate_rms, 0.22 * piece_rms);
 
     // 7-frame trimmed-mean coverage over interior frames [1, valid_t - 1), dropping the single peak element so
     // isolated 1-frame attention spikes (e.g. BOS bleed or stray consonant peak) never shatter a missed clause.
@@ -76,6 +152,32 @@ Coverage detect_holes(const float *pcm, std::size_t samples, const float *attent
         }
         robust_attn[std::size_t(t)] = cnt > 1 ? ((sum - max_v) / float(cnt - 1)) : sum;
     }
+
+    // Measure AC RMS strictly across solid-attended speech frames so surrounding silence cannot dilute
+    // the threshold and let quiet background chatter trigger a spurious second ANE pass.
+    double cov_sum = 0.0;
+    double cov_sum_sq = 0.0;
+    std::size_t cov_count = 0;
+    for (int t = t_start; t < t_end; ++t) {
+        if (robust_attn[std::size_t(t)] >= kSolidAttnThreshold) {
+            const std::size_t s_lo = std::size_t(t) * frame_samples;
+            const std::size_t s_hi = std::min(samples, s_lo + frame_samples);
+            for (std::size_t s = s_lo; s < s_hi; ++s) {
+                const double x = double(pcm[s]);
+                cov_sum += x;
+                cov_sum_sq += x * x;
+            }
+            if (s_hi > s_lo)
+                cov_count += (s_hi - s_lo);
+        }
+    }
+    double covered_rms = 0.0;
+    if (cov_count > 0) {
+        const double mean = cov_sum / double(cov_count);
+        const double var = cov_sum_sq / double(cov_count) - mean * mean;
+        covered_rms = var > 0.0 ? std::sqrt(var) : 0.0;
+    }
+    const double hole_min_rms = std::max({audio::speech_gate_rms, 0.22 * piece_rms, 0.30 * covered_rms});
 
     constexpr std::size_t kMaxCandidateHoles = kMaxCoverageFrames / std::size_t(kMinHoleFrames) + 1;
     std::array<VoicedHole, kMaxCandidateHoles> all{};
@@ -210,16 +312,26 @@ bool should_accept_hole_words(const VoicedHole &hole, const std::vector<Word> &e
                               const std::vector<Word> &hole_words, std::size_t slice_start) noexcept {
     if (hole_words.empty())
         return false;
+    auto hole_mean_conf = [&]() noexcept -> float {
+        float sum_conf = 0.0f;
+        for (const Word &w : hole_words)
+            sum_conf += w.confidence;
+        return sum_conf / float(hole_words.size());
+    };
+    if (hole.is_head && !hole.is_tail && !existing_words.empty()) {
+        if (hole_mean_conf() < 0.72f)
+            return false;
+        const ScriptClass hole_sc = dominant_script(hole_words);
+        const ScriptClass existing_sc = dominant_script(existing_words);
+        if (hole_sc != ScriptClass::none && existing_sc != ScriptClass::none && hole_sc != existing_sc)
+            return false;
+    }
     const bool effective_tail =
         !hole.is_head && !existing_words.empty() &&
         (hole.is_tail ||
          (existing_words.back().end_sample > 0 && slice_start + kSeamDedupGap >= existing_words.back().end_sample));
     if (effective_tail) {
-        float sum_conf = 0.0f;
-        for (const Word &w : hole_words)
-            sum_conf += w.confidence;
-        const float mean_conf = sum_conf / float(hole_words.size());
-        if (mean_conf < 0.72f)
+        if (hole_mean_conf() < 0.72f)
             return false;
         if (hole_words.size() == 1 && existing_words.back().end_sample > 0) {
             if (hole_words.front().confidence < kMinSingleWordTailConfidence &&

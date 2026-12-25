@@ -268,6 +268,49 @@ void test_attached_word_tail_masking_and_tail_rejection() {
         const Coverage quiet_tail = detect_holes(pcm.data(), pcm.size(), attn.data(), attn.size());
         check(quiet_tail.count == 0, "quiet tail breath/noise (< 0.22 * piece_rms) rejected by detect_holes");
     }
+
+    // Quiet trailing chatter (~0.25 * covered_rms) rejected even when surrounding silence dilutes piece_rms.
+    {
+        constexpr int long_frames = 108;
+        std::vector<float> pcm(size_t(long_frames) * frame_samples, 0.f);
+        paint_voiced_frames(pcm, 4, 30);   // solid covered speech
+        // long silence [30..84) lowers piece_rms relative to covered_rms (~0.49 * covered_rms)
+        paint_voiced_frames(pcm, 84, 102);
+        for (size_t i = size_t(84) * frame_samples; i < size_t(102) * frame_samples; ++i)
+            pcm[i] *= 0.25f; // > 0.22 * piece_rms (~0.11 * cov), but < 0.30 * covered_rms
+        std::vector<float> attn(size_t(long_frames), 0.0f);
+        for (int t = 4; t < 30; ++t)
+            attn[size_t(t)] = 0.12f;
+        const Coverage chatter = detect_holes(pcm.data(), pcm.size(), attn.data(), attn.size());
+        check(chatter.count == 0, "quiet trailing chatter (0.25 * covered_rms) rejected despite silence-diluted piece_rms");
+
+        // Same-speaker tail clause at 0.45 * covered_rms is still detected.
+        std::vector<float> real_tail(size_t(long_frames) * frame_samples, 0.f);
+        paint_voiced_frames(real_tail, 4, 30);
+        paint_voiced_frames(real_tail, 84, 102);
+        for (size_t i = size_t(84) * frame_samples; i < size_t(102) * frame_samples; ++i)
+            real_tail[i] *= 0.45f;
+        const Coverage valid_tail = detect_holes(real_tail.data(), real_tail.size(), attn.data(), attn.size());
+        check(valid_tail.count == 1 && valid_tail.holes[0].is_tail,
+              "same-speaker tail clause (0.45 * covered_rms) still detected");
+    }
+
+    // Head hole gating: reject low confidence (< 0.72) and cross-script hallucinations; keep matching Latin/code-switch.
+    {
+        const VoicedHole head_h{0, 12, true, false};
+        const std::vector<Word> existing_en = {make_word("Well", 12 * frame_samples, 16 * frame_samples),
+                                               make_word("I", 16 * frame_samples, 18 * frame_samples),
+                                               make_word("did", 18 * frame_samples, 22 * frame_samples)};
+        const std::vector<Word> low_head = {make_word("Actually", 0, 6 * frame_samples, 0.65f)};
+        const std::vector<Word> cjk_hall = {make_word("ははは。", 0, 6 * frame_samples, 0.99f)};
+        const std::vector<Word> ok_head_de = {make_word("Übrigens", 0, 6 * frame_samples, 0.90f)};
+        check(!should_accept_hole_words(head_h, existing_en, low_head, 0),
+              "low-confidence is_head hole rejected");
+        check(!should_accept_hole_words(head_h, existing_en, cjk_hall, 0),
+              "cross-script CJK is_head hallucination rejected before Latin words");
+        check(should_accept_hole_words(head_h, existing_en, ok_head_de, 0),
+              "matching-script high-confidence is_head hole (including Latin code-switch) accepted");
+    }
 }
 
 void test_splice_seam_period_stripping_and_timestamps() {
