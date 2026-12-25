@@ -27,15 +27,16 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = "arm64"
 
-      - name: Set up uv and Python dependencies
-        uses: astral-sh/setup-uv@v5
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
         with:
-          enable-cache: true
+          python-version: "3.13"
 
-      - name: Sync Python environment
+      - name: Install Python dependencies
         run: |
           set -euo pipefail
-          uv sync --frozen --extra coreml
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -e ".[coreml]" pytest ruff
 
       - name: Ensure shellcheck is installed
         run: |
@@ -47,8 +48,8 @@ jobs:
       - name: Enforce CODING_RULES and Ruff lint gates
         run: |
           set -euo pipefail
-          uv run python tests/python/test_coding_rules.py
-          uv run ruff check .
+          python3 tests/python/test_coding_rules.py
+          ruff check .
 
       - name: Build Release targets and unit tests (-Werror)
         run: |
@@ -67,7 +68,7 @@ jobs:
           set -euo pipefail
           # GitHub-hosted macOS VMs have no physical Apple Neural Engine (`ane_ops == 0`), so skip the 3
           # silicon-only ANE placement tests in VM CI while keeping them strict on real Apple Silicon locally.
-          uv run pytest -q tests/python \
+          pytest -q tests/python \
             --ignore=tests/python/test_coding_rules.py \
             -k "not (test_ane_q8_swiglu_down_proj_hardware_overflow_and_gauge_fix or test_ane_q8_pw2_hardware_dual_cliff_overflow_and_gauge_fix or test_coreml_build_and_compress_preserves_gptq_w4_lut_bit_exact)"
 

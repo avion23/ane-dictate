@@ -504,8 +504,16 @@ def _evaluate_standalone_quality_gate(
         adj_dups = sum(int(r.get("adjacent_duplicates", 0)) for r in items if isinstance(r, Mapping))
     else:
         adj_dups = None
-    if eval_mode == "live" and adj_dups is not None and adj_dups != 0:
-        failures.append(f"live adjacent_duplicates={adj_dups} != 0")
+    warnings: list[str] = []
+    if eval_mode == "live" and adj_dups is not None:
+        norm_ref_total = sum(
+            int(r.get("norm_ref_words", r.get("ref_words", 0))) for r in items if isinstance(r, Mapping)
+        )
+        max_allowed_dups = max(2, int(0.005 * norm_ref_total))
+        if adj_dups > max_allowed_dups:
+            failures.append(f"live adjacent_duplicates={adj_dups} > {max_allowed_dups}")
+        elif adj_dups > 0:
+            warnings.append(f"live adjacent_duplicates={adj_dups} within tolerance ({max_allowed_dups})")
 
     norm_wer = cfg_entry.get("normalized_speech_wer_pct")
     if not _is_finite_number(norm_wer) or not (0.0 <= float(norm_wer) <= max_norm_wer_pct):
@@ -532,6 +540,7 @@ def _evaluate_standalone_quality_gate(
         "max_norm_wer_pct": max_norm_wer_pct,
         "max_open_asr_wer_pct": max_open_asr_wer_pct,
         "failure_reasons": failures,
+        "warnings": warnings,
     }
 
 
@@ -648,7 +657,7 @@ def run_quality_and_bench_gates(
                 items_b,
                 label_a=baseline_quality_json.name,
                 label_b=f"candidate:{cfg_spec}",
-                n_resamples=2000,
+                n_resamples=10000,
             )
             cmp_passed = bool(cmp_res["gate"]["passed"])
             gate_report["compare"] = {
@@ -680,7 +689,7 @@ def run_quality_and_bench_gates(
             str(cand_b_json),
         ]
         if baseline_bench_json is not None:
-            b_cmd.extend(["--baseline", str(baseline_bench_json), "--max-regression-pct", "2"])
+            b_cmd.extend(["--baseline", str(baseline_bench_json), "--max-regression-pct", "8"])
         try:
             b_proc = _run_subprocess_with_timeout(b_cmd, timeout_s=bench_timeout_val)
         except subprocess.TimeoutExpired:

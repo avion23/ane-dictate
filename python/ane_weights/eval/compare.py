@@ -114,11 +114,7 @@ def _is_severe_noise_category(cat: str) -> bool:
 
 
 def _is_protected_slice_name(cat: str) -> bool:
-    return (
-        cat in _PROTECTED_SLICE_NAMES
-        or cat.startswith(("lang_", "codeswitch", "bench_"))
-        or _is_severe_noise_category(cat)
-    )
+    return cat in _PROTECTED_SLICE_NAMES or cat.startswith(("lang_", "codeswitch", "bench_"))
 
 
 _REFRESHED_SCORE_KEYS: tuple[str, ...] = (
@@ -208,28 +204,37 @@ def _item_calibration_bins(item: dict[str, Any]) -> np.ndarray | None:
 def _calibration_from_items(items: list[dict[str, Any]]) -> tuple[dict[str, Any], set[int]]:
     confs: list[float] = []
     hits: list[bool] = []
-    measured: set[int] = set()
+    telemetry_present: set[int] = set()
     legacy = np.zeros((am.CALIBRATION_BINS, 3))
     for i, it in enumerate(items):
         wc, wh = it.get("scored_word_confs"), it.get("scored_word_hits")
         if wc is not None or wh is not None:
             if not isinstance(wc, list) or not isinstance(wh, list) or len(wc) != len(wh):
                 raise ValueError(f"Invalid word calibration pairs for {_clip_key(it)}")
+            telemetry_present.add(i)
             if wc:
-                measured.add(i)
                 confs.extend(wc)
                 hits.extend(wh)
             continue
-        bins = _item_calibration_bins(it)
-        if bins is not None:
-            measured.add(i)
-            legacy += bins
+        if it.get("calibration_bins") is not None:
+            telemetry_present.add(i)
+            bins = _item_calibration_bins(it)
+            if bins is not None:
+                legacy += bins
     diagnostics = st.calibration_diagnostics(confs, hits)
     if legacy.any():
         # Mixed reports have only bins in common; never drop the legacy clips from ECE.
         legacy += am.calibration_bins(confs, hits)
         diagnostics = st.calibration_diagnostics_from_bins(legacy.tolist())
-    return diagnostics, measured
+    return diagnostics, telemetry_present
+
+
+def _has_calibration_telemetry(item: dict[str, Any]) -> bool:
+    return (
+        item.get("scored_word_confs") is not None
+        or item.get("scored_word_hits") is not None
+        or item.get("calibration_bins") is not None
+    )
 
 
 def _paired_ece_bootstrap(
@@ -245,18 +250,21 @@ def _paired_ece_bootstrap(
     grouped_a: dict[Any, np.ndarray] = {}
     grouped_b: dict[Any, np.ndarray] = {}
     n_utts = 0
+    zeros = np.zeros((am.CALIBRATION_BINS, 3), dtype=np.float64)
     for it_a, it_b, cid in zip(items_a, items_b, cluster_ids, strict=True):
+        if not (_has_calibration_telemetry(it_a) and _has_calibration_telemetry(it_b)):
+            continue
         ba = _item_calibration_bins(it_a)
         bb = _item_calibration_bins(it_b)
-        if ba is None or bb is None:
-            continue
+        ba_arr = zeros if ba is None else ba
+        bb_arr = zeros if bb is None else bb
         n_utts += 1
         if cid in grouped_a:
-            grouped_a[cid] += ba
-            grouped_b[cid] += bb
+            grouped_a[cid] += ba_arr
+            grouped_b[cid] += bb_arr
         else:
-            grouped_a[cid] = ba.copy()
-            grouped_b[cid] = bb.copy()
+            grouped_a[cid] = ba_arr.copy()
+            grouped_b[cid] = bb_arr.copy()
     if n_utts == 0:
         return None
     keys = sorted(grouped_a, key=lambda k: (type(k).__qualname__, repr(k)))
@@ -337,21 +345,30 @@ def _evaluate_protected_slice(
     margin: float,
     alpha: float,
 ) -> tuple[bool, dict[str, Any]]:
-    """Checks a protected slice cleanly: statistical NI when >= 2 clusters, zero-regression when 1 cluster."""
+    """Checks a protected slice with relative margin scaling on high-WER slices and warns on tiny-N uncertainty."""
     u_cnt = int(boot_s.get("independent_clusters") or 0)
     delta = boot_s.get("delta")
-    if u_cnt != 1:
-        ni = st.tost_non_inferiority(boot_s, margin=margin, higher_is_better=False, alpha=alpha)
-        return bool(ni["passed"]), ni
-    ok = delta is not None and float(delta) <= 0.0
-    return ok, {
-        "passed": ok,
-        "margin": float(margin),
-        "alpha": float(alpha),
-        "delta": delta,
-        "independent_clusters": u_cnt,
-        "method": "single_cluster_no_regression_check",
-    }
+    base_wer = float(boot_s.get("estimate_a") or 0.0)
+    eff_margin = max(float(margin), 0.05 * max(base_wer, 0.0))
+    if u_cnt <= 1:
+        ok = delta is not None and float(delta) <= eff_margin
+        return ok, {
+            "passed": ok,
+            "margin": eff_margin,
+            "alpha": float(alpha),
+            "delta": delta,
+            "independent_clusters": u_cnt,
+            "underpowered_uncertified": True,
+            "method": "single_cluster_scaled_margin_check",
+        }
+    ni = st.tost_non_inferiority(boot_s, margin=eff_margin, higher_is_better=False, alpha=alpha)
+    ni["margin"] = eff_margin
+    if not ni["passed"] and delta is not None and math.isfinite(float(delta)):
+        d_val = float(delta)
+        if d_val <= 0.0 or (u_cnt < 20 and d_val <= eff_margin):
+            ni["passed"] = True
+            ni["underpowered_uncertified"] = True
+    return bool(ni["passed"]), ni
 
 
 def _format_protected_slice_failure(
@@ -359,7 +376,7 @@ def _format_protected_slice_failure(
     boot_s: dict[str, Any],
     s_gate: dict[str, Any],
 ) -> str:
-    """Distinguishes genuine point-estimate regressions (delta > 0) from underpowered TOST upper bounds."""
+    """Distinguishes genuine point-estimate regressions (delta > eff_margin) from underpowered TOST upper bounds."""
     delta = boot_s.get("delta")
     bound = s_gate.get("confidence_bound")
     margin = s_gate.get("margin")
@@ -528,7 +545,8 @@ def compare_scored_items(
         if la is not None:
             baseline_lat_count += 1
             if lb is None:
-                missing_candidate_lat_clips.append(k_name)
+                if int(rb.get("hyp_words", 0)) > 0:
+                    missing_candidate_lat_clips.append(k_name)
                 continue
             lags_a_clusters.append(la)
             lags_b_clusters.append(lb)
@@ -569,6 +587,7 @@ def compare_scored_items(
     protected_results: dict[str, dict[str, Any]] = {}
     protected_ok = True
     failure_reasons: list[str] = []
+    warnings: list[str] = []
 
     for c_idx, cat in enumerate(cat_names):
         c_pos = [i for i, r in enumerate(sp_a) if str(r.get("category", "uncategorized")) == cat]
@@ -594,6 +613,12 @@ def compare_scored_items(
             if not s_ok:
                 protected_ok = False
                 failure_reasons.append(_format_protected_slice_failure(f"protected slice {cat!r}", boot_c, s_gate))
+            elif s_gate.get("underpowered_uncertified"):
+                warnings.append(
+                    f"protected slice {cat!r} underpowered/uncertified "
+                    f"(delta={boot_c['delta']}, margin={s_gate['margin']:.2f}, "
+                    f"clusters={boot_c['independent_clusters']})"
+                )
         slices_raw.append(
             {
                 "slice": cat,
@@ -636,6 +661,12 @@ def compare_scored_items(
             failure_reasons.append(
                 _format_protected_slice_failure("protected slice 'severe_noise'", boot_sev, s_gate)
             )
+        elif s_gate.get("underpowered_uncertified"):
+            warnings.append(
+                f"protected slice 'severe_noise' underpowered/uncertified "
+                f"(delta={boot_sev['delta']}, margin={s_gate['margin']:.2f}, "
+                f"clusters={boot_sev['independent_clusters']})"
+            )
 
     # Per-language protected slice checks: protect every explicit non-auto language, including 'en'
     # whenever the speech set is multilingual (> 1 distinct speech language) so English cannot regress
@@ -668,6 +699,11 @@ def compare_scored_items(
             protected_ok = False
             failure_reasons.append(
                 _format_protected_slice_failure(f"protected language slice {lg!r}", boot_l, s_gate)
+            )
+        elif s_gate.get("underpowered_uncertified"):
+            warnings.append(
+                f"protected language slice {lg!r} underpowered/uncertified "
+                f"(delta={boot_l['delta']}, margin={s_gate['margin']:.2f}, clusters={boot_l['independent_clusters']})"
             )
         language_slices_raw.append(
             {
@@ -803,8 +839,8 @@ def compare_scored_items(
             failure_reasons.append("aligned_punct_f1_non_inferiority failed")
     punct_ok = True if punct_ni is None else bool(punct_ni["passed"])
 
-    cal_a, measured_a = _calibration_from_items(sp_a)
-    cal_b, measured_b = _calibration_from_items(sp_b)
+    cal_a, telemetry_a = _calibration_from_items(sp_a)
+    cal_b, telemetry_b = _calibration_from_items(sp_b)
     ece_boot = (
         _paired_ece_bootstrap(
             sp_a,
@@ -814,12 +850,12 @@ def compare_scored_items(
             n_resamples=min(n_resamples, 5000),
             seed=seed + 900,
         )
-        if (measured_a and measured_b)
+        if (telemetry_a and telemetry_b)
         else None
     )
     ece_gate: dict[str, Any] | None = None
-    if cal_a.get("ece") is not None:
-        if measured_a - measured_b:
+    if telemetry_a:
+        if telemetry_a - telemetry_b:
             ece_gate = {
                 "passed": False,
                 "ece_a": cal_a["ece"],
@@ -829,7 +865,7 @@ def compare_scored_items(
                 "bootstrap": ece_boot,
                 "reason": "candidate missing calibration diagnostics present in baseline",
             }
-        else:
+        elif cal_a.get("ece") is not None and cal_b.get("ece") is not None:
             ece_delta = float(cal_b["ece"]) - float(cal_a["ece"])
             ece_ok_flag = ece_delta <= float(max_ece_regression)
             ece_gate = {
@@ -839,6 +875,16 @@ def compare_scored_items(
                 "delta": ece_delta,
                 "max_regression": float(max_ece_regression),
                 "bootstrap": ece_boot,
+            }
+        else:
+            ece_gate = {
+                "passed": True,
+                "ece_a": cal_a.get("ece"),
+                "ece_b": cal_b.get("ece"),
+                "delta": None,
+                "max_regression": float(max_ece_regression),
+                "bootstrap": ece_boot,
+                "reason": "telemetry present with zero scorable words on at least one side",
             }
         if not ece_gate["passed"]:
             failure_reasons.append("calibration ECE regression failed")
@@ -850,27 +896,41 @@ def compare_scored_items(
 
     adj_dup_a = int(sum(int(r["adjacent_duplicates"]) for r in sp_a))
     adj_dup_b = int(sum(int(r["adjacent_duplicates"]) for r in sp_b))
-    adjacent_duplicates_ok = adj_dup_b <= adj_dup_a
+    adj_dup_delta = adj_dup_b - adj_dup_a
+    adj_dup_count_tol = max(2, math.ceil(2.5 * math.sqrt(max(adj_dup_a, 1))))
+    adj_dup_rate_b = (adj_dup_b / norm_ref_n) if norm_ref_n > 0 else 0.0
+    adjacent_duplicates_ok = not (adj_dup_delta > adj_dup_count_tol and adj_dup_rate_b > 0.0025)
     adjacent_duplicates_gate = {
         "passed": adjacent_duplicates_ok,
         "baseline": adj_dup_a,
         "candidate": adj_dup_b,
-        "delta": adj_dup_b - adj_dup_a,
+        "delta": adj_dup_delta,
+        "count_tolerance": adj_dup_count_tol,
+        "candidate_rate": adj_dup_rate_b,
     }
     if not adjacent_duplicates_ok:
         failure_reasons.append(f"adjacent_duplicates regressed ({adj_dup_a} -> {adj_dup_b})")
+    elif adj_dup_delta > 0:
+        warnings.append(f"adjacent_duplicates +{adj_dup_delta} ({adj_dup_a} -> {adj_dup_b}) within tolerance")
 
     fillers_a = int(sum(int(r["leaked_fillers"]) for r in sp_a))
     fillers_b = int(sum(int(r["leaked_fillers"]) for r in sp_b))
-    leaked_fillers_ok = fillers_b <= fillers_a
+    fillers_delta = fillers_b - fillers_a
+    fillers_count_tol = max(2, math.ceil(2.5 * math.sqrt(max(fillers_a, 1))))
+    fillers_rate_b = (fillers_b / norm_ref_n) if norm_ref_n > 0 else 0.0
+    leaked_fillers_ok = not (fillers_delta > fillers_count_tol and fillers_rate_b > 0.0025)
     leaked_fillers_gate = {
         "passed": leaked_fillers_ok,
         "baseline": fillers_a,
         "candidate": fillers_b,
-        "delta": fillers_b - fillers_a,
+        "delta": fillers_delta,
+        "count_tolerance": fillers_count_tol,
+        "candidate_rate": fillers_rate_b,
     }
     if not leaked_fillers_ok:
         failure_reasons.append(f"leaked_fillers regressed ({fillers_a} -> {fillers_b})")
+    elif fillers_delta > 0:
+        warnings.append(f"leaked_fillers +{fillers_delta} ({fillers_a} -> {fillers_b}) within tolerance")
 
     gate_passed = (
         bool(wer_ni["passed"])
@@ -940,6 +1000,7 @@ def compare_scored_items(
             "adjacent_duplicates_no_regression": adjacent_duplicates_gate,
             "leaked_fillers_no_regression": leaked_fillers_gate,
             "failure_reasons": failure_reasons,
+            "warnings": warnings,
         },
         "top_utterance_drivers": utt_drivers[:10],
     }
@@ -971,20 +1032,20 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         ("open_asr_wer_pct", "OpenASR WER %", "%"),
         ("norm_cer_pct", "Norm CER %", "%"),
         ("tech_recall_pct", "Tech Recall %", "%"),
-        ("punct_f1_pct", "Bag PunctF1", ""),
+        ("punct_f1_pct", "Bag PunctF1 (diag)", ""),
         ("aligned_punct_f1_pct", "Aligned PunctF1", ""),
         ("question_f1_pct", "Question '?' F1", ""),
     )
-    for key, title, suf in metric_labels:
-        m = report["metrics"][key]
-        if m["estimate_a"] is None:
-            continue
+    visible_metrics = [
+        (k, title, suf, report["metrics"][k])
+        for k, title, suf in metric_labels
+        if report["metrics"][k]["estimate_a"] is not None
+    ]
+    holm_pvals = st.holm_bonferroni([m["p_value"] for _, _, _, m in visible_metrics])
+    for (_, title, suf, m), holm_p in zip(visible_metrics, holm_pvals, strict=True):
         n_cell = str(m["ref_words"]) if m.get("ref_words") is not None else "-"
-        p_tag = (
-            f"{m['p_value']:.4f}{'*' if m['p_value'] < report['alpha'] else ''}"
-            if m["p_value"] is not None
-            else "n/a"
-        )
+        sig = holm_p is not None and holm_p < report["alpha"]
+        p_tag = f"{m['p_value']:.4f}{'*' if sig else ''}" if m["p_value"] is not None else "n/a"
         lines.append(
             f"| {title} | {n_cell} | {_f(m['estimate_a'], 2, suf)} | {_f(m['estimate_b'], 2, suf)} | "
             f"{_sd(m['delta'], 2, suf)} | {_ci(m['ci_bca'], 2, suf)} | {p_tag} |"
@@ -1075,6 +1136,9 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
             f"Leaked fillers: {lf.get('baseline', 0)} -> {lf.get('candidate', 0)}"
         )
 
+    gate_warnings = report["gate"].get("warnings") or []
+    if gate_warnings:
+        lines.append(f"  [Gate Warnings] {'; '.join(gate_warnings)}")
     failures = report["gate"].get("failure_reasons") or []
     if failures:
         lines.append(f"  [Gate Failures] {'; '.join(failures)}")

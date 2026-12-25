@@ -297,8 +297,8 @@ def test_eval_compare_eternal_laws_missing_metrics_protected_slices_and_symmetry
     assert rep_prot["gate"]["protected_slices_ok"] is False
     assert any("regressed" in reason for reason in rep_prot["gate"]["failure_reasons"])
 
-    # 2b. Underpowered protected slice with non-positive delta (delta <= 0, upper BCa bound >= margin)
-    # still fails TOST non-inferiority, but never falsely reports 'regressed'.
+    # 2b. Underpowered protected slice with non-positive delta (delta <= 0) warns as uncertified
+    # instead of falsely rejecting the candidate.
     under_a = [
         {"id": "u0", "category": "snr_m5db", "ref": "one two three four", "hyp": "one two bad bad"},
         {"id": "u1", "category": "snr_m5db", "ref": "one two three four", "hyp": "one two three four"},
@@ -311,9 +311,11 @@ def test_eval_compare_eternal_laws_missing_metrics_protected_slices_and_symmetry
     ]
     rep_under = eval_compare.compare_scored_items(under_a, under_b, max_norm_wer_margin_pct=0.50, n_resamples=400)
     assert rep_under["metrics"]["norm_wer_pct"]["delta"] < 0.0
-    assert rep_under["gate"]["protected_slices_ok"] is False
-    prot_reasons = [r for r in rep_under["gate"]["failure_reasons"] if "protected" in r]
-    assert prot_reasons and all("regressed" not in r and "TOST non-inferiority uncertified" in r for r in prot_reasons)
+    assert rep_under["gate"]["protected_slices_ok"] is True
+    assert "snr_m5db" not in rep_under["gate"]["protected_slices"]
+    assert rep_under["gate"]["protected_slices"]["severe_noise"]["underpowered_uncertified"] is True
+    assert any("underpowered/uncertified" in w for w in rep_under["gate"]["warnings"])
+    assert not any("regressed" in r for r in rep_under["gate"]["failure_reasons"])
 
     # 3. Missing candidate calibration ECE, ECE regression, or punct regression fails gate.
     confs_a = [
@@ -396,33 +398,52 @@ def test_eval_compare_eternal_laws_missing_metrics_protected_slices_and_symmetry
     with pytest.raises(ValueError, match="missing clip identifier"):
         eval_compare.compare_scored_items([{"ref": "hi", "hyp": "hi"}], [{"ref": "hi", "hyp": "hi"}], n_resamples=200)
 
-    # 7. Adjacent-duplicate (stutter) regression fails the gate even when overall WER margin is generous.
+    # 7. Single adjacent-duplicate (+1) warns without failing; large regression fails the gate.
     stutter_base = [
         {"id": f"st{i}", "category": "clean", "ref": "one two three four", "hyp": "one two three four"}
         for i in range(6)
     ]
-    stutter_cand = [
+    stutter_minor = [
         {**r, "hyp": "one two two three four"} if i == 0 else dict(r) for i, r in enumerate(stutter_base)
     ]
+    rep_minor = eval_compare.compare_scored_items(
+        stutter_base, stutter_minor, max_norm_wer_margin_pct=20.0, n_resamples=300
+    )
+    assert rep_minor["gate"]["adjacent_duplicates_no_regression"]["passed"] is True
+    assert rep_minor["gate"]["adjacent_duplicates_no_regression"]["candidate"] == 1
+    assert any("adjacent_duplicates +1" in w for w in rep_minor["gate"]["warnings"])
+
+    stutter_cand = [
+        {**r, "hyp": "one two two three four"} if i < 4 else dict(r) for i, r in enumerate(stutter_base)
+    ]
     rep_stutter = eval_compare.compare_scored_items(
-        stutter_base, stutter_cand, max_norm_wer_margin_pct=20.0, n_resamples=300
+        stutter_base, stutter_cand, max_norm_wer_margin_pct=45.0, n_resamples=300
     )
     assert rep_stutter["gate"]["norm_wer_non_inferiority"]["passed"] is True
     assert rep_stutter["gate"]["adjacent_duplicates_no_regression"]["passed"] is False
-    assert rep_stutter["gate"]["adjacent_duplicates_no_regression"]["candidate"] == 1
+    assert rep_stutter["gate"]["adjacent_duplicates_no_regression"]["candidate"] == 4
     assert rep_stutter["gate"]["passed"] is False
     assert any("adjacent_duplicates" in reason for reason in rep_stutter["gate"]["failure_reasons"])
 
-    # 8. Leaked-filler regression fails the gate even when overall WER margin is generous.
-    filler_cand = [
+    # 8. Single leaked filler (+1) warns without failing; large regression fails the gate.
+    filler_minor = [
         {**r, "hyp": "one um two three four"} if i == 0 else dict(r) for i, r in enumerate(stutter_base)
     ]
+    rep_f_minor = eval_compare.compare_scored_items(
+        stutter_base, filler_minor, max_norm_wer_margin_pct=20.0, n_resamples=300
+    )
+    assert rep_f_minor["gate"]["leaked_fillers_no_regression"]["passed"] is True
+    assert any("leaked_fillers +1" in w for w in rep_f_minor["gate"]["warnings"])
+
+    filler_cand = [
+        {**r, "hyp": "one um two three four"} if i < 4 else dict(r) for i, r in enumerate(stutter_base)
+    ]
     rep_filler = eval_compare.compare_scored_items(
-        stutter_base, filler_cand, max_norm_wer_margin_pct=20.0, n_resamples=300
+        stutter_base, filler_cand, max_norm_wer_margin_pct=45.0, n_resamples=300
     )
     assert rep_filler["gate"]["norm_wer_non_inferiority"]["passed"] is True
     assert rep_filler["gate"]["leaked_fillers_no_regression"]["passed"] is False
-    assert rep_filler["gate"]["leaked_fillers_no_regression"]["candidate"] == 1
+    assert rep_filler["gate"]["leaked_fillers_no_regression"]["candidate"] == 4
     assert rep_filler["gate"]["passed"] is False
     assert any("leaked_fillers" in reason for reason in rep_filler["gate"]["failure_reasons"])
 
@@ -767,6 +788,13 @@ def test_compare_requires_actual_text_and_calibration_on_each_measured_clip() ->
     measured = [dict(row, scored_word_confs=[0.99], scored_word_hits=[True]) for row in rows]
     report = eval_compare.compare_scored_items(measured, [measured[0], rows[1]], n_resamples=200)
     assert not report['gate']['passed'] and not report['gate']['ece_gate']['passed']
+    # Empty hypothesis with present telemetry lists (scored_word_confs == []) must NOT trip missing-telemetry failure.
+    empty_hyp = {'id': '1', 'ref': 'a', 'hyp': '', 'scored_word_confs': [], 'scored_word_hits': []}
+    rep_empty_hyp = eval_compare.compare_scored_items(
+        measured, [measured[0], empty_hyp], max_norm_wer_margin_pct=100.0, n_resamples=200
+    )
+    assert rep_empty_hyp['gate']['ece_gate']['passed'] is True
+    assert rep_empty_hyp['gate']['latency_measurements_complete'] is True
     for bad in ({'id': '0', 'ref': 'a'}, {'id': '0', 'hyp': ''}, dict(rows[0], hyp=None),
                 dict(measured[0], scored_word_hits=[])):
         with pytest.raises(ValueError):

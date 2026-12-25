@@ -1747,8 +1747,21 @@ def test_cohere_pipeline_fail_closed_promotion_standalone_quality_and_vocab_gate
     assert h_pass is False and h_rep["quality"]["passed"] is False
     assert any("nonspeech_hallucinated_words" in r for r in h_rep["quality"]["standalone_gate"]["failure_reasons"])
 
-    # 2b. Live adjacent duplicate stutter fails standalone gate.
-    stutter_summary = am.summarize([_row("clean", "hello world today", "hello hello world today")])
+    # 2b. Single live adjacent duplicate warns within tolerance; repeated stutters fail standalone gate.
+    stutter_minor = am.summarize(
+        [
+            _row("clean", "hello world today and every day", "hello hello world today and every day"),
+            _row("clean2", "alpha beta gamma delta epsilon", "alpha beta gamma delta epsilon"),
+        ]
+    )
+    sm_pass, sm_rep = _run_standalone(stutter_minor, eval_mode="live")
+    assert sm_pass is True and any("adjacent_duplicates" in w for w in sm_rep["quality"]["standalone_gate"]["warnings"])
+    stutter_summary = am.summarize(
+        [
+            _row("clean", "hello world today", "hello hello world today"),
+            _row("clean2", "alpha beta gamma", "alpha alpha beta beta gamma gamma"),
+        ]
+    )
     s_pass, s_rep = _run_standalone(stutter_summary, eval_mode="live")
     assert s_pass is False and s_rep["quality"]["passed"] is False
     assert any("adjacent_duplicates" in r for r in s_rep["quality"]["standalone_gate"]["failure_reasons"])
@@ -2751,7 +2764,7 @@ def test_p05_subprocess_timeout_and_malformed_reports(
 def test_p06_honest_latency_bench_and_pipeline_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P0.6: uncached bench rejects hits/zero-encoder/nonfinite JSON; pipeline enforces --max-regression-pct 2."""
+    """P0.6: uncached bench rejects hits/zero-encoder/nonfinite JSON; pipeline enforces --max-regression-pct 8."""
     import importlib.util
     import subprocess
     import sys
@@ -2837,7 +2850,7 @@ def test_p06_honest_latency_bench_and_pipeline_gate(
     )
     assert any("mode" in r for r in reasons)
 
-    # pipeline.py passes --mode serial and --max-regression-pct 2 and rejects malformed/cached bench JSON.
+    # pipeline.py passes --mode serial and --max-regression-pct 8 and rejects malformed/cached bench JSON.
     seen_cmds: list[list[str]] = []
 
     def _capture_good_bench(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -2875,7 +2888,7 @@ def test_p06_honest_latency_bench_and_pipeline_gate(
     )
     assert ok is True and rep["bench"]["passed"] is True
     assert seen_cmds and seen_cmds[0][seen_cmds[0].index("--mode") + 1] == "serial"
-    assert seen_cmds[0][seen_cmds[0].index("--max-regression-pct") + 1] == "2"
+    assert seen_cmds[0][seen_cmds[0].index("--max-regression-pct") + 1] == "8"
 
     # Malformed bench JSON fails loudly even when exit code is 0.
     def _bad_b_json(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:

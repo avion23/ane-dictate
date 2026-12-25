@@ -1120,7 +1120,8 @@ def test_eval_quality_compare_runs_the_paired_bootstrap(
     worse = comparison[cfgs[0]]["norm"]
     assert worse["baseline_wer_pct"] == 0.0 and worse["delta_wer_pct"] == worse["candidate_wer_pct"] > 0.0
     assert worse["ci95_low_pct"] > 0.0 and worse["prob_improved"] == 0.0
-    assert worse["sign_test_p_value"] == am.sign_test_p_value(0, speech_clips)
+    assert worse["independent_clusters"] < speech_clips
+    assert worse["sign_test_p_value"] == am.sign_test_p_value(0, worse["independent_clusters"])
     table = eq.format_compare_table(comparison, "perfect.json")
     assert table.splitlines()[1].startswith("=== Paired bootstrap vs perfect.json") and len(table.splitlines()) == 4 + 3
 

@@ -240,12 +240,22 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sw
     rng = np.random.default_rng(20261203)
     items: list[dict] = []
 
-    def add(cat: str, name: str, audio: np.ndarray, ref: str, *, language: str | None = None) -> None:
+    def add(
+        cat: str,
+        name: str,
+        audio: np.ndarray,
+        ref: str,
+        *,
+        language: str | None = None,
+        cluster_id: str | None = None,
+    ) -> None:
         wav_path = tmp_dir / f"{cat}__{name}.wav"
         write_wav_f32(wav_path, audio)
         entry = {"category": cat, "name": name, "wav": str(wav_path), "ref": ref}
         if language:
             entry["language"] = language
+        if cluster_id:
+            entry["cluster_id"] = cluster_id
         items.append(entry)
 
     # 1. Clean real human speech (LibriSpeech subset if available)
@@ -258,7 +268,7 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sw
         padded = np.concatenate([room, x, room])
         raw_lang = entry.get("language") or entry.get("lang")
         entry_lang = str(raw_lang).strip() if raw_lang else None
-        add("clean_human", entry["id"], padded, entry["ref"], language=entry_lang)
+        add("clean_human", entry["id"], padded, entry["ref"], language=entry_lang, cluster_id=entry["id"])
         base_langs[entry["id"]] = entry_lang
         human_clips.append((entry["id"], x, entry["ref"]))
 
@@ -268,7 +278,7 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sw
         raw = synthesize_say(text, tmp_dir / f"_raw_{idx}.wav", voice)
         x = trim_edges(raw)
         room = 0.002 * pink_noise(rng, int(0.35 * RATE))
-        add("clean_dictation", f"dict_{idx}", np.concatenate([room, x, room]), text)
+        add("clean_dictation", f"dict_{idx}", np.concatenate([room, x, room]), text, cluster_id=f"dict_{idx}")
         dict_clips.append((f"dict_{idx}", x, text))
 
     # 3. Clause pauses with breaths & lip clicks (550 ms & 800 ms pauses)
@@ -295,13 +305,20 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sw
     for name, x, ref in base_pool:
         pad = np.zeros(int(0.35 * RATE), np.float32)
         noisy = apply_snr_noise_dc(rng, np.concatenate([pad, x, pad]), snr_db=12.0, dc=0.015)
-        add("noisy_snr12_dc", name, noisy, ref, language=base_langs.get(name))
+        add("noisy_snr12_dc", name, noisy, ref, language=base_langs.get(name), cluster_id=name)
 
     # 5. Reverb RT60 = 0.45 s
     for name, x, ref in base_pool:
         rev = apply_reverb(rng, x, rt60=0.45)
         room = 0.002 * pink_noise(rng, int(0.35 * RATE))
-        add("reverb_rt60_450ms", name, np.concatenate([room, rev, room]), ref, language=base_langs.get(name))
+        add(
+            "reverb_rt60_450ms",
+            name,
+            np.concatenate([room, rev, room]),
+            ref,
+            language=base_langs.get(name),
+            cluster_id=name,
+        )
 
     # 6. Quiet dropoff (-16 dBFS first half -> -34 dBFS second half) + 500 ms tail
     for idx, (voice, text) in enumerate(DICTATION_CLAUSES[:3]):
@@ -334,7 +351,7 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sw
     #    everything else, so the seven categories above are the same audio with and without the sweep.
     if snr_sweep:
         for cat, name, mixed, ref in build_snr_sweep_clips(np.random.default_rng(20261208), base_pool):
-            add(cat, name, mixed, ref, language=base_langs.get(name))
+            add(cat, name, mixed, ref, language=base_langs.get(name), cluster_id=name)
 
     return items
 

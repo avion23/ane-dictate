@@ -41,7 +41,8 @@ e5rt::E5CacheCounts count_e5_cache_entries(const std::string &os_ver);
 size_t count_compiled_e5_bundles(const std::string &os_ver);
 #endif
 void sanitize_and_restore_e5_cache(bool reset_if_incomplete, const std::string &os_ver,
-                                   const std::filesystem::path &vault_root, size_t min_coherent_entries = 1);
+                                   const std::filesystem::path &vault_root, size_t min_coherent_entries = 1,
+                                   bool allow_vault_restore = true);
 void snapshot_e5_cache_to_vault(const std::string &os_ver, const std::filesystem::path &vault_root);
 void persist_stamped_e5_vault_snapshot(const std::string &os_ver, const std::filesystem::path &vault_root,
                                        const std::filesystem::path &stamp_file, const std::string &stamp_fp);
