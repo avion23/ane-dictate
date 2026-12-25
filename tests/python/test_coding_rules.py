@@ -502,6 +502,22 @@ def _find_forbidden_regex(source: str, relpath: str) -> list[str]:
     return violations
 
 
+def _find_python_regex_imports(source: str, relpath: str) -> list[str]:
+    tree = ast.parse(source, filename=relpath)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root in ("re", "regex"):
+                    violations.append(f"{relpath}:{node.lineno}: forbidden regex import '{alias.name}'")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root = node.module.split(".", 1)[0]
+            if root in ("re", "regex"):
+                violations.append(f"{relpath}:{node.lineno}: forbidden regex import 'from {node.module}'")
+    return violations
+
+
 def _find_sleep_calls(
     source: str,
     relpath: str,
@@ -1732,6 +1748,10 @@ def test_coding_rules_detectors() -> None:
     assert _find_forbidden_regex("void f() { std::regex r(\"a\"); }\n", "src/daemon/bad.cpp")
     assert _find_forbidden_regex("void f() { regcomp(&r, \"a\", 0); }\n", "src/cli/bad.cpp")
     assert _find_forbidden_regex("id r = [NSRegularExpression class];\n", "src/platform/bad.mm")
+    assert _find_python_regex_imports("import re\n", "python/ane_weights/bad.py")
+    assert _find_python_regex_imports("from re import compile\n", "python/ane_weights/bad.py")
+    assert _find_python_regex_imports("import regex as r\n", "python/ane_weights/bad.py")
+    assert not _find_python_regex_imports("import resource\nfrom pathlib import Path\n", "python/ane_weights/ok.py")
     clean_sync = (
         'const char *msg = "never use std::mutex or @synchronized";\n'
         'const char *raw = R"raw(pthread_mutex_lock(&m); sem_wait(&s);)raw";\n'
@@ -2252,6 +2272,9 @@ def test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests() -> None:
                 violations.extend(_find_forbidden_yields(raw, rel))
             if root is SRC_ROOT:
                 violations.extend(_find_forbidden_regex(raw, rel))
+    for path in sorted((PYTHON_ROOT / "ane_weights").rglob("*.py")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        violations.extend(_find_python_regex_imports(_CACHE.raw(path), rel))
     assert not violations, "Lock-free / zero-spin / zero-regex rule violated:\n" + "\n".join(violations)
 
 

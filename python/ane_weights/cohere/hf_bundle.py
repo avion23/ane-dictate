@@ -6,7 +6,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -25,13 +24,39 @@ from ane_weights.safetensors_io import (
 COHERE_ANE_HF_REPO = "avion23/cohere-transcribe-2.0-ane"
 BUNDLE_MANIFEST_SCHEMA_VERSION = 1
 
-_STAGED_ENCODER_RE = re.compile(r"^encoder_s(\d+)_t(\d+)\.mlmodelc$")
-_SINGLE_ENCODER_RE = re.compile(r"^encoder_t(\d+)\.mlmodelc$")
-_MULTIFUNC_STAGED_RE = re.compile(r"^encoder_s(\d+)\.mlmodelc$")
-_MULTIFUNC_SINGLE_RE = re.compile(r"^encoder\.mlmodelc$")
-_MIL_FUNC_BUCKET_RE = re.compile(r"^\s*func\s+t(\d+)\b", re.MULTILINE)
-_META_FUNC_BUCKET_RE = re.compile(r"^t(\d+)$")
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+def _parse_uint(s: str) -> int | None:
+    return int(s) if (s and s.isascii() and s.isdigit()) else None
+
+
+def _parse_staged_encoder_name(name: str) -> tuple[int, int] | None:
+    if not (name.startswith("encoder_s") and name.endswith(".mlmodelc")):
+        return None
+    body = name[len("encoder_s") : -len(".mlmodelc")]
+    s_str, sep, t_str = body.partition("_t")
+    if not sep:
+        return None
+    s_idx, cap = _parse_uint(s_str), _parse_uint(t_str)
+    return (s_idx, cap) if (s_idx is not None and cap is not None) else None
+
+
+def _parse_single_encoder_name(name: str) -> int | None:
+    if not (name.startswith("encoder_t") and name.endswith(".mlmodelc")):
+        return None
+    return _parse_uint(name[len("encoder_t") : -len(".mlmodelc")])
+
+
+def _parse_multifunc_staged_name(name: str) -> int | None:
+    if not (name.startswith("encoder_s") and name.endswith(".mlmodelc")):
+        return None
+    return _parse_uint(name[len("encoder_s") : -len(".mlmodelc")])
+
+
+def _parse_bucket_fn_name(name: str) -> int | None:
+    return _parse_uint(name[1:]) if name.startswith("t") else None
+
+
+def _is_sha256_hex(digest: str) -> bool:
+    return len(digest) == 64 and all(("0" <= ch <= "9") or ("a" <= ch <= "f") for ch in digest)
 _IGNORED_BUNDLE_FILES = frozenset({"bundle_manifest.json", ".DS_Store"})
 
 
@@ -55,7 +80,7 @@ def is_safe_manifest_rel_path(rel_path: str) -> bool:
 
 def is_valid_sha256_hex(digest: str) -> bool:
     """Returns True iff `digest` is 64 lowercase hexadecimal characters."""
-    return bool(_SHA256_HEX_RE.match(digest))
+    return _is_sha256_hex(digest)
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -124,7 +149,13 @@ def _multifunc_buckets(mlmodelc_dir: Path) -> set[int]:
     """Extracts exposed `t<N>` bucket capacities from a MultiFunction `.mlmodelc` directory."""
     mil_path = mlmodelc_dir / "model.mil"
     if mil_path.is_file():
-        buckets = {int(m) for m in _MIL_FUNC_BUCKET_RE.findall(mil_path.read_text(encoding="utf-8"))}
+        buckets: set[int] = set()
+        for line in mil_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.lstrip()
+            if stripped.startswith("func t"):
+                tok = stripped[5:].split("(", 1)[0].split("<", 1)[0].split(None, 1)[0]
+                if (cap := _parse_bucket_fn_name(tok)) is not None:
+                    buckets.add(cap)
         if buckets:
             return buckets
     meta_path = mlmodelc_dir / "metadata.json"
@@ -137,9 +168,9 @@ def _multifunc_buckets(mlmodelc_dir: Path) -> set[int]:
                 continue
             for fn in entry.get("functions", []):
                 if isinstance(fn, Mapping):
-                    m = _META_FUNC_BUCKET_RE.match(str(fn.get("name", "")))
-                    if m:
-                        buckets.add(int(m.group(1)))
+                    cap = _parse_bucket_fn_name(str(fn.get("name", "")))
+                    if cap is not None:
+                        buckets.add(cap)
         if buckets:
             return buckets
     raise ValueError(f"MultiFunction encoder bundle {mlmodelc_dir.name} exposes no t<N> functions")
@@ -157,31 +188,28 @@ def _detect_encoder_topology(bundle_dir: Path) -> tuple[str, int, list[int]]:
             continue
         if child.is_symlink():
             raise ValueError(f"symlinked directory not permitted in release bundle: {child.name}")
-        m_staged = _STAGED_ENCODER_RE.match(child.name)
-        if m_staged:
-            stage_idx = int(m_staged.group(1))
-            bucket = int(m_staged.group(2))
+        staged_parsed = _parse_staged_encoder_name(child.name)
+        if staged_parsed is not None:
+            stage_idx, bucket = staged_parsed
             if not _has_compiled_payload(child):
                 raise ValueError(f"incomplete staged encoder bundle (missing model.mil/coremldata.bin): {child.name}")
             staged_by_bucket.setdefault(bucket, set()).add(stage_idx)
             continue
-        m_mf_staged = _MULTIFUNC_STAGED_RE.match(child.name)
-        if m_mf_staged:
-            stage_idx = int(m_mf_staged.group(1))
+        mf_stage_idx = _parse_multifunc_staged_name(child.name)
+        if mf_stage_idx is not None:
             if not _has_compiled_payload(child):
                 raise ValueError(
                     f"incomplete MultiFunction staged encoder bundle (missing model.mil/coremldata.bin): {child.name}"
                 )
-            multifunc_staged[stage_idx] = _multifunc_buckets(child)
+            multifunc_staged[mf_stage_idx] = _multifunc_buckets(child)
             continue
-        m_single = _SINGLE_ENCODER_RE.match(child.name)
-        if m_single:
-            bucket = int(m_single.group(1))
+        single_bucket = _parse_single_encoder_name(child.name)
+        if single_bucket is not None:
             if not _has_compiled_payload(child):
                 raise ValueError(f"incomplete encoder bundle (missing model.mil/coremldata.bin): {child.name}")
-            single_buckets.add(bucket)
+            single_buckets.add(single_bucket)
             continue
-        if _MULTIFUNC_SINGLE_RE.match(child.name):
+        if child.name == "encoder.mlmodelc":
             if not _has_compiled_payload(child):
                 raise ValueError(
                     f"incomplete MultiFunction encoder bundle (missing model.mil/coremldata.bin): {child.name}"

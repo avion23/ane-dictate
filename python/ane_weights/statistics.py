@@ -5,7 +5,7 @@ treating N words as independent Bernoulli trials underestimates variance by the 
 (typically 2x-5x). Every test in this module operates at the utterance cluster level:
 
   1. Utterance-clustered ratio-of-sums bootstrap with Percentile and Efron BCa confidence intervals + jackknife
-     utterance influence scores (for WER, Norm WER, CER, TechRecall, PunctF1, Aligned PunctF1, Question '?' F1).
+     utterance influence scores (for WER, Norm WER, CER, TechRecall, Aligned PunctF1, Question '?' F1).
   2. Exact meet-in-the-middle sign-flip permutation test up to 2^24 = 16,777,216 states (and deterministic
      Phipson-Smyth Monte Carlo randomization above 24 non-tied utterances).
   3. NIST MAPSSWE / Wilcoxon signed-rank, exact binomial sign test, and exact + Lancaster mid-p McNemar test.

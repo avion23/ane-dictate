@@ -47,8 +47,6 @@ from ane_weights.asr_text_norm import (  # noqa: F401
     normalize_asr_words,
     normalize_open_asr_words,
     normalize_words,
-    punct_f1_counts,
-    punct_marks,
     resolve_item_language,
     spoken_currency_scale,
     tech_recall_counts,
@@ -255,10 +253,9 @@ def score_row(
     char_errors = char_distance(ref_chars, " ".join(hyp_w))
     norm_char_errors = char_distance(norm_ref_chars, " ".join(norm_hyp_w))
     tech_hit, tech_ref = tech_recall_counts(ref_text, hyp_text)
-    punct_tp, punct_ref, punct_hyp = punct_f1_counts(ref_text, hyp_text)
-    aligned_punct = aligned_punct_counts(ref_text, hyp_text, lang=lang)
-    ap_tp, ap_ref, ap_hyp = aligned_punct["all"]
-    q_tp, q_ref, q_hyp = aligned_punct["?"]
+    align_punct_counts = aligned_punct_counts(ref_text, hyp_text, lang=lang)
+    ap_tp, ap_ref, ap_hyp = align_punct_counts["all"]
+    q_tp, q_ref, q_hyp = align_punct_counts["?"]
     bins = None
     scored_confs: list[float] | None = None
     scored_hits: list[bool] | None = None
@@ -298,10 +295,6 @@ def score_row(
         "tech_ref": tech_ref,
         "tech_hit": tech_hit,
         "tech_recall_pct": _ratio_pct(tech_hit, tech_ref),
-        "punct_ref": punct_ref,
-        "punct_hyp": punct_hyp,
-        "punct_tp": punct_tp,
-        "punct_f1_pct": _ratio_pct(2 * punct_tp, punct_ref + punct_hyp),
         "aligned_punct_ref": ap_ref,
         "aligned_punct_hyp": ap_hyp,
         "aligned_punct_tp": ap_tp,
@@ -312,7 +305,7 @@ def score_row(
         "question_f1_pct": _ratio_pct(2 * q_tp, q_ref + q_hyp),
         "punct_by_mark": {
             m: {"tp": tp_m, "ref": r_m, "hyp": h_m, "f1_pct": _ratio_pct(2 * tp_m, r_m + h_m)}
-            for m, (tp_m, r_m, h_m) in aligned_punct.items()
+            for m, (tp_m, r_m, h_m) in align_punct_counts.items()
             if m != "all"
         },
         "calibration_bins": bins,
@@ -378,9 +371,6 @@ _COUNT_KEYS: tuple[str, ...] = (
     "norm_char_errors",
     "tech_ref",
     "tech_hit",
-    "punct_ref",
-    "punct_hyp",
-    "punct_tp",
     "aligned_punct_ref",
     "aligned_punct_hyp",
     "aligned_punct_tp",
@@ -452,7 +442,6 @@ def _rates(counts: dict[str, Any], rows: Sequence[dict[str, Any]]) -> dict[str, 
         "cer_pct": _ratio_pct(counts["char_errors"], counts["ref_chars"]),
         "norm_cer_pct": _ratio_pct(counts["norm_char_errors"], counts["norm_ref_chars"]),
         "tech_recall_pct": _ratio_pct(counts["tech_hit"], counts["tech_ref"]),
-        "punct_f1_pct": _ratio_pct(2 * counts["punct_tp"], counts["punct_ref"] + counts["punct_hyp"]),
         "aligned_punct_f1_pct": _ratio_pct(
             2 * counts["aligned_punct_tp"], counts["aligned_punct_ref"] + counts["aligned_punct_hyp"]
         ),
@@ -562,7 +551,7 @@ def format_wer_table(cfg: str, summary: dict[str, Any]) -> str:
         f"Norm WER: {format_pct(summary['normalized_speech_wer_pct'])} | "
         f"CER: {format_pct(summary['overall_speech_cer_pct'])} | "
         f"TechRec: {format_pct(summary['tech_recall_pct'])} | "
-        f"PunctF1: {_format_number(summary['punct_f1_pct'], 1)} | "
+        f"AlignedPunctF1: {_format_number(summary['aligned_punct_f1_pct'], 1)} | "
         f"Lag ms: {_format_number(summary['mean_commit_lag_ms'], 0)} "
         f"(p90 {_format_number(summary['p90_commit_lag_ms'], 0)}) | "
         f"ECE: {_format_number(summary['ece'], 3)} | "
@@ -575,7 +564,7 @@ def format_wer_table(cfg: str, summary: dict[str, Any]) -> str:
         f"1-word quantum: {format_pct(summary['one_word_quantum_pct'])}"
         + (f" | Pad waste: {format_pct(summary['padding_waste_pct'])}" if "padding_waste_pct" in summary else "")
         + " ===",
-        "| Category | RefW | WER % | Norm WER % | CER % | TechRec % | PunctF1 | Lag ms | ECE | Enc Duty % |",
+        "| Category | RefW | WER % | Norm WER % | CER % | TechRec % | AlnPF1 | Lag ms | ECE | Enc Duty % |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for cat, v in summary["categories"].items():
@@ -583,7 +572,7 @@ def format_wer_table(cfg: str, summary: dict[str, Any]) -> str:
         nwer_s = format_pct(v["norm_wer_pct"], f"({v['norm_hyp_words']} words)")
         lines.append(
             f"| `{cat}` | {v['ref_words']} | {wer_s} | {nwer_s} | {format_pct(v['cer_pct'])} | "
-            f"{format_pct(v['tech_recall_pct'])} | {_format_number(v['punct_f1_pct'], 1)} | "
+            f"{format_pct(v['tech_recall_pct'])} | {_format_number(v['aligned_punct_f1_pct'], 1)} | "
             f"{_format_number(v['mean_commit_lag_ms'], 0)} | {_format_number(v['ece'], 3)} | {v['duty_pct']:.2f}% |"
         )
     return "\n".join(lines)
@@ -623,8 +612,6 @@ __all__ = [
     "paired_wer_bootstrap",
     "parse_config",
     "plan_runs",
-    "punct_f1_counts",
-    "punct_marks",
     "resolve_item_language",
     "score_row",
     "score_rows",

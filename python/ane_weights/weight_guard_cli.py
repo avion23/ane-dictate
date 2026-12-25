@@ -20,9 +20,9 @@ from typing import Any
 import numpy as np
 
 from ane_weights.mil_audit import (
-    MIL_BLOB_RE,
-    MIL_FORBIDDEN_ANE_BINARY_POINT_RE,
+    _extract_mil_blob_entries,
     decode_milblob_tensor,
+    has_forbidden_ane_binary_point,
     index_milblob_v2,
     parse_mil_functions,
     verify_milblob_binding,
@@ -896,7 +896,7 @@ def _audit_coreml_stage(
         return blocking, advisory, checked_blobs
     try:
         mil_head_text = mil_path.read_text(encoding="utf-8")
-        if "ANEBinaryPoint" in mil_head_text and MIL_FORBIDDEN_ANE_BINARY_POINT_RE.search(mil_head_text) is not None:
+        if has_forbidden_ane_binary_point(mil_head_text):
             blocking.append(
                 {
                     "code": "forbidden_ane_binary_point",
@@ -916,7 +916,7 @@ def _audit_coreml_stage(
                     combined = f"{args}, {attrs}"
                     if "BLOBFILE" not in combined:
                         continue
-                    matches = list(MIL_BLOB_RE.finditer(combined))
+                    matches = _extract_mil_blob_entries(combined)
                     if not matches:
                         blocking.append(
                             {
@@ -927,12 +927,7 @@ def _audit_coreml_stage(
                         )
                         continue
                     decoded_by_key: dict[str, tuple[np.ndarray, int]] = {}
-                    for bm in matches:
-                        b_key = bm.group("key")
-                        mil_dt = bm.group("dtype")
-                        raw_shape = bm.group("shape").strip()
-                        shape = tuple(int(x.strip()) for x in raw_shape.split(",") if x.strip())
-                        off = int(bm.group("offset"))
+                    for b_key, mil_dt, shape, off in matches:
                         rec_dt, _pbytes, _dstart, _pad = verify_milblob_binding(
                             records, mil_dt, shape, off, f"{stage_dir.name}:{op_name}.{b_key}"
                         )

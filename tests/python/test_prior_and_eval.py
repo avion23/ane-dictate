@@ -198,20 +198,34 @@ def test_technical_tokens_and_recall() -> None:
     assert summary["categories"]["plain"]["tech_recall_pct"] is None
 
 
-def test_punct_marks_and_f1() -> None:
-    assert am.punct_marks("Well, Mr. Smith paid $3.50, 1,987 times. Really? Yes.") == {",": 2, ".": 2, "?": 1}
-    assert am.punct_marks("At 8:45 a.m. we left") == {} and am.punct_marks('He said "go." (Now.)') == {".": 2}
-    assert am.punct_f1_counts("One, two. Three?", "One, two. Three?") == (3, 3, 3)
-    assert am.punct_f1_counts("One, two. Three?", "One two three") == (0, 3, 0)
-    assert am.punct_f1_counts("One, two, three.", "One. Two. Three.") == (1, 3, 3)  # commas turned into periods
-
+def test_aligned_punct_f1() -> None:
     same = _row("speech", "One, two. Three?", "one, two. three?")
     none = _row("speech", "One, two. Three?", "one two three")
     extra = _row("speech", "one two", "One. Two.")
     bare = _row("speech", "one two", "one two")
-    assert [r["punct_f1_pct"] for r in (same, none, extra, bare)] == [100.0, 0.0, 0.0, None]
+    assert [r["aligned_punct_f1_pct"] for r in (same, none, extra, bare)] == [100.0, 0.0, 0.0, None]
     # Micro-averaged: 3 matched of 6 reference and 5 hypothesis marks.
-    assert am.summarize([same, none, extra, bare])["punct_f1_pct"] == round(100 * 2 * 3 / 11, 2)
+    assert am.summarize([same, none, extra, bare])["aligned_punct_f1_pct"] == round(100 * 2 * 3 / 11, 2)
+    # Misplaced marks and mark substitutions must fail aligned scoring.
+    assert am.aligned_punct_counts("One, two, three.", "One. Two. Three.")["all"] == (1, 3, 3)
+    assert am.aligned_punct_counts("One, two three.", "One two, three.")["all"] == (1, 2, 2)
+    assert am.words_with_terminal_punct("Well, Mr. Smith paid $3.50, 1,987 times. Really? Yes!") == [
+        ("well", ","),
+        ("mister", ""),
+        ("smith", ""),
+        ("paid", ""),
+        ("three", ""),
+        ("dollars", ""),
+        ("fifty", ""),
+        ("cents", ","),
+        ("nineteen", ""),
+        ("eighty", ""),
+        ("seven", ""),
+        ("times", "."),
+        ("really", "?"),
+        ("yes", "!"),
+    ]
+    assert all(m == "" for _, m in am.words_with_terminal_punct("At 8:45 a.m. we left"))
 
 
 def test_hyp_word_hits_agree_with_edit_ops() -> None:
@@ -289,7 +303,7 @@ def test_streaming_metadata_gives_lag_ece_and_rtfx() -> None:
     json.dumps(summary, allow_nan=False)
 
     table = am.format_wer_table("cfg", summary)
-    assert "| WER % | Norm WER % | CER % | TechRec % | PunctF1 | Lag ms | ECE | Enc Duty % |" in table
+    assert "| WER % | Norm WER % | CER % | TechRec % | AlnPF1 | Lag ms | ECE | Enc Duty % |" in table
     assert "Lag ms: 486 (p90 1000)" in table and "RTFx: 30.0" in table and "ECE: 0.200" in table
     assert "| `nonspeech_disturbances` | 0 | (1 words) | (1 words) | n/a | n/a | n/a | 800 | 0.350 | 1.00% |" in table
 

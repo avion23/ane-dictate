@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
 import subprocess
 import tempfile
 from collections import Counter
@@ -37,7 +36,17 @@ from ane_weights.vocab_learn import atomic_write_vocab_json, heuristic_extract_v
 TARGET_LANGUAGES: tuple[str, ...] = ("en", "de", "fr", "es", "it", "nl")
 SILENCE_DURATION_S: float = 2.0
 
-_LOCALE_RE = re.compile(r"^[a-z]{2,3}(?:[_-][A-Za-z0-9]+)*$")
+def _is_valid_locale(locale: str) -> bool:
+    """Matches ``^[a-z]{2,3}(?:[_-][A-Za-z0-9]+)*$`` in linear time."""
+    parts = locale.replace("-", "_").split("_")
+    if not parts:
+        return False
+    lead = parts[0]
+    if not (2 <= len(lead) <= 3 and lead.isascii() and lead.isalpha() and lead.islower()):
+        return False
+    return all(bool(p) and p.isascii() and p.isalnum() for p in parts[1:])
+
+
 _EDGE_PUNCT: str = ".,;:!?\"'()[]{}"
 
 _NOVELTY_SAY_VOICES: frozenset[str] = frozenset(
@@ -187,7 +196,7 @@ def parse_say_voice_table(output: str) -> list[SayVoice]:
         if len(parts) != 2:
             continue
         name, locale = parts[0].strip(), parts[1].strip()
-        if not name or not _LOCALE_RE.match(locale):
+        if not name or not _is_valid_locale(locale):
             continue
         lang = locale.split("_", 1)[0].split("-", 1)[0].lower()
         key = (name, locale)

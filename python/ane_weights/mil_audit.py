@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import mmap
-import re
 import struct
 from collections.abc import Mapping
 from pathlib import Path
@@ -13,26 +12,368 @@ from typing import Any
 import numpy as np
 from safetensors import safe_open
 
-MIL_STMT_RE = re.compile(
-    r"^\s*(?:tensor<[^>]+>|\w+)\s+(?P<var>\w+)\s*=\s*(?P<op>\w+)\((?P<args>.*)\)\[(?P<attrs>.*)\];\s*$"
-)
-MIL_NAME_RE = re.compile(r'name\s*=\s*(?:tensor<string,\s*\[\]>|string)\("([^"]+)"\)')
-MIL_BLOB_RE = re.compile(
-    r"(?P<key>\w+)\s*=\s*tensor<(?P<dtype>\w+),\s*\[(?P<shape>[^\]]*)\]>"
-    r'\(BLOBFILE\(\s*path\s*=\s*(?:tensor<string,\s*\[\]>|string)\("@model_path/weights/weight\.bin"\),\s*'
-    r"offset\s*=\s*(?:tensor<uint64,\s*\[\]>|uint64)\((?P<offset>\d+)\)\)\)"
-)
-MIL_SCALAR_RE = re.compile(r"\bval\s*=\s*(?:tensor<(?P<tdtype>\w+),\s*\[\]>|(?P<sdtype>\w+))\((?P<val>[^)]+)\)")
-MIL_TENSOR_LITERAL_RE = re.compile(
-    r"\btensor<(?P<dtype>fp16|fp32|fp64),\s*\[(?P<shape>[^\]]*)\]>\((?!\s*BLOBFILE\b)(?P<vals>[^)]+)\)"
-)
-MIL_FLOAT_CALL_RE = re.compile(r"\b(?P<dtype>fp16|fp32|fp64)\((?P<val>[^)]+)\)")
-MIL_NONFINITE_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_])[+-]?(?:nan|inf|infinity)(?![A-Za-z0-9_])",
-    re.IGNORECASE,
-)
-MIL_FORBIDDEN_ANE_BINARY_POINT_RE = re.compile(r"\bANEBinaryPoint\b")
-MIL_KV_RE = re.compile(r"\b(\w+)\s*=\s*(\w+)\b")
+
+def _is_ident_char(ch: str) -> bool:
+    return (ch.isascii() and ch.isalnum()) or ch == "_"
+
+
+def _is_ident(s: str) -> bool:
+    return bool(s) and all(_is_ident_char(ch) for ch in s)
+
+
+def _has_word_token(text: str, token: str) -> bool:
+    start = 0
+    tlen = len(token)
+    n = len(text)
+    while True:
+        idx = text.find(token, start)
+        if idx < 0:
+            return False
+        left_ok = idx == 0 or not _is_ident_char(text[idx - 1])
+        right_ok = idx + tlen == n or not _is_ident_char(text[idx + tlen])
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
+
+
+def has_forbidden_ane_binary_point(text: str) -> bool:
+    """True when MIL text references the private `ANEBinaryPoint` identifier."""
+    return "ANEBinaryPoint" in text and _has_word_token(text, "ANEBinaryPoint")
+
+
+def _has_nonfinite_token(line: str) -> bool:
+    low = line.lower()
+    if "nan" not in low and "inf" not in low:
+        return False
+    n = len(low)
+    i = 0
+    while i < n:
+        if _is_ident_char(low[i]):
+            j = i + 1
+            while j < n and _is_ident_char(low[j]):
+                j += 1
+            tok = low[i:j]
+            if tok in ("nan", "inf", "infinity"):
+                return True
+            i = j
+        else:
+            i += 1
+    return False
+
+
+def _strip_leading_type(s: str) -> str | None:
+    """Strips a leading MIL type (`tensor<...>` or identifier word) and returns the remaining stripped text."""
+    s = s.lstrip()
+    if s.startswith("tensor<"):
+        close = s.find(">")
+        if close < 0:
+            return None
+        return s[close + 1 :].lstrip()
+    j = 0
+    while j < len(s) and _is_ident_char(s[j]):
+        j += 1
+    if j == 0:
+        return None
+    return s[j:].lstrip()
+
+
+def _parse_mil_stmt_parts(line: str) -> tuple[str, str, str, str] | None:
+    """Parses a single-LHS MIL statement `<type> <var> = <op>(<args>)[<attrs>];`."""
+    stripped = line.strip()
+    if not stripped.endswith("];"):
+        return None
+    eq_idx = stripped.find("=")
+    if eq_idx < 0:
+        return None
+    lhs = stripped[:eq_idx].strip()
+    rhs = stripped[eq_idx + 1 :].lstrip()
+    var = _strip_leading_type(lhs)
+    if var is None or not _is_ident(var):
+        return None
+    paren_idx = rhs.find("(")
+    if paren_idx <= 0:
+        return None
+    op = rhs[:paren_idx].strip()
+    if not _is_ident(op):
+        return None
+    # Locate matching `)[` separating op args from attrs (`name = ...`).
+    depth = 0
+    close_paren = -1
+    in_str = False
+    escape = False
+    for idx in range(paren_idx, len(rhs)):
+        ch = rhs[idx]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                close_paren = idx
+                break
+    if close_paren < 0 or close_paren + 1 >= len(rhs) or rhs[close_paren + 1] != "[":
+        return None
+    args = rhs[paren_idx + 1 : close_paren]
+    attrs = rhs[close_paren + 2 : -2]
+    return (var, op, args, attrs)
+
+
+def _extract_mil_name(attrs: str) -> str | None:
+    idx = 0
+    while True:
+        pos = attrs.find("name", idx)
+        if pos < 0:
+            return None
+        if pos > 0 and _is_ident_char(attrs[pos - 1]):
+            idx = pos + 4
+            continue
+        rest = attrs[pos + 4 :].lstrip()
+        if not rest.startswith("="):
+            idx = pos + 4
+            continue
+        val = rest[1:].lstrip()
+        if val.startswith('string("'):
+            s = val[len('string("') :]
+            end = s.find('")')
+            return s[:end] if end > 0 else None
+        if val.startswith("tensor<string"):
+            comma_end = val.find('>("')
+            if comma_end >= 0 and val[comma_end:].startswith('>("'):
+                s = val[comma_end + 3 :]
+                end = s.find('")')
+                return s[:end] if end > 0 else None
+        idx = pos + 4
+
+
+def _iter_mil_scalar_vals(attrs: str) -> list[tuple[str, str]]:
+    """Extracts `(dtype, raw_val)` from `val = [tensor<dtype, []>|dtype](raw_val)` entries."""
+    out: list[tuple[str, str]] = []
+    idx = 0
+    while True:
+        pos = attrs.find("val", idx)
+        if pos < 0:
+            return out
+        if (pos > 0 and _is_ident_char(attrs[pos - 1])) or (
+            pos + 3 < len(attrs) and _is_ident_char(attrs[pos + 3])
+        ):
+            idx = pos + 3
+            continue
+        rest = attrs[pos + 3 :].lstrip()
+        if not rest.startswith("="):
+            idx = pos + 3
+            continue
+        val = rest[1:].lstrip()
+        dtype = ""
+        after = ""
+        if val.startswith("tensor<"):
+            close_gt = val.find(">(")
+            if close_gt > 0:
+                inner = val[7:close_gt]
+                t_dt, sep, t_shape = inner.partition(",")
+                if sep and t_shape.strip() == "[]":
+                    dtype = t_dt.strip()
+                    after = val[close_gt + 2 :]
+        else:
+            p = val.find("(")
+            if p > 0 and _is_ident(val[:p]):
+                dtype = val[:p]
+                after = val[p + 1 :]
+        if dtype and after:
+            close_p = after.find(")")
+            if close_p > 0:
+                out.append((dtype, after[:close_p]))
+        idx = pos + 3
+
+
+def _iter_mil_float_calls(text: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for dtype in ("fp16", "fp32", "fp64"):
+        start = 0
+        marker = f"{dtype}("
+        mlen = len(marker)
+        while True:
+            pos = text.find(marker, start)
+            if pos < 0:
+                break
+            if pos == 0 or not _is_ident_char(text[pos - 1]):
+                end = text.find(")", pos + mlen)
+                if end > pos + mlen:
+                    out.append((dtype, text[pos + mlen : end]))
+            start = pos + mlen
+    return out
+
+
+def _iter_mil_tensor_literals(text: str) -> list[tuple[str, str, str]]:
+    """Extracts `(dtype, shape_str, vals_str)` for inline `tensor<fp16|fp32|fp64, [shape]>(vals)` literals."""
+    out: list[tuple[str, str, str]] = []
+    start = 0
+    while True:
+        pos = text.find("tensor<", start)
+        if pos < 0:
+            return out
+        if pos > 0 and _is_ident_char(text[pos - 1]):
+            start = pos + 7
+            continue
+        close_gt = text.find(">(", pos + 7)
+        if close_gt < 0:
+            return out
+        header = text[pos + 7 : close_gt]
+        dt_part, sep, sh_part = header.partition(",")
+        dtype = dt_part.strip()
+        sh_s = sh_part.strip()
+        if sep and dtype in ("fp16", "fp32", "fp64") and sh_s.startswith("[") and sh_s.endswith("]"):
+            vals_start = close_gt + 2
+            after = text[vals_start:]
+            if not after.lstrip().startswith("BLOBFILE"):
+                vals_end = text.find(")", vals_start)
+                if vals_end > vals_start:
+                    out.append((dtype, sh_s[1:-1], text[vals_start:vals_end]))
+        start = close_gt + 2
+
+
+def parse_mil_func_header(line: str) -> tuple[str, str] | None:
+    """Parses `func <name>[(<params>)] {` (allowing `<ios18>` generics and tabs) -> `(name, params)`."""
+    s = line.strip()
+    if not (s.startswith("func") and len(s) > 4 and s[4].isspace() and s.endswith("{")):
+        return None
+    rest = s[5:].lstrip()
+    j = 0
+    while j < len(rest) and _is_ident_char(rest[j]):
+        j += 1
+    if j == 0:
+        return None
+    name = rest[:j]
+    open_p = rest.find("(", j)
+    close_p = rest.rfind(")", j, len(rest) - 1)
+    if open_p < 0 or close_p < open_p:
+        return None
+    return (name, rest[open_p + 1 : close_p])
+
+
+def parse_mil_func_return(line: str) -> str | None:
+    """Parses `} -> (<outputs>);` -> `<outputs>`."""
+    s = line.strip()
+    if not (s.startswith("}") and s.endswith(");")):
+        return None
+    rest = s[1:].lstrip()
+    if not rest.startswith("->"):
+        return None
+    rest = rest[2:].lstrip()
+    if not rest.startswith("("):
+        return None
+    return rest[1:-2]
+
+
+def _extract_mil_blob_entries(text: str) -> list[tuple[str, str, tuple[int, ...], int]]:
+    """Extracts `(key, dtype, shape, offset)` for every `BLOBFILE` binding to `@model_path/weights/weight.bin`."""
+    out: list[tuple[str, str, tuple[int, ...], int]] = []
+    marker = "BLOBFILE("
+    path_tag = '"@model_path/weights/weight.bin"'
+    start = 0
+    while True:
+        bf_pos = text.find(marker, start)
+        if bf_pos < 0:
+            return out
+        # Walk backwards to find `key = tensor<dtype, [shape]>(BLOBFILE(`
+        if bf_pos < 2 or text[bf_pos - 1] != "(":
+            start = bf_pos + len(marker)
+            continue
+        t_pos = text.rfind("tensor<", 0, bf_pos)
+        if t_pos < 0:
+            start = bf_pos + len(marker)
+            continue
+        header_end = bf_pos - 2
+        if header_end <= t_pos or text[header_end] != ">":
+            start = bf_pos + len(marker)
+            continue
+        header = text[t_pos + 7 : header_end]
+        dt_part, sep, sh_part = header.partition(",")
+        dtype = dt_part.strip()
+        sh_s = sh_part.strip()
+        if not (sep and _is_ident(dtype) and sh_s.startswith("[") and sh_s.endswith("]")):
+            start = bf_pos + len(marker)
+            continue
+        shape_txt = sh_s[1:-1].strip()
+        try:
+            shape = tuple(int(s.strip()) for s in shape_txt.split(",") if s.strip()) if shape_txt else ()
+        except ValueError:
+            start = bf_pos + len(marker)
+            continue
+        eq_pos = text.rfind("=", 0, t_pos)
+        if eq_pos < 0:
+            start = bf_pos + len(marker)
+            continue
+        k_end = eq_pos
+        while k_end > 0 and text[k_end - 1].isspace():
+            k_end -= 1
+        k_start = k_end
+        while k_start > 0 and _is_ident_char(text[k_start - 1]):
+            k_start -= 1
+        key = text[k_start:k_end]
+        if not key:
+            start = bf_pos + len(marker)
+            continue
+        # Match balanced closing `)` of BLOBFILE(...) followed by `)` closing tensor<...>(...).
+        depth = 1
+        bf_close = -1
+        in_str = False
+        esc = False
+        for idx in range(bf_pos + len(marker), len(text)):
+            ch = text[idx]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    bf_close = idx
+                    break
+        if bf_close < 0 or bf_close + 1 >= len(text) or text[bf_close + 1] != ")":
+            start = bf_pos + len(marker)
+            continue
+        body = text[bf_pos + len(marker) : bf_close]
+        if path_tag not in body:
+            start = bf_pos + len(marker)
+            continue
+        off_idx = body.find("offset")
+        if off_idx < 0:
+            start = bf_pos + len(marker)
+            continue
+        off_rest = body[off_idx + 6 :].lstrip()
+        if not off_rest.startswith("="):
+            start = bf_pos + len(marker)
+            continue
+        off_val = off_rest[1:].lstrip()
+        digits = ""
+        if off_val.startswith("uint64(") and off_val.endswith(")"):
+            digits = off_val[len("uint64(") : -1].strip()
+        elif off_val.startswith("tensor<uint64"):
+            op_p = off_val.find(">(")
+            if op_p > 0 and off_val.endswith(")"):
+                digits = off_val[op_p + 2 : -1].strip()
+        if not (digits and digits.isascii() and digits.isdigit()):
+            start = bf_pos + len(marker)
+            continue
+        out.append((key, dtype, shape, int(digits)))
+        start = bf_close + 2
 
 _MIL_DTYPE_TO_BLOB: dict[str, tuple[int, int]] = {
     "fp16": (1, 16),
@@ -273,10 +614,6 @@ def decode_milblob_tensor(
     return arr.reshape(shape)
 
 
-MIL_FUNC_HEADER_RE = re.compile(r"^\s*func\s+(?P<name>\w+)\b[^\{]*\((?P<params>[^)]*)\)\s*\{\s*$")
-MIL_FUNC_RETURN_RE = re.compile(r"^\s*\}\s*->\s*\((?P<outputs>[^)]*)\)\s*;\s*$")
-
-
 _MIL_FLOAT_MAX: dict[str, float] = {
     "fp16": float(np.finfo(np.float16).max),
     "fp32": float(np.finfo(np.float32).max),
@@ -310,28 +647,27 @@ def parse_mil_functions(
     with mil_path.open("r", encoding="utf-8") as fh:
         for raw_line in fh:
             line = raw_line.rstrip("\r\n")
-            if "ANEBinaryPoint" in line and MIL_FORBIDDEN_ANE_BINARY_POINT_RE.search(line) is not None:
+            if has_forbidden_ane_binary_point(line):
                 raise ValueError(
                     f"{mil_path}: forbidden private ANEBinaryPoint attribute (causes SIGSEGV in CoreML.framework)"
                 )
             if "func" in line:
-                hm = MIL_FUNC_HEADER_RE.match(line)
+                hm = parse_mil_func_header(line)
                 if hm is not None:
                     if cur_name is not None:
                         raise ValueError(f"{mil_path}: nested or unclosed MIL function {cur_name!r}")
-                    cur_name = hm.group("name")
+                    cur_name, cur_params = hm
                     if cur_name in functions:
                         raise ValueError(f"{mil_path}: duplicate MIL function {cur_name!r}")
-                    cur_params = hm.group("params")
                     ops_by_name = {}
                     vars_by_name = {}
                     continue
             if "->" in line:
-                rm = MIL_FUNC_RETURN_RE.match(line)
+                rm = parse_mil_func_return(line)
                 if rm is not None:
                     if cur_name is None:
                         raise ValueError(f"{mil_path}: unexpected MIL function return outside function")
-                    outs = [tok.strip() for tok in rm.group("outputs").split(",") if tok.strip()]
+                    outs = [tok.strip() for tok in rm.split(",") if tok.strip()]
                     ret_var = outs[0] if len(outs) == 1 else None
                     if not ops_by_name:
                         raise ValueError(f"{mil_path}: MIL function {cur_name!r} has no parsed operations")
@@ -341,41 +677,38 @@ def parse_mil_functions(
                     ops_by_name = {}
                     vars_by_name = {}
                     continue
-            m = MIL_STMT_RE.match(line) if "=" in line else None
+            m = _parse_mil_stmt_parts(line) if "=" in line else None
             if m is None:
                 if "BLOBFILE" in line:
                     raise ValueError(f"{mil_path}: unparsed BLOBFILE statement")
-                if MIL_NONFINITE_TOKEN_RE.search(line):
+                if _has_nonfinite_token(line):
                     raise ValueError(f"{mil_path}: unparsed MIL line contains non-finite literal: {line.strip()}")
                 continue
             if cur_name is None:
                 raise ValueError(f"{mil_path}: MIL statement outside function: {line.strip()}")
-            var, op, args, attrs = m.group("var", "op", "args", "attrs")
+            var, op, args, attrs = m
             if "name" in attrs:
-                nm = MIL_NAME_RE.search(attrs)
-                op_name = nm.group(1) if nm is not None else var
+                nm = _extract_mil_name(attrs)
+                op_name = nm if nm is not None else var
             else:
                 op_name = var
             if op_name in ops_by_name or var in vars_by_name:
                 raise ValueError(f"{mil_path}: duplicate MIL definition {op_name!r} or {var!r} in func {cur_name!r}")
             has_fp_attrs = "fp" in attrs
             if has_fp_attrs and "val" in attrs:
-                for sm in MIL_SCALAR_RE.finditer(attrs):
-                    dtype = sm.group("tdtype") or sm.group("sdtype")
+                for dtype, raw_val in _iter_mil_scalar_vals(attrs):
                     if dtype in ("fp16", "fp32", "fp64"):
-                        _check_mil_float_value(mil_path, op_name, dtype, sm.group("val"), "scalar")
+                        _check_mil_float_value(mil_path, op_name, dtype, raw_val, "scalar")
             if has_fp_attrs or "fp" in args:
                 args_and_attrs = f"{args}, {attrs}"
-                for fm in MIL_FLOAT_CALL_RE.finditer(args_and_attrs):
-                    _check_mil_float_value(mil_path, op_name, fm.group("dtype"), fm.group("val"), "scalar")
+                for dtype, raw_val in _iter_mil_float_calls(args_and_attrs):
+                    _check_mil_float_value(mil_path, op_name, dtype, raw_val, "scalar")
                 if "tensor<" in args_and_attrs:
-                    for tm in MIL_TENSOR_LITERAL_RE.finditer(args_and_attrs):
-                        dtype = tm.group("dtype")
-                        raw_vals = tm.group("vals").replace("[", " ").replace("]", " ")
+                    for dtype, shape_txt, raw_vals in _iter_mil_tensor_literals(args_and_attrs):
+                        raw_vals = raw_vals.replace("[", " ").replace("]", " ")
                         if not raw_vals.strip():
-                            shape_dims = [s.strip() for s in tm.group("shape").split(",") if s.strip()]
+                            shape_dims = [s.strip() for s in shape_txt.split(",") if s.strip()]
                             if not shape_dims or all(d != "0" for d in shape_dims):
-                                shape_txt = tm.group("shape")
                                 raise ValueError(
                                     f"{mil_path}: {op_name} has empty {dtype} tensor literal for shape [{shape_txt}]"
                                 )
@@ -420,10 +753,8 @@ def parse_mil_program(
 def mil_blob_args(text: str) -> dict[str, tuple[str, tuple[int, ...], int]]:
     """Extracts `key -> (dtype, shape, offset)` descriptors for BLOBFILE references in MIL args/attrs."""
     out: dict[str, tuple[str, tuple[int, ...], int]] = {}
-    for m in MIL_BLOB_RE.finditer(text):
-        shape_txt = m.group("shape").strip()
-        shape = tuple(int(s) for s in shape_txt.split(",")) if shape_txt else ()
-        out[m.group("key")] = (m.group("dtype"), shape, int(m.group("offset")))
+    for key, dtype, shape, offset in _extract_mil_blob_entries(text):
+        out[key] = (dtype, shape, offset)
     if len(out) != text.count("BLOBFILE"):
         raise ValueError("Malformed or duplicate BLOBFILE (expected @model_path/weights/weight.bin)")
     return out
@@ -431,7 +762,15 @@ def mil_blob_args(text: str) -> dict[str, tuple[str, tuple[int, ...], int]]:
 
 def mil_arg_vars(args: str) -> dict[str, str]:
     """Extracts `param -> var_name` bindings from a MIL op argument string."""
-    return dict(MIL_KV_RE.findall(args))
+    out: dict[str, str] = {}
+    for part in args.split(","):
+        k, sep, v = part.partition("=")
+        if not sep:
+            continue
+        key, val = k.strip(), v.strip()
+        if _is_ident(key) and _is_ident(val):
+            out[key] = val
+    return out
 
 
 def audit_mil_file_streaming(
@@ -456,16 +795,16 @@ def audit_mil_file_streaming(
     with mil_path.open("r", encoding="utf-8") as fh:
         for raw_line in fh:
             line = raw_line.rstrip("\r\n")
-            if "ANEBinaryPoint" in line and MIL_FORBIDDEN_ANE_BINARY_POINT_RE.search(line) is not None:
+            if has_forbidden_ane_binary_point(line):
                 raise ValueError(
                     f"{mil_path}: forbidden private ANEBinaryPoint attribute (causes SIGSEGV in CoreML.framework)"
                 )
             if "func" in line:
-                hm = MIL_FUNC_HEADER_RE.match(line)
+                hm = parse_mil_func_header(line)
                 if hm is not None:
                     if cur_name is not None:
                         raise ValueError(f"{mil_path}: nested or unclosed MIL function {cur_name!r}")
-                    cur_name = hm.group("name")
+                    cur_name = hm[0]
                     if cur_name in seen_fns:
                         raise ValueError(f"{mil_path}: duplicate MIL function {cur_name!r}")
                     seen_fns.add(cur_name)
@@ -474,7 +813,7 @@ def audit_mil_file_streaming(
                     cur_op_count = 0
                     continue
             if "->" in line:
-                rm = MIL_FUNC_RETURN_RE.match(line)
+                rm = parse_mil_func_return(line)
                 if rm is not None:
                     if cur_name is None:
                         raise ValueError(f"{mil_path}: unexpected MIL function return outside function")
@@ -486,19 +825,19 @@ def audit_mil_file_streaming(
                     seen_vars.clear()
                     cur_op_count = 0
                     continue
-            m = MIL_STMT_RE.match(line) if "=" in line else None
+            m = _parse_mil_stmt_parts(line) if "=" in line else None
             if m is None:
                 if "BLOBFILE" in line:
                     raise ValueError(f"{mil_path}: unparsed BLOBFILE statement")
-                if MIL_NONFINITE_TOKEN_RE.search(line):
+                if _has_nonfinite_token(line):
                     raise ValueError(f"{mil_path}: unparsed MIL line contains non-finite literal: {line.strip()}")
                 continue
             if cur_name is None:
                 raise ValueError(f"{mil_path}: MIL statement outside function: {line.strip()}")
-            var, args, attrs = m.group("var", "args", "attrs")
+            var, _op, args, attrs = m
             if "name" in attrs:
-                nm = MIL_NAME_RE.search(attrs)
-                op_name = nm.group(1) if nm is not None else var
+                nm = _extract_mil_name(attrs)
+                op_name = nm if nm is not None else var
             else:
                 op_name = var
             if op_name in seen_ops or var in seen_vars:
@@ -507,24 +846,21 @@ def audit_mil_file_streaming(
             seen_vars.add(var)
             has_fp_attrs = "fp" in attrs
             if has_fp_attrs and "val" in attrs:
-                for sm in MIL_SCALAR_RE.finditer(attrs):
-                    dtype = sm.group("tdtype") or sm.group("sdtype")
+                for dtype, raw_val in _iter_mil_scalar_vals(attrs):
                     if dtype in ("fp16", "fp32", "fp64"):
-                        _check_mil_float_value(mil_path, op_name, dtype, sm.group("val"), "scalar")
+                        _check_mil_float_value(mil_path, op_name, dtype, raw_val, "scalar")
             if has_fp_attrs or "fp" in args:
                 for text_part in (args, attrs):
                     if "fp" not in text_part:
                         continue
-                    for fm in MIL_FLOAT_CALL_RE.finditer(text_part):
-                        _check_mil_float_value(mil_path, op_name, fm.group("dtype"), fm.group("val"), "scalar")
+                    for dtype, raw_val in _iter_mil_float_calls(text_part):
+                        _check_mil_float_value(mil_path, op_name, dtype, raw_val, "scalar")
                     if "tensor<" in text_part:
-                        for tm in MIL_TENSOR_LITERAL_RE.finditer(text_part):
-                            dtype = tm.group("dtype")
-                            raw_vals = tm.group("vals").replace("[", " ").replace("]", " ")
+                        for dtype, shape_txt, raw_vals in _iter_mil_tensor_literals(text_part):
+                            raw_vals = raw_vals.replace("[", " ").replace("]", " ")
                             if not raw_vals.strip():
-                                shape_dims = [s.strip() for s in tm.group("shape").split(",") if s.strip()]
+                                shape_dims = [s.strip() for s in shape_txt.split(",") if s.strip()]
                                 if not shape_dims or all(d != "0" for d in shape_dims):
-                                    shape_txt = tm.group("shape")
                                     raise ValueError(
                                         f"{mil_path}: {op_name} has empty {dtype} tensor literal "
                                         f"for shape [{shape_txt}]"
@@ -648,23 +984,20 @@ def audit_coreml_bundle_mil(bundle_dir: Path) -> dict[str, Any]:
 
 
 __all__ = [
-    "MIL_BLOB_RE",
-    "MIL_FLOAT_CALL_RE",
-    "MIL_FUNC_HEADER_RE",
-    "MIL_FUNC_RETURN_RE",
-    "MIL_KV_RE",
-    "MIL_NAME_RE",
-    "MIL_NONFINITE_TOKEN_RE",
-    "MIL_SCALAR_RE",
-    "MIL_STMT_RE",
-    "MIL_TENSOR_LITERAL_RE",
+    "_extract_mil_blob_entries",
+    "_extract_mil_name",
+    "_iter_mil_scalar_vals",
+    "_strip_leading_type",
     "audit_coreml_bundle_mil",
     "audit_mil_file_streaming",
     "decode_milblob_tensor",
+    "has_forbidden_ane_binary_point",
     "index_milblob_v2",
     "mil_arg_vars",
     "mil_blob_args",
     "parse_mil_float",
+    "parse_mil_func_header",
+    "parse_mil_func_return",
     "parse_mil_functions",
     "parse_mil_program",
     "verify_milblob_binding",

@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
 import unicodedata
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -31,7 +30,6 @@ CLI_DESCRIPTION = (
     "Audit training/calibration vs evaluation corpora for split leakage, punctuation/lang balance & WAV health"
 )
 
-_DIGIT_RE = re.compile(r"\d")
 _CLIP_ABS_LIMIT = 0.999
 _DC_OFFSET_LIMIT = 0.010
 _DEAD_SILENCE_RMS = 10.0 ** (-65.0 / 20.0)
@@ -187,7 +185,7 @@ def summarize_split(
     langs = Counter(e.lang for e in spoken)
     term_marks = Counter(_terminal_mark(e.text) for e in spoken)
     with_comma = sum(1 for e in spoken if "," in e.text)
-    with_digits = sum(1 for e in spoken if _DIGIT_RE.search(e.text))
+    with_digits = sum(1 for e in spoken if any(ch.isdigit() for ch in e.text))
     with_tech = sum(1 for e in spoken if am.technical_tokens(e.text))
     word_counts = [len(am.normalize_words(e.text)) for e in spoken]
 

@@ -35,7 +35,6 @@ import io
 import json
 import os
 import pathlib
-import re
 import shutil
 import subprocess
 import sys
@@ -145,9 +144,23 @@ class CorpusSpec:
     language: str
 
 
+def _sanitize_slug(raw: str) -> str:
+    """Replaces runs outside ``[A-Za-z0-9._-]`` with a single ``-``."""
+    out: list[str] = []
+    in_sep = False
+    for ch in raw:
+        if (ch.isascii() and ch.isalnum()) or ch in "._-":
+            out.append(ch)
+            in_sep = False
+        elif not in_sep:
+            out.append("-")
+            in_sep = True
+    return "".join(out)
+
+
 def corpus_slug(repo: str, config: str, split: str) -> str:
     """Cache directory name of a dataset split that is no preset: ``org__dataset__config__split``."""
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", "__".join((repo.replace("/", "__"), config, split)))
+    return _sanitize_slug("__".join((repo.replace("/", "__"), config, split)))
 
 
 def format_presets() -> str:
@@ -217,10 +230,27 @@ def fetch_range(url: str, start: int, end: int) -> tuple[bytes, int]:
     means a run of any length never holds an expired one.
     """
     body, headers = http_get(url, {"Range": f"bytes={start}-{end - 1}"})
-    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", headers.get("Content-Range", ""))
-    if not match or int(match.group(1)) != start or len(body) != int(match.group(2)) - start + 1:
+    cr = headers.get("Content-Range", "")
+    valid_cr = False
+    cr_end = cr_total = 0
+    if cr.startswith("bytes "):
+        rng_part, slash, total_str = cr[6:].partition("/")
+        s_str, dash, e_str = rng_part.partition("-")
+        if (
+            slash
+            and dash
+            and s_str.isascii()
+            and s_str.isdigit()
+            and e_str.isascii()
+            and e_str.isdigit()
+            and total_str.isascii()
+            and total_str.isdigit()
+        ):
+            cr_start, cr_end, cr_total = int(s_str), int(e_str), int(total_str)
+            valid_cr = cr_start == start and len(body) == cr_end - start + 1
+    if not valid_cr:
         raise RuntimeError(f"GET {url}: no usable Content-Range for bytes {start}-{end - 1}")
-    return body, int(match.group(3))
+    return body, cr_total
 
 
 class HttpRangeFile(io.RawIOBase):
@@ -550,7 +580,7 @@ def decode_audio(data: bytes, has_tool: Callable[[str], bool] | None = None) -> 
 
 def clip_name(index: int, clip_id: str) -> str:
     """File stem of a clip: its position in the split (which alone makes it unique) and its sanitized id."""
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", clip_id).strip("-.")[:80]
+    safe = _sanitize_slug(clip_id).strip("-.")[:80]
     return f"{index:06d}_{safe}" if safe else f"{index:06d}"
 
 

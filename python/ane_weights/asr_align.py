@@ -8,8 +8,8 @@ from typing import Any
 
 from ane_weights.asr_text_norm import (
     ALL_PUNCT_MARKS,
-    TYPED_SPLIT_RE,
     normalize_words,
+    split_typed_words,
     words_with_terminal_punct,
 )
 
@@ -421,7 +421,7 @@ def word_correctness(ref_text: str, hyp_text: str) -> list[bool | None]:
     A word can normalize to several tokens (``$28.75`` is ``28 75``), all of which must match; one without any
     token (a lone dash) is ``None``. Correctness is judged on raw words, so a written-out number counts as wrong.
     """
-    words = [normalize_words(word) for word in TYPED_SPLIT_RE.split(hyp_text) if word]
+    words = [normalize_words(word) for word in split_typed_words(hyp_text) if word]
     hits = iter(hyp_word_hits(normalize_words(ref_text), [tok for word in words for tok in word]))
     out: list[bool | None] = []
     for word in words:

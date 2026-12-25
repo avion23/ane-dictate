@@ -16,7 +16,6 @@ import json
 import math
 import os
 import pathlib
-import re
 import shutil
 import subprocess
 import sys
@@ -72,10 +71,6 @@ _SAY_VOICE_FALLBACK: dict[str, tuple[str, ...]] = {
     "bm_george": ("Daniel", "Oliver"),
 }
 
-_CURRENCY_RE = re.compile(r"\$(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?!\w)")
-# A code with leading zeros (``019``) that is not part of a time, decimal or grouped number.
-_ZERO_CODE_RE = re.compile(r"(?<![\w.,:$])0\d+(?!\w|[.,:]\d)")
-_LETTER_SLASH_RE = re.compile(r"(?<=[A-Za-z])/(?=[A-Za-z])")
 
 
 # ---------------------------------------------------------------------------
@@ -721,23 +716,89 @@ def prepare_tts_text(text: str) -> str:
     ``019`` "zero nineteen", so they are synthesized as ``42 dollars 50 cents``, ``I O`` and ``0 1 9``.
     """
 
-    def _sub_plain(m: re.Match[str]) -> str:
-        whole, frac = m.groups()
-        n = int(whole.replace(",", ""))
-        if not frac:
-            return f"{whole} {'dollar' if n == 1 else 'dollars'}"
-        if len(frac) == 2:
-            unit = "dollar" if n == 1 else "dollars"
-            cents = int(frac)
-            if cents == 0:
-                return f"{whole} {unit}"
-            c_unit = "cent" if cents == 1 else "cents"
-            return f"{whole} {unit} {cents} {c_unit}"
-        return f"{whole}.{frac} dollars"
+    def _is_word_ch(ch: str) -> bool:
+        return ch.isalnum() or ch == "_"
 
-    t = _CURRENCY_RE.sub(_sub_plain, asr_metrics.spoken_currency_scale(text))
-    t = _ZERO_CODE_RE.sub(lambda m: " ".join(m.group()), t)
-    return _LETTER_SLASH_RE.sub(" ", t)
+    def _expand_dollar_amounts(src: str) -> str:
+        out: list[str] = []
+        i, n = 0, len(src)
+        while i < n:
+            if src[i] == "$" and i + 1 < n and src[i + 1].isascii() and src[i + 1].isdigit():
+                j = i + 1
+                while j < n and src[j].isascii() and src[j].isdigit():
+                    j += 1
+                while j + 4 <= n and src[j] == "," and src[j + 1 : j + 4].isascii() and src[j + 1 : j + 4].isdigit():
+                    j += 4
+                whole = src[i + 1 : j]
+                frac = ""
+                end = j
+                if j + 1 < n and src[j] == "." and src[j + 1].isascii() and src[j + 1].isdigit():
+                    k = j + 1
+                    while k < n and src[k].isascii() and src[k].isdigit():
+                        k += 1
+                    frac = src[j + 1 : k]
+                    end = k
+                if end == n or not _is_word_ch(src[end]):
+                    val = int(whole.replace(",", ""))
+                    if not frac:
+                        out.append(f"{whole} {'dollar' if val == 1 else 'dollars'}")
+                    elif len(frac) == 2:
+                        unit = "dollar" if val == 1 else "dollars"
+                        cents = int(frac)
+                        if cents == 0:
+                            out.append(f"{whole} {unit}")
+                        else:
+                            out.append(f"{whole} {unit} {cents} {'cent' if cents == 1 else 'cents'}")
+                    else:
+                        out.append(f"{whole}.{frac} dollars")
+                    i = end
+                    continue
+            out.append(src[i])
+            i += 1
+        return "".join(out)
+
+    def _expand_zero_codes(src: str) -> str:
+        out: list[str] = []
+        i, n = 0, len(src)
+        while i < n:
+            if (
+                src[i] == "0"
+                and (i == 0 or not (_is_word_ch(src[i - 1]) or src[i - 1] in ".,:$"))
+                and i + 1 < n
+                and src[i + 1].isascii()
+                and src[i + 1].isdigit()
+            ):
+                j = i + 1
+                while j < n and src[j].isascii() and src[j].isdigit():
+                    j += 1
+                bad_after = j < n and (
+                    _is_word_ch(src[j])
+                    or (src[j] in ".,:" and j + 1 < n and src[j + 1].isascii() and src[j + 1].isdigit())
+                )
+                if not bad_after:
+                    out.append(" ".join(src[i:j]))
+                    i = j
+                    continue
+            out.append(src[i])
+            i += 1
+        return "".join(out)
+
+    def _space_letter_slashes(src: str) -> str:
+        out = list(src)
+        for i in range(1, len(out) - 1):
+            if (
+                out[i] == "/"
+                and out[i - 1].isascii()
+                and out[i - 1].isalpha()
+                and out[i + 1].isascii()
+                and out[i + 1].isalpha()
+            ):
+                out[i] = " "
+        return "".join(out)
+
+    t = _expand_dollar_amounts(asr_metrics.spoken_currency_scale(text))
+    t = _expand_zero_codes(t)
+    return _space_letter_slashes(t)
 
 
 class Synthesizer(Protocol):

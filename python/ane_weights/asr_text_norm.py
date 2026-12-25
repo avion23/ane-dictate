@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import functools
-import re
 import unicodedata
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -26,7 +25,6 @@ _CHAR_FOLD = str.maketrans(
         "\u2014": "-",
     }
 )
-_NON_WORD_RE = re.compile(r"[^\w\s']|_")
 
 _UNCONDITIONAL_TITLES: dict[str, str] = {
     "mr": "mister",
@@ -103,8 +101,10 @@ _SPELLING_EQUIV: dict[str, str] = {
     "khz": "kilohertz",
     "mhz": "megahertz",
 }
-_DOTTED_TITLE_RE = re.compile(r"\b(" + "|".join(_DOTTED_TITLES) + r")\.('s)?(?!\w)")
-_TITLE_DOT_RE = re.compile(r"\b(" + "|".join(_DOTTED_TITLES) + r")\.", re.IGNORECASE)
+_MULTI_TITLE_SET: frozenset[str] = frozenset(
+    "mr mrs ms dr dra prof st capt lt sgt rev jr sr sra hr hrn fr nr bzw mme mlle sig dott dhr mevr".split()
+)
+_EN_SCALE_WORDS: frozenset[str] = frozenset({"thousand", "million", "billion", "trillion"})
 
 _ONES = (
     "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
@@ -122,20 +122,7 @@ _IRREGULAR_ORDINALS = {
     "nine": "ninth",
     "twelve": "twelfth",
 }
-# [$]integer[.fraction][ordinal suffix | %], where the integer is plain digits or 3-digit comma groups. A number
-# glued to letters (``5kg``, ``1990s``) is left as written.
-_NUMBER_RE = re.compile(r"(?<!\w)([\$€£])?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(st|nd|rd|th|%)?(?!\w)")
-_DOLLAR_SCALE_RE = re.compile(
-    r"([\$€£])(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?\s+(thousand|million|billion|trillion)\b", re.IGNORECASE
-)
-# ``a.m.`` / ``p.m.`` are the same word as ``AM`` / ``PM``; a unit glued to its number (``8am``, ``16kHz``) is split.
-_MERIDIEM_RE = re.compile(r"(?<![^\W\d_])(?<!\.)([ap])\.m\.?(?!\w)")
-_GLUED_UNIT_RE = re.compile(r"(?<=\d)(?=(?:[ap]m|[km]?hz)(?!\w))")
-
-# A reference token whose exact spelling carries the meaning: it holds a digit, an underscore or slash, an inner
-# hyphen or (in text that is not all capitals) an acronym of two capitals in a row, or it is one of TECHNICAL_TERMS.
-_TECH_SHAPE_RE = re.compile(r"\d|[_/]|(?<=\w)-(?=\w)")
-_ACRONYM_RE = re.compile(r"[A-Z]{2}")
+# [$€£]integer[.fraction][ordinal suffix | %], where integer is plain digits or 3-digit comma groups.
 _EDGE_PUNCT = ".,;:!?\"'()[]{}"
 TECHNICAL_TERMS: frozenset[str] = frozenset(
     """
@@ -149,13 +136,20 @@ TECHNICAL_TERMS: frozenset[str] = frozenset(
 )
 # Sentence-boundary and clause marks. A mark counts where it ends a token: the points of ``3.5`` and ``1,987`` do not.
 # eval-stream reports one confidence per word between these separators (split_words in core/stream.cpp).
-TYPED_SPLIT_RE = re.compile(r"[ \t\r\n]+")
-_PUNCT_RE = re.compile(r"[.,?](?=[\"')\]]*(?:\s|$))")
-_ALL_PUNCT_SPLIT_RE = re.compile(r"([.,?!])(?=[\"')\]»”]*(?:\s|$))")
-_MULTI_TITLE_DOT_RE = re.compile(
-    r"\b(mr|mrs|ms|dr|dra|prof|st|capt|lt|sgt|rev|jr|sr|sra|hr|hrn|fr|nr|bzw|mme|mlle|sig|dott|dhr|mevr)\.",
-    re.IGNORECASE,
-)
+def split_typed_words(text: str) -> list[str]:
+    """Splits text strictly on ASCII space, tab, CR, and LF matching `split_words` in `src/core/stream.cpp`."""
+    out: list[str] = []
+    start = -1
+    for i, ch in enumerate(text):
+        if ch in " \t\r\n":
+            if start >= 0:
+                out.append(text[start:i])
+                start = -1
+        elif start < 0:
+            start = i
+    if start >= 0:
+        out.append(text[start:])
+    return out
 
 _ONES_VALUE = {w: v for v, w in enumerate(_ONES) if 1 <= v <= 9}
 _TEEN_VALUE = {w: v for v, w in enumerate(_ONES) if v >= 10}
@@ -195,7 +189,6 @@ _UM_ER_WORD_LANGUAGES: frozenset[str] = frozenset({"de", "nl", "pt", "da", "sv"}
 _LANGUAGE_HESITATIONS: dict[str, frozenset[str]] = {"de": frozenset({"\u00f6h"}), "fr": frozenset({"heu"})}
 
 _KEEP_OPEN_ASR_MARKS: frozenset[str] = frozenset({"\u3099", "\u309a"})
-_ASCII_WORD_RE = re.compile(r"[A-Za-z0-9']+")
 
 _EN_CURRENCIES: dict[str, tuple[str, str, str, str]] = {
     "$": ("dollar", "dollars", "cent", "cents"),
@@ -268,36 +261,320 @@ _EU_TITLES: dict[str, dict[str, str]] = {
     "it": {"sig": "signor", "dott": "dottore", "dr": "dottore", "prof": "professore"},
     "nl": {"dhr": "de heer", "mevr": "mevrouw", "dr": "dokter", "prof": "professor"},
 }
-_EU_TITLE_DOT_RES: dict[str, re.Pattern[str]] = {
-    lang: re.compile(r"\b(" + "|".join(titles) + r")\.(?!\w)") for lang, titles in _EU_TITLES.items()
-}
-_EU_NUMBER_RE = re.compile(
-    r"(?<!\w)([\$€£])?\s*(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d+))?\s*(%|\$|€|£)?(?!\w)"
+_FR_CLITICS: frozenset[str] = frozenset({"jusqu", "lorsqu", "puisqu", "qu", "l", "d", "n", "s", "c", "j", "m", "t"})
+_IT_CLITICS: frozenset[str] = frozenset({"dell", "nell", "all", "dall", "sull", "un", "l", "d", "c"})
+_DE_LEAD_NUMS: frozenset[str] = frozenset(
+    "ein zwei drei vier fünf sechs sieben acht neun zehn elf zwölf dreizehn vierzehn fünfzehn sechzehn "
+    "siebzehn achtzehn neunzehn".split()
 )
-_DE_ZB_RE = re.compile(r"\bz\.\s*b\.", re.IGNORECASE)
-_DE_TIME_UHR_RE = re.compile(r"(?<!\w)(\d{1,2}):(\d{2})\s*uhr\b", re.IGNORECASE)
-_DE_UHR_WORD_RE = re.compile(r"\buhr\b")
-_FR_TIME_H_RE = re.compile(r"(?<!\w)(\d{1,2})\s*h(?:\s*(\d{2}))?(?!\w)", re.IGNORECASE)
-_COLON_TIME_RE = re.compile(r"(?<!\w)(\d{1,2}):(\d{2})(?!\w)")
-_FR_CLITIC_RE = re.compile(r"\b(jusqu|lorsqu|puisqu|qu|[ldnscjmt])'", re.IGNORECASE)
-_IT_CLITIC_RE = re.compile(r"\b(dell|nell|all|dall|sull|un|[ldc])'", re.IGNORECASE)
-_NL_HET_RE = re.compile(r"(?<!\w)'t\b", re.IGNORECASE)
-_DE_SCALE_SPLIT_RE = re.compile(
-    r"^(ein|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|elf|zwölf|dreizehn|vierzehn|"
-    r"fünfzehn|sechzehn|siebzehn|achtzehn|neunzehn|[a-zäöü]+zig)(hundert|tausend)(.*)$"
+_NL_LEAD_NUMS: frozenset[str] = frozenset(
+    "een twee drie vier vijf zes zeven acht negen tien elf twaalf dertien veertien vijftien zestien "
+    "zeventien achttien negentien".split()
 )
-_NL_SCALE_SPLIT_RE = re.compile(
-    r"^(een|twee|drie|vier|vijf|zes|zeven|acht|negen|tien|elf|twaalf|dertien|veertien|"
-    r"vijftien|zestien|zeventien|achttien|negentien|[a-z]+tig)(honderd|duizend)(.*)$"
-)
-_IT_CENTO_SPLIT_RE = re.compile(r"^(due|tre|quattro|cinque|sei|sette|otto|nove)cento(.*)$")
-_IT_MILA_SPLIT_RE = re.compile(r"^([a-zàèéìòù]+)mila$")
-_EU_THOUSANDS_DOT_RE = re.compile(r"(?<=\d)\.(?=\d{3}(?!\d))")
-_EU_DECIMAL_COMMA_RE = re.compile(r"(?<=\d),(?=\d)")
-_EN_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
-_EN_CURRENCY_CENTS_RE = re.compile(r"([\$€£])(\d+)\.(\d{2})(?!\d)")
-_EN_DECIMAL_DOT_RE = re.compile(r"(?<=\d)\.(?=\d)")
-_MID_BREAK_RE = re.compile(r"[.!?]\s+[A-Z]")
+_IT_CENTO_LEADS: frozenset[str] = frozenset({"due", "tre", "quattro", "cinque", "sei", "sette", "otto", "nove"})
+_IT_MILA_LEADS: frozenset[str] = frozenset(_IT_ONES[2:])
+
+
+def _is_w(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _is_ascii_digit(ch: str) -> bool:
+    return "0" <= ch <= "9"
+
+
+def _is_ascii_letter(ch: str) -> bool:
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
+
+
+def _strip_non_word_to_space(text: str) -> str:
+    return "".join(ch if (ch == "'" or ch.isspace() or ch.isalnum()) else " " for ch in text)
+
+
+def _replace_dotted_titles(
+    text: str,
+    titles: Mapping[str, str],
+    *,
+    keep_possessive: bool = False,
+    drop_dot_only: bool = False,
+    ignore_case: bool = False,
+) -> str:
+    """Replaces word-bounded `<title>.` (and optional `'s` when `keep_possessive=True`) in linear time."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if _is_w(text[i]) and (i == 0 or not _is_w(text[i - 1])):
+            j = i + 1
+            while j < n and _is_w(text[j]):
+                j += 1
+            word = text[i:j]
+            key = word.lower() if ignore_case else word
+            if j < n and text[j] == "." and key in titles:
+                if drop_dot_only:
+                    out.append(word)
+                    i = j + 1
+                    continue
+                if keep_possessive:
+                    if j + 3 <= n and text[j + 1 : j + 3] == "'s" and (j + 3 == n or not _is_w(text[j + 3])):
+                        out.append(titles[key] + "'s")
+                        i = j + 3
+                        continue
+                    if j + 1 == n or not _is_w(text[j + 1]):
+                        out.append(titles[key] + " ")
+                        i = j + 1
+                        continue
+                elif j + 1 == n or not _is_w(text[j + 1]):
+                    out.append(" " + titles[key] + " ")
+                    i = j + 1
+                    continue
+            out.append(word)
+            i = j
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _replace_meridiem(text: str) -> str:
+    """Replaces `a.m.` / `p.m.` (optional trailing dot) -> `am` / `pm` in lowercase text."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if (
+            text[i] in ("a", "p")
+            and i + 3 <= n
+            and text[i + 1 : i + 3] == ".m"
+            and (i == 0 or not (text[i - 1].isalpha() or text[i - 1] == "."))
+        ):
+            end = i + 4 if (i + 3 < n and text[i + 3] == ".") else i + 3
+            if end == n or not _is_w(text[end]):
+                out.append(text[i] + "m")
+                i = end
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _split_glued_units(text: str) -> str:
+    """Inserts a space between a digit and glued `am`/`pm`/`hz`/`khz`/`mhz` word tail."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        out.append(text[i])
+        if _is_ascii_digit(text[i]):
+            for unit in ("khz", "mhz", "am", "pm", "hz"):
+                ulen = len(unit)
+                if text.startswith(unit, i + 1) and (i + 1 + ulen == n or not _is_w(text[i + 1 + ulen])):
+                    out.append(" ")
+                    break
+        i += 1
+    return "".join(out)
+
+
+def _parse_grouped_int(src: str, pos: int, sep: str) -> tuple[str, int] | None:
+    """Parses `\\d{1,3}(?:<sep>\\d{3})+` or `\\d+` starting at `pos`."""
+    n = len(src)
+    if pos >= n or not _is_ascii_digit(src[pos]):
+        return None
+    j = pos
+    while j < n and _is_ascii_digit(src[j]):
+        j += 1
+    lead_len = j - pos
+    if 1 <= lead_len <= 3:
+        k = j
+        while k + 4 <= n and src[k] == sep and all(_is_ascii_digit(src[k + 1 + d]) for d in range(3)):
+            k += 4
+        if k > j:
+            return src[pos:k], k
+    return src[pos:j], j
+
+
+def _replace_digits_sep(text: str, sep: str, replacement: str, *, require_three_after: bool = False) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == sep and i > 0 and _is_ascii_digit(text[i - 1]):
+            if require_three_after:
+                if (
+                    i + 4 <= n
+                    and all(_is_ascii_digit(text[i + 1 + d]) for d in range(3))
+                    and (i + 4 == n or not _is_ascii_digit(text[i + 4]))
+                ):
+                    out.append(replacement)
+                    i += 1
+                    continue
+            elif i + 1 < n and _is_ascii_digit(text[i + 1]):
+                out.append(replacement)
+                i += 1
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _replace_en_currency_cents(text: str) -> str:
+    """Expands `[$€£](\\d+)\\.(\\d{2})(?!\\d)` to `<N> dollars <C> cents`."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] in _EN_CURRENCIES and i + 1 < n and _is_ascii_digit(text[i + 1]):
+            j = i + 1
+            while j < n and _is_ascii_digit(text[j]):
+                j += 1
+            if (
+                j + 3 <= n
+                and text[j] == "."
+                and _is_ascii_digit(text[j + 1])
+                and _is_ascii_digit(text[j + 2])
+                and (j + 3 == n or not _is_ascii_digit(text[j + 3]))
+            ):
+                cur = _EN_CURRENCIES[text[i]]
+                whole = int(text[i + 1 : j])
+                cents = int(text[j + 1 : j + 3])
+                rep = f"{whole} {cur[0 if whole == 1 else 1]}"
+                if cents != 0:
+                    rep += f" {cents} {cur[2 if cents == 1 else 3]}"
+                out.append(rep)
+                i = j + 3
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _replace_de_zb(text: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if (text[i] in "zZ") and i + 1 < n and text[i + 1] == "." and (i == 0 or not _is_w(text[i - 1])):
+            j = i + 2
+            while j < n and text[j].isspace():
+                j += 1
+            if j + 1 < n and text[j] in "bB" and text[j + 1] == ".":
+                out.append(" zum beispiel ")
+                i = j + 2
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _replace_colon_times(text: str, lang: str, *, require_uhr: bool = False) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if _is_ascii_digit(text[i]) and (i == 0 or not _is_w(text[i - 1])):
+            j = i
+            while j < n and _is_ascii_digit(text[j]) and j - i < 2:
+                j += 1
+            if (
+                j < n
+                and text[j] == ":"
+                and j + 3 <= n
+                and _is_ascii_digit(text[j + 1])
+                and _is_ascii_digit(text[j + 2])
+            ):
+                hh = int(text[i:j])
+                mm = int(text[j + 1 : j + 3])
+                end = j + 3
+                if require_uhr:
+                    k = end
+                    while k < n and text[k].isspace():
+                        k += 1
+                    if text[k : k + 3].lower() == "uhr" and (k + 3 == n or not _is_w(text[k + 3])):
+                        words = " ".join(cardinal_words_lang(hh, "de"))
+                        tail = " ".join(cardinal_words_lang(mm, "de")) if mm else ""
+                        out.append(f" {words} uhr {tail} ")
+                        i = k + 3
+                        continue
+                elif end == n or not _is_w(text[end]):
+                    words = cardinal_words_lang(hh, lang)
+                    if mm == 0:
+                        out.append(" " + " ".join(words) + " ")
+                    elif mm < 10:
+                        t_words = words + cardinal_words_lang(0, lang) + cardinal_words_lang(mm, lang)
+                        out.append(" " + " ".join(t_words) + " ")
+                    else:
+                        out.append(" " + " ".join(words + cardinal_words_lang(mm, lang)) + " ")
+                    i = end
+                    continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _replace_fr_time_h(text: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if _is_ascii_digit(text[i]) and (i == 0 or not _is_w(text[i - 1])):
+            j = i
+            while j < n and _is_ascii_digit(text[j]) and j - i < 2:
+                j += 1
+            k = j
+            while k < n and text[k].isspace():
+                k += 1
+            if k < n and text[k] in "hH":
+                m = k + 1
+                while m < n and text[m].isspace():
+                    m += 1
+                mm_str = ""
+                end = k + 1
+                if m + 2 <= n and _is_ascii_digit(text[m]) and _is_ascii_digit(text[m + 1]):
+                    mm_str = text[m : m + 2]
+                    end = m + 2
+                if end == n or not _is_w(text[end]):
+                    hh = int(text[i:j])
+                    mm = int(mm_str) if mm_str else 0
+                    h_word = " heure " if hh == 1 else " heures "
+                    tail = " ".join(cardinal_words_lang(mm, "fr")) if mm else ""
+                    out.append(" " + " ".join(cardinal_words_lang(hh, "fr")) + h_word + tail + " ")
+                    i = end
+                    continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _expand_clitics(text: str, clitics: frozenset[str]) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if _is_w(text[i]) and (i == 0 or not _is_w(text[i - 1])):
+            j = i + 1
+            while j < n and _is_w(text[j]):
+                j += 1
+            word = text[i:j]
+            if j < n and text[j] == "'" and word.lower() in clitics:
+                out.append(word + " ")
+                i = j + 1
+                continue
+            out.append(word)
+            i = j
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _replace_nl_het(text: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if (
+            text[i] == "'"
+            and i + 1 < n
+            and text[i + 1] in "tT"
+            and (i == 0 or not _is_w(text[i - 1]))
+            and (i + 2 == n or not _is_w(text[i + 2]))
+        ):
+            out.append(" het ")
+            i += 2
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
 
 _LANG_DETECT_MARKERS: dict[str, frozenset[str]] = {
     "de": frozenset({"der", "die", "das", "und", "wir", "ich", "nicht", "uhr", "mit", "am", "im", "vor", "für"}),
@@ -317,10 +594,25 @@ def _is_word_char(ch: str) -> bool:
 def _extract_word_tokens(text: str, *, strip_edge_apostrophe: bool = True) -> list[str]:
     """Splits text into word tokens keeping Unicode letters (L), marks (M), numbers (N), and inner apostrophes."""
     if text.isascii():
-        raw = _ASCII_WORD_RE.findall(text)
-        if not strip_edge_apostrophe:
-            return raw
-        return [t for tok in raw if (t := tok.strip("'"))]
+        tokens: list[str] = []
+        buf: list[str] = []
+        for ch in text:
+            if ch == "'" or ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9"):
+                buf.append(ch)
+            elif buf:
+                tok = "".join(buf)
+                if strip_edge_apostrophe:
+                    tok = tok.strip("'")
+                if tok:
+                    tokens.append(tok)
+                buf.clear()
+        if buf:
+            tok = "".join(buf)
+            if strip_edge_apostrophe:
+                tok = tok.strip("'")
+            if tok:
+                tokens.append(tok)
+        return tokens
     tokens: list[str] = []
     buf: list[str] = []
     for ch in text:
@@ -375,15 +667,40 @@ def _ordinal_word(word: str) -> str:
 
 def spoken_currency_scale(text: str) -> str:
     """Moves the unit of a scaled currency amount to where it is spoken: ``$3.5 million`` -> ``3.5 million dollars``."""
-    return _DOLLAR_SCALE_RE.sub(
-        lambda m: f"{m.group(2)}{m.group(3) or ''} {m.group(4)} {_EN_CURRENCIES[m.group(1)][1]}",
-        text,
-    )
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] in _EN_CURRENCIES:
+            parsed = _parse_grouped_int(text, i + 1, ",")
+            if parsed is not None:
+                whole, j = parsed
+                frac = ""
+                end = j
+                if j + 1 < n and text[j] == "." and _is_ascii_digit(text[j + 1]):
+                    k = j + 1
+                    while k < n and _is_ascii_digit(text[k]):
+                        k += 1
+                    frac = text[j:k]
+                    end = k
+                ws = end
+                while ws < n and text[ws].isspace():
+                    ws += 1
+                if ws > end:
+                    w_end = ws
+                    while w_end < n and _is_w(text[w_end]):
+                        w_end += 1
+                    scale = text[ws:w_end]
+                    if scale.lower() in _EN_SCALE_WORDS:
+                        out.append(f"{whole}{frac} {scale} {_EN_CURRENCIES[text[i]][1]}")
+                        i = w_end
+                        continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
 
 
-def _spell_number(m: re.Match[str]) -> str:
+def _format_en_number(currency: str | None, whole: str, frac: str, suffix: str) -> str:
     """One spoken reading of a written number; `_fold_spoken_numbers` maps every reading to the canonical one."""
-    currency, whole, frac, suffix = m.groups()
     digits = whole.replace(",", "")
     n = int(digits)
     if (len(digits) > 1 and digits[0] == "0") or n >= _CARDINAL_LIMIT:
@@ -406,6 +723,54 @@ def _spell_number(m: re.Match[str]) -> str:
     elif suffix:
         words[-1] = _ordinal_word(words[-1])
     return " " + " ".join(words) + " "
+
+
+def _replace_en_numbers(text: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        cur: str | None = None
+        num_start = i
+        if ch in _EN_CURRENCIES and i + 1 < n and _is_ascii_digit(text[i + 1]):
+            cur = ch
+            num_start = i + 1
+        elif not _is_ascii_digit(ch):
+            out.append(ch)
+            i += 1
+            continue
+        if i > 0 and _is_w(text[i - 1]):
+            out.append(ch)
+            i += 1
+            continue
+        parsed = _parse_grouped_int(text, num_start, ",")
+        if parsed is None:
+            out.append(ch)
+            i += 1
+            continue
+        whole, j = parsed
+        frac = ""
+        end = j
+        if j + 1 < n and text[j] == "." and _is_ascii_digit(text[j + 1]):
+            k = j + 1
+            while k < n and _is_ascii_digit(text[k]):
+                k += 1
+            frac = text[j + 1 : k]
+            end = k
+        suffix = ""
+        if end < n and text[end] == "%":
+            suffix = "%"
+            end += 1
+        elif end + 2 <= n and text[end : end + 2] in ("st", "nd", "rd", "th"):
+            suffix = text[end : end + 2]
+            end += 2
+        if end == n or not _is_w(text[end]):
+            out.append(_format_en_number(cur, whole, frac, suffix))
+            i = end
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _two_digit(t: Sequence[str], i: int) -> tuple[int, int] | None:
@@ -693,13 +1058,26 @@ def detect_norm_language(text: str) -> str:
         return "de"
     if "¿" in low or "¡" in low or "ñ" in low:
         return "es"
-    toks = set(_NON_WORD_RE.sub(" ", low).split())
+    toks = set(_strip_non_word_to_space(low).split())
     best_lang, best_hits = "none", 0
     for cand, markers in _LANG_DETECT_MARKERS.items():
         hits = len(toks & markers)
         if hits > best_hits:
             best_lang, best_hits = cand, hits
     return best_lang
+
+
+def _split_compound_scale(
+    tok: str, lead_nums: frozenset[str], tens_suffix: str, scales: tuple[str, str]
+) -> tuple[str, str, str] | None:
+    for scale in scales:
+        pos = tok.find(scale)
+        if pos <= 0:
+            continue
+        lead = tok[:pos]
+        if lead in lead_nums or (lead.endswith(tens_suffix) and len(lead) > len(tens_suffix) and lead.isalpha()):
+            return lead, scale, tok[pos + len(scale) :]
+    return None
 
 
 def _decompose_compound_number_token(tok: str, lang: str) -> list[str]:
@@ -709,9 +1087,9 @@ def _decompose_compound_number_token(tok: str, lang: str) -> list[str]:
             return ["hundert"]
         if tok in ("eintausend", "tausend"):
             return ["tausend"]
-        m = _DE_SCALE_SPLIT_RE.match(tok)
-        if m:
-            lead, scale, rest = m.groups()
+        parts = _split_compound_scale(tok, _DE_LEAD_NUMS, "zig", ("hundert", "tausend"))
+        if parts is not None:
+            lead, scale, rest = parts
             head = [scale] if lead == "ein" else [lead, scale]
             return head + (_decompose_compound_number_token(rest, "de") if rest else [])
     elif lang == "nl":
@@ -720,21 +1098,95 @@ def _decompose_compound_number_token(tok: str, lang: str) -> list[str]:
             return ["honderd"]
         if tok_clean in ("eenduizend", "duizend"):
             return ["duizend"]
-        m = _NL_SCALE_SPLIT_RE.match(tok_clean)
-        if m:
-            lead, scale, rest = m.groups()
+        parts = _split_compound_scale(tok_clean, _NL_LEAD_NUMS, "tig", ("honderd", "duizend"))
+        if parts is not None:
+            lead, scale, rest = parts
             head = [scale] if lead == "een" else [lead, scale]
             return head + (_decompose_compound_number_token(rest, "nl") if rest else [])
         return [tok_clean]
     elif lang == "it":
-        m = _IT_CENTO_SPLIT_RE.match(tok)
-        if m:
-            lead, rest = m.groups()
-            return [lead, "cento"] + (_decompose_compound_number_token(rest, "it") if rest else [])
-        m2 = _IT_MILA_SPLIT_RE.match(tok)
-        if m2 and m2.group(1) in set(_IT_ONES[2:]):
-            return [m2.group(1), "mila"]
+        pos_c = tok.find("cento")
+        if pos_c > 0 and tok[:pos_c] in _IT_CENTO_LEADS:
+            rest = tok[pos_c + 5 :]
+            return [tok[:pos_c], "cento"] + (_decompose_compound_number_token(rest, "it") if rest else [])
+        if tok.endswith("mila") and tok[:-4] in _IT_MILA_LEADS:
+            return [tok[:-4], "mila"]
     return [tok]
+
+
+def _replace_eu_numbers(text: str, lang: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        cur_lead: str | None = None
+        num_start = i
+        if ch in _EN_CURRENCIES:
+            k = i + 1
+            while k < n and text[k].isspace():
+                k += 1
+            if k < n and _is_ascii_digit(text[k]):
+                cur_lead = ch
+                num_start = k
+            else:
+                out.append(ch)
+                i += 1
+                continue
+        elif not _is_ascii_digit(ch):
+            out.append(ch)
+            i += 1
+            continue
+        if i > 0 and _is_w(text[i - 1]):
+            out.append(ch)
+            i += 1
+            continue
+        parsed = _parse_grouped_int(text, num_start, ".")
+        if parsed is None:
+            out.append(ch)
+            i += 1
+            continue
+        whole, j = parsed
+        frac = ""
+        end = j
+        if j + 1 < n and text[j] == "," and _is_ascii_digit(text[j + 1]):
+            k = j + 1
+            while k < n and _is_ascii_digit(text[k]):
+                k += 1
+            frac = text[j + 1 : k]
+            end = k
+        tail_sym = ""
+        k = end
+        while k < n and text[k].isspace():
+            k += 1
+        if k < n and text[k] in ("%", "$", "€", "£"):
+            tail_sym = text[k]
+            end = k + 1
+        if end == n or not _is_w(text[end]):
+            digits = whole.replace(".", "")
+            val = int(digits)
+            if (len(digits) > 1 and digits[0] == "0") or val >= 10**9:
+                words = [w for d in digits for w in cardinal_words_lang(int(d), lang)]
+            else:
+                words = cardinal_words_lang(val, lang)
+                if lang == "de" and val == 1 and (cur_lead or tail_sym in ("€", "$", "£")):
+                    words = ["ein"]
+                elif lang == "es" and val == 1 and (cur_lead or tail_sym in ("€", "$", "£")):
+                    words = ["un"]
+            if frac:
+                words.append(_EU_DEC_WORD[lang])
+                words.extend(w for d in frac for w in cardinal_words_lang(int(d), lang))
+            cur = cur_lead or (tail_sym if tail_sym in ("€", "$", "£") else None)
+            if cur:
+                sing, plur = _EU_CURRENCIES[lang][cur]
+                words.append(sing if val == 1 and not frac else plur)
+            if tail_sym == "%":
+                words.extend(_EU_PCT_WORDS[lang])
+            out.append(" " + " ".join(words) + " ")
+            i = end
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _normalize_eu_words(text: str, lang: str) -> list[str]:
@@ -742,76 +1194,23 @@ def _normalize_eu_words(text: str, lang: str) -> list[str]:
     t = unicodedata.normalize("NFKC", text.translate(_CHAR_FOLD)).lower()
     if lang == "de":
         t = t.replace("ß", "ss")
-        t = _DE_ZB_RE.sub(" zum beispiel ", t)
-        t = _DE_TIME_UHR_RE.sub(
-            lambda m: (
-                " "
-                + " ".join(cardinal_words_lang(int(m.group(1)), "de"))
-                + " uhr "
-                + (" ".join(cardinal_words_lang(int(m.group(2)), "de")) if int(m.group(2)) else "")
-                + " "
-            ),
-            t,
-        )
+        t = _replace_de_zb(t)
+        t = _replace_colon_times(t, "de", require_uhr=True)
     elif lang == "fr":
-        t = _FR_CLITIC_RE.sub(r"\1 ", t)
-        t = _FR_TIME_H_RE.sub(
-            lambda m: (
-                " "
-                + " ".join(cardinal_words_lang(int(m.group(1)), "fr"))
-                + (" heure " if int(m.group(1)) == 1 else " heures ")
-                + (" ".join(cardinal_words_lang(int(m.group(2)), "fr")) if m.group(2) and int(m.group(2)) else "")
-                + " "
-            ),
-            t,
-        )
+        t = _expand_clitics(t, _FR_CLITICS)
+        t = _replace_fr_time_h(t)
     elif lang == "es":
         t = t.replace("¿", " ").replace("¡", " ")
     elif lang == "it":
-        t = _IT_CLITIC_RE.sub(r"\1 ", t)
+        t = _expand_clitics(t, _IT_CLITICS)
     elif lang == "nl":
-        t = _NL_HET_RE.sub(" het ", t).replace("één", "een")
+        t = _replace_nl_het(t).replace("één", "een")
 
-    def _spell_clock(m: re.Match[str]) -> str:
-        hh, mm = int(m.group(1)), int(m.group(2))
-        words = cardinal_words_lang(hh, lang)
-        if mm == 0:
-            return " " + " ".join(words) + " "
-        if mm < 10:
-            words += [*cardinal_words_lang(0, lang), *cardinal_words_lang(mm, lang)]
-        else:
-            words += cardinal_words_lang(mm, lang)
-        return " " + " ".join(words) + " "
-
-    t = _COLON_TIME_RE.sub(_spell_clock, t)
+    t = _replace_colon_times(t, lang, require_uhr=False)
     titles = _EU_TITLES[lang]
-    t = _EU_TITLE_DOT_RES[lang].sub(lambda m: " " + titles[m.group(1)] + " ", t)
-
-    def _spell_eu_num(m: re.Match[str]) -> str:
-        cur_lead, whole, frac, tail_sym = m.groups()
-        digits = whole.replace(".", "")
-        n = int(digits)
-        if (len(digits) > 1 and digits[0] == "0") or n >= 10**9:
-            words = [w for d in digits for w in cardinal_words_lang(int(d), lang)]
-        else:
-            words = cardinal_words_lang(n, lang)
-            if lang == "de" and n == 1 and (cur_lead or tail_sym in ("€", "$", "£")):
-                words = ["ein"]
-            elif lang == "es" and n == 1 and (cur_lead or tail_sym in ("€", "$", "£")):
-                words = ["un"]
-        if frac:
-            words.append(_EU_DEC_WORD[lang])
-            words.extend(w for d in frac for w in cardinal_words_lang(int(d), lang))
-        cur = cur_lead or (tail_sym if tail_sym in ("€", "$", "£") else None)
-        if cur:
-            sing, plur = _EU_CURRENCIES[lang][cur]
-            words.append(sing if n == 1 and not frac else plur)
-        if tail_sym == "%":
-            words.extend(_EU_PCT_WORDS[lang])
-        return " " + " ".join(words) + " "
-
-    t = _EU_NUMBER_RE.sub(_spell_eu_num, t)
-    t = _NON_WORD_RE.sub(" ", t)
+    t = _replace_dotted_titles(t, titles)
+    t = _replace_eu_numbers(t, lang)
+    t = _strip_non_word_to_space(t)
     out: list[str] = []
     for raw in t.split():
         tok = raw.strip("'")
@@ -834,7 +1233,7 @@ def _normalize_eu_words(text: str, lang: str) -> list[str]:
 def _normalize_codeswitch_de_en(text: str) -> list[str]:
     """Bilingual German/English code-switch normalizer folding ß -> ss, DE/EN titles, and spoken numbers."""
     t = unicodedata.normalize("NFKC", text.translate(_CHAR_FOLD)).lower().replace("ß", "ss")
-    if _DE_UHR_WORD_RE.search(t) or any(w in t.split() for w in ("wir", "er", "das", "die", "der", "morgen", "um")):
+    if any(w in t.split() for w in ("uhr", "wir", "er", "das", "die", "der", "morgen", "um")):
         return _normalize_eu_words(text, "de")
     return normalize_asr_words(t, lang="en")
 
@@ -866,10 +1265,10 @@ def normalize_asr_words(
         if code not in ENGLISH_LANGUAGES:
             return _orthographic_words(text, code)
     t = unicodedata.normalize("NFKC", text.translate(_CHAR_FOLD)).lower()
-    t = _GLUED_UNIT_RE.sub(" ", _MERIDIEM_RE.sub(r"\1m", t))
-    t = _NUMBER_RE.sub(_spell_number, spoken_currency_scale(t))
-    t = _DOTTED_TITLE_RE.sub(lambda m: _DOTTED_TITLES[m.group(1)] + (m.group(2) or " "), t)
-    t = _NON_WORD_RE.sub(" ", t)
+    t = _split_glued_units(_replace_meridiem(t))
+    t = _replace_en_numbers(spoken_currency_scale(t))
+    t = _replace_dotted_titles(t, _DOTTED_TITLES, keep_possessive=True)
+    t = _strip_non_word_to_space(t)
     out: list[str] = []
     for raw in t.split():
         tok = raw.strip("'")
@@ -974,6 +1373,22 @@ def count_leaked_fillers(ref_text: str, hyp_text: str, *, language: str | None =
     return sum(max(0, n - ref[word]) for word, n in _hesitation_counts(hyp_text, language).items())
 
 
+def _is_tech_shaped(tok: str) -> bool:
+    for i, ch in enumerate(tok):
+        if _is_ascii_digit(ch) or ch in "_/":
+            return True
+        if ch == "-" and 0 < i < len(tok) - 1 and _is_w(tok[i - 1]) and _is_w(tok[i + 1]):
+            return True
+    return False
+
+
+def _has_two_caps(tok: str) -> bool:
+    for a, b in zip(tok, tok[1:], strict=False):
+        if "A" <= a <= "Z" and "A" <= b <= "Z":
+            return True
+    return False
+
+
 def technical_tokens(text: str) -> list[str]:
     """Case-folded tokens of `text` whose exact spelling matters: numbers, acronyms, identifiers, technical terms.
 
@@ -986,7 +1401,7 @@ def technical_tokens(text: str) -> list[str]:
     out: list[str] = []
     for raw in text.translate(_CHAR_FOLD).split():
         tok = raw.strip(_EDGE_PUNCT)
-        shaped = _TECH_SHAPE_RE.search(tok) or (cased and _ACRONYM_RE.search(tok))
+        shaped = _is_tech_shaped(tok) or (cased and _has_two_caps(tok))
         if tok and (shaped or tok.casefold() in TECHNICAL_TERMS):
             out.append(tok.casefold())
     return out
@@ -1002,20 +1417,23 @@ def tech_recall_counts(ref_text: str, hyp_text: str) -> tuple[int, int]:
     return sum(min(n, written[tok]) for tok, n in wanted.items()), sum(wanted.values())
 
 
-def punct_marks(text: str) -> Counter[str]:
-    """How often each of ``.``, ``,`` and ``?`` ends a token; title and ``a.m.`` / ``p.m.`` periods are not marks."""
-    folded = _MERIDIEM_RE.sub(r"\1m", _TITLE_DOT_RE.sub(r"\1", text.translate(_CHAR_FOLD)).lower())
-    return Counter(_PUNCT_RE.findall(folded))
-
-
-def punct_f1_counts(ref_text: str, hyp_text: str) -> tuple[int, int, int]:
-    """(matched, reference, hypothesis) punctuation marks, matched per mark by count: 2 TP / (ref + hyp) is the F1.
-
-    It compares how densely each mark is used, not where: a transcript with the right number of commas scores
-    full marks even if one sits a word early.
-    """
-    ref, hyp = punct_marks(ref_text), punct_marks(hyp_text)
-    return sum(min(n, hyp[mark]) for mark, n in ref.items()), sum(ref.values()), sum(hyp.values())
+def _split_terminal_punct(text: str) -> list[str]:
+    """Splits `text` on sentence/clause marks (`.`, `,`, `?`, `!`) followed by optional closing quotes and space/EOF."""
+    parts: list[str] = []
+    seg_start = 0
+    n = len(text)
+    closing = "\"')]»”"
+    for i, ch in enumerate(text):
+        if ch in ALL_PUNCT_MARKS:
+            j = i + 1
+            while j < n and text[j] in closing:
+                j += 1
+            if j == n or text[j].isspace():
+                parts.append(text[seg_start:i])
+                parts.append(ch)
+                seg_start = i + 1
+    parts.append(text[seg_start:])
+    return parts
 
 
 def words_with_terminal_punct(text: str, *, lang: str = "en") -> list[tuple[str, str]]:
@@ -1024,28 +1442,20 @@ def words_with_terminal_punct(text: str, *, lang: str = "en") -> list[tuple[str,
     if lang_key in ("detect", "multi"):
         lang_key = detect_norm_language(text)
     folded = text.translate(_CHAR_FOLD).replace("¿", " ").replace("¡", " ")
-    folded = _MERIDIEM_RE.sub(r"\1m", _MULTI_TITLE_DOT_RE.sub(r"\1", folded))
+    folded = _replace_meridiem(
+        _replace_dotted_titles(folded, {k: k for k in _MULTI_TITLE_SET}, drop_dot_only=True, ignore_case=True)
+    )
     if lang_key in ("de", "de+en"):
-        folded = _DE_ZB_RE.sub(" zum beispiel ", folded)
+        folded = _replace_de_zb(folded)
     if lang_key in ("de", "fr", "es", "it", "nl"):
-        folded = _EU_THOUSANDS_DOT_RE.sub("", folded)
-        folded = _EU_DECIMAL_COMMA_RE.sub(f" {_EU_DEC_WORD[lang_key]} ", folded)
+        folded = _replace_digits_sep(folded, ".", "", require_three_after=True)
+        folded = _replace_digits_sep(folded, ",", f" {_EU_DEC_WORD[lang_key]} ")
     elif lang_key in ("en", "de+en"):
-        folded = _EN_THOUSANDS_COMMA_RE.sub("", folded)
-        folded = _EN_CURRENCY_CENTS_RE.sub(
-            lambda m: (
-                f"{m.group(2)} {_EN_CURRENCIES[m.group(1)][0 if int(m.group(2)) == 1 else 1]}"
-                + (
-                    ""
-                    if int(m.group(3)) == 0
-                    else f" {int(m.group(3))} {_EN_CURRENCIES[m.group(1)][2 if int(m.group(3)) == 1 else 3]}"
-                )
-            ),
-            folded,
-        )
-        folded = _EN_DECIMAL_DOT_RE.sub(" point ", folded)
+        folded = _replace_digits_sep(folded, ",", "", require_three_after=True)
+        folded = _replace_en_currency_cents(folded)
+        folded = _replace_digits_sep(folded, ".", " point ")
 
-    parts = _ALL_PUNCT_SPLIT_RE.split(folded)
+    parts = _split_terminal_punct(folded)
     out: list[tuple[str, str]] = []
     idx = 0
     while idx < len(parts):
@@ -1084,4 +1494,17 @@ def count_adjacent_duplicates(ref_text: str, hyp_text: str) -> int:
 
 def count_mid_breaks(text: str) -> int:
     """Counts spurious sentence boundaries (``. Capital``) inside a single sentence, ignoring title periods."""
-    return len(_MID_BREAK_RE.findall(_TITLE_DOT_RE.sub(r"\1", text.strip())))
+    cleaned = _replace_dotted_titles(text.strip(), _DOTTED_TITLES, drop_dot_only=True, ignore_case=True)
+    count = 0
+    i, n = 0, len(cleaned)
+    while i < n:
+        if cleaned[i] in ".!?":
+            j = i + 1
+            while j < n and cleaned[j].isspace():
+                j += 1
+            if j > i + 1 and j < n and "A" <= cleaned[j] <= "Z":
+                count += 1
+                i = j + 1
+                continue
+        i += 1
+    return count

@@ -19,7 +19,6 @@ import json
 import math
 import os
 import random
-import re
 import shutil
 import signal
 import socket
@@ -55,12 +54,6 @@ MULTILINGUAL_CLIPS = [
     ),
 ]
 MAX_BENCH_WER = 0.15
-TIMING = re.compile(
-    r"file ([\d.]+) s in \d+ chunk\(s\): ([\d.]+|nan|inf) ms "
-    r"\(frontend ([\d.]+|nan|inf), ([\w ()-]+?) ([\d.]+|nan|inf), decoder ([\d.]+|nan|inf)"
-    r"(?:, exact_window_hits (\d+))?\)"
-)
-_SAY_VOICE_RE = re.compile(r"^(?P<voice>.+?)\s+(?P<locale>[a-z]{2}_[A-Z]{2})\s+#")
 _PREFERRED_VOICES = {
     "en": ("Samantha", "Eddy (English (US))", "Daniel"),
     "de": ("Anna", "Anna (German (Germany))", "Eddy (German (Germany))"),
@@ -110,11 +103,22 @@ def find_say_voices():
     proc = subprocess.run(["/usr/bin/say", "-v", "?"], capture_output=True, text=True, check=True)
     by_lang = {}
     for line in proc.stdout.splitlines():
-        m = _SAY_VOICE_RE.match(line)
-        if m is None:
+        head, sep, _ = line.partition("#")
+        if not sep:
             continue
-        voice = m.group("voice").strip()
-        lang = m.group("locale").split("_", 1)[0].lower()
+        parts = head.rstrip().rsplit(None, 1)
+        if len(parts) != 2:
+            continue
+        voice, locale = parts[0].strip(), parts[1].strip()
+        if (
+            not voice
+            or len(locale) != 5
+            or locale[2] != "_"
+            or not (locale[:2].isascii() and locale[:2].isalpha() and locale[:2].islower())
+            or not (locale[3:].isascii() and locale[3:].isalpha() and locale[3:].isupper())
+        ):
+            continue
+        lang = locale[:2]
         by_lang.setdefault(lang, []).append(voice)
     chosen = {}
     for lang, voices in by_lang.items():
@@ -164,19 +168,92 @@ def ask(sock, line):
     return reply.decode().rstrip("\n")
 
 
+def _is_metric_token(s: str) -> bool:
+    if s in ("nan", "inf"):
+        return True
+    return bool(s) and all((ch.isascii() and ch.isdigit()) or ch == "." for ch in s)
+
+
+def _is_device_label(s: str) -> bool:
+    return bool(s) and all(ch.isalnum() or ch in "_ ()-" for ch in s)
+
+
+def _parse_timing_line(line: str):
+    """Parses `file X s in N chunk(s): T ms (frontend F, DEV E, decoder D[, exact_window_hits H])`."""
+    idx = line.find("file ")
+    if idx < 0:
+        return None
+    rest = line[idx + 5 :]
+    audio_s, sep, rest = rest.partition(" s in ")
+    if not sep or not audio_s or not all((c.isascii() and c.isdigit()) or c == "." for c in audio_s):
+        return None
+    chunks, sep, rest = rest.partition(" chunk(s): ")
+    if not sep or not chunks or not (chunks.isascii() and chunks.isdigit()):
+        return None
+    total_ms, sep, rest = rest.partition(" ms (frontend ")
+    if not sep or not _is_metric_token(total_ms):
+        return None
+    frontend_ms, sep, rest = rest.partition(", ")
+    if not sep or not _is_metric_token(frontend_ms):
+        return None
+    dec_idx = rest.find(", decoder ")
+    if dec_idx < 0:
+        return None
+    dev_and_enc = rest[:dec_idx]
+    dev_part, sep, enc_ms = dev_and_enc.rpartition(" ")
+    if not sep or not _is_device_label(dev_part) or not _is_metric_token(enc_ms):
+        return None
+    tail = rest[dec_idx + len(", decoder ") :]
+    close_idx = tail.find(")")
+    if close_idx < 0:
+        return None
+    dec_tail = tail[:close_idx]
+    exact_hits = None
+    if ", exact_window_hits " in dec_tail:
+        dec_ms, _, hits_str = dec_tail.partition(", exact_window_hits ")
+        if not (hits_str.isascii() and hits_str.isdigit()):
+            return None
+        exact_hits = hits_str
+    else:
+        dec_ms = dec_tail
+    if not _is_metric_token(dec_ms):
+        return None
+    return (audio_s, total_ms, frontend_ms, dev_part, enc_ms, dec_ms, exact_hits)
+
+
 def parse_timings(log, warmups, runs):
     """Per-run (audio_s, total, frontend, device, encoder, decoder) of the measured runs in a daemon log."""
-    matches = [m.groups() for m in TIMING.finditer(log)]
+    matches = [parsed for line in log.splitlines() if (parsed := _parse_timing_line(line)) is not None]
     if len(matches) != warmups + runs:
         raise RuntimeError(f"expected {warmups + runs} timing lines, found {len(matches)}:\n{log}")
     return matches[warmups:]
 
 
-def log_number(pattern, log):
-    m = re.search(pattern, log)
-    if m is None:
-        raise RuntimeError(f"daemon log has no match for {pattern!r}:\n{log}")
-    return float(m.group(1))
+def _trailing_int_before(marker: str, log: str) -> float:
+    for line in log.splitlines():
+        idx = line.find(marker)
+        if idx < 0:
+            continue
+        prefix = line[:idx].rstrip()
+        end = len(prefix)
+        start = end
+        while start > 0 and prefix[start - 1].isascii() and prefix[start - 1].isdigit():
+            start -= 1
+        if start < end:
+            return float(prefix[start:end])
+    raise RuntimeError(f"daemon log has no integer before {marker!r}:\n{log}")
+
+
+def _int_after(prefix_marker: str, suffix_marker: str, log: str) -> float:
+    for line in log.splitlines():
+        idx = line.find(prefix_marker)
+        if idx < 0:
+            continue
+        rest = line[idx + len(prefix_marker) :]
+        val, sep, _ = rest.partition(suffix_marker)
+        if sep and val and val.isascii() and val.isdigit():
+            return float(val)
+    raise RuntimeError(f"daemon log has no integer between {prefix_marker!r} and {suffix_marker!r}:\n{log}")
 
 
 def stop_daemon(proc):
@@ -339,8 +416,8 @@ def bench_one_serial(binary, backend, precision, model, wav, warmups, runs, lang
         if proc.returncode != 0:
             raise RuntimeError(f"serial bench exited with {proc.returncode}:\n{proc.stderr}")
     metrics = parse_serial_bench_json(proc.stdout, runs=runs, voiced=voiced, require_uncached=True)
-    peak_mb = log_number(r"(\d+)\s+peak memory footprint", proc.stderr) / 2**20
-    rss_mb = log_number(r"(\d+)\s+maximum resident set size", proc.stderr) / 2**20
+    peak_mb = _trailing_int_before("peak memory footprint", proc.stderr) / 2**20
+    rss_mb = _trailing_int_before("maximum resident set size", proc.stderr) / 2**20
     for metric_name, val in (("peak_mb", peak_mb), ("rss_mb", rss_mb)):
         if not math.isfinite(val):
             raise RuntimeError(f"serial bench reported non-finite {metric_name}: {val!r}")
@@ -395,9 +472,9 @@ def bench_one(binary, backend, precision, model, wav, warmups, runs, lang="auto"
     encs = [float(m[4]) for m in matches]
     decs = [float(m[5]) for m in matches]
     exact_hits = sum(int(m[6]) for m in matches if m[6] is not None)
-    load_ms = log_number(r"loaded in (\d+) ms", log)
-    peak_mb = log_number(r"(\d+)\s+peak memory footprint", log) / 2**20
-    rss_mb = log_number(r"(\d+)\s+maximum resident set size", log) / 2**20
+    load_ms = _int_after("loaded in ", " ms", log)
+    peak_mb = _trailing_int_before("peak memory footprint", log) / 2**20
+    rss_mb = _trailing_int_before("maximum resident set size", log) / 2**20
     if not (math.isfinite(audio_s) and audio_s > 0.0):
         raise RuntimeError(f"daemon reported non-finite or non-positive audio duration {audio_s!r}")
     for metric_name, values in (

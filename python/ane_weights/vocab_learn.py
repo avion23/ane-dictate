@@ -11,7 +11,6 @@ import argparse
 import json
 import math
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -30,14 +29,79 @@ DEFAULT_OLLAMA_MODEL: str = "llama3.2"
 _CLAUDE_SETTINGS_JSON: str = '{"env":{"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE":"1"}}'
 
 _EDGE_PUNCT: str = ".,;:!?\"'()[]{}"
-_CAMEL_OR_MULTI_CAP_RE = re.compile(r"[a-z][A-Z]|[A-Z][a-z]+[A-Z]")
-_ACRONYM_RE = re.compile(r"^[A-Z]{2,}[0-9A-Z]*$")
-_HYPHEN_OR_UNDERSCORE_RE = re.compile(r"^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+$")
-_ALNUM_ID_RE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9._+-]+$")
-_ORDINAL_RE = re.compile(r"^\d+(?:st|nd|rd|th)$", re.IGNORECASE)
-_ALL_NUMERIC_RANGE_RE = re.compile(r"^\d+(?:[-_]\d+)+$")
-_SENTENCE_END_RE = re.compile(r"[.!?][\"')\]]*$")
-_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
+def _is_ascii_alnum(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum()
+
+
+def _is_ascii_lower(ch: str) -> bool:
+    return "a" <= ch <= "z"
+
+
+def _is_ascii_upper(ch: str) -> bool:
+    return "A" <= ch <= "Z"
+
+
+def _has_camel_or_multi_cap(token: str) -> bool:
+    for a, b in zip(token, token[1:], strict=False):
+        if _is_ascii_lower(a) and _is_ascii_upper(b):
+            return True
+    return False
+
+
+def _is_acronym_token(token: str) -> bool:
+    return (
+        len(token) >= 2
+        and _is_ascii_upper(token[0])
+        and _is_ascii_upper(token[1])
+        and all(_is_ascii_upper(ch) or ("0" <= ch <= "9") for ch in token[2:])
+    )
+
+
+def _split_hyphen_or_underscore(token: str) -> list[str] | None:
+    if "-" not in token and "_" not in token:
+        return None
+    parts: list[str] = []
+    start = 0
+    for i, ch in enumerate(token):
+        if ch in "-_":
+            seg = token[start:i]
+            if not seg or not all(_is_ascii_alnum(c) for c in seg):
+                return None
+            parts.append(seg)
+            start = i + 1
+    tail = token[start:]
+    if not tail or not all(_is_ascii_alnum(c) for c in tail):
+        return None
+    parts.append(tail)
+    return parts if len(parts) >= 2 else None
+
+
+def _is_alnum_id(token: str) -> bool:
+    has_alpha = False
+    has_digit = False
+    for ch in token:
+        if ch.isascii() and ch.isalpha():
+            has_alpha = True
+        elif "0" <= ch <= "9":
+            has_digit = True
+        elif ch not in "._+-":
+            return False
+    return has_alpha and has_digit
+
+
+def _is_ordinal_token(token: str) -> bool:
+    low = token.lower()
+    return len(low) >= 3 and low[-2:] in ("st", "nd", "rd", "th") and low[:-2].isascii() and low[:-2].isdigit()
+
+
+def _is_numeric_range_token(token: str) -> bool:
+    parts = _split_hyphen_or_underscore(token)
+    return parts is not None and all(p.isascii() and p.isdigit() for p in parts)
+
+
+def _ends_sentence(raw: str) -> bool:
+    trimmed = raw.rstrip("\"')]")
+    return bool(trimmed) and trimmed[-1] in ".!?"
 
 _STOPWORDS: frozenset[str] = frozenset(
     """
@@ -101,21 +165,22 @@ def _tokenize_surface(text: str) -> list[tuple[str, bool]]:
         clean = _strip_edge_token(raw)
         if clean:
             out.append((clean, at_start))
-        at_start = bool(_SENTENCE_END_RE.search(raw))
+        at_start = _ends_sentence(raw)
     return out
 
 
 def _is_domain_token(token: str, *, at_sentence_start: bool = False, text_is_all_caps: bool = False) -> bool:
     """True when ``token`` is a domain term, proper noun, acronym, camelCase, or hyphenated identifier."""
-    if len(token) < 2 or _ORDINAL_RE.match(token) or _ALL_NUMERIC_RANGE_RE.match(token):
+    if len(token) < 2 or _is_ordinal_token(token) or _is_numeric_range_token(token):
         return False
-    if _CAMEL_OR_MULTI_CAP_RE.search(token):
+    if _has_camel_or_multi_cap(token):
         return True
-    if _HYPHEN_OR_UNDERSCORE_RE.match(token):
-        return not all(part.lower() in _STOPWORDS for part in re.split(r"[-_]", token))
-    if _ALNUM_ID_RE.match(token):
+    parts = _split_hyphen_or_underscore(token)
+    if parts is not None:
+        return not all(part.lower() in _STOPWORDS for part in parts)
+    if _is_alnum_id(token):
         return True
-    if not text_is_all_caps and _ACRONYM_RE.match(token):
+    if not text_is_all_caps and _is_acronym_token(token):
         return True
     if token[0].isupper() and any(ch.islower() for ch in token[1:]):
         low = token.lower()
@@ -373,8 +438,15 @@ def heuristic_extract_vocab(
 
 def _strip_code_fences(raw: str) -> str:
     stripped = raw.strip()
-    match = _CODE_FENCE_RE.match(stripped)
-    return match.group(1).strip() if match else stripped
+    if stripped.startswith("```"):
+        nl = stripped.find("\n")
+        if nl != -1:
+            lang_tag = stripped[3:nl].strip().lower()
+            if lang_tag in ("", "json"):
+                end_fence = stripped.rfind("\n```")
+                if end_fence >= nl and stripped[end_fence + 4 :].strip() == "":
+                    return stripped[nl + 1 : end_fence].strip()
+    return stripped
 
 
 def _validate_llm_vocab_payload(raw_text: str, default_boost: float) -> dict[str, Any]:

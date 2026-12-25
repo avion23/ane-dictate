@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import math
 import mmap
-import re
 import resource
 import sys
 import time
@@ -51,15 +50,16 @@ from ane_weights.cohere.spec import (
     validate_matrix8_control_token_vitality,
 )
 from ane_weights.mil_audit import (
-    MIL_FUNC_HEADER_RE,
-    MIL_FUNC_RETURN_RE,
-    MIL_NAME_RE,
-    MIL_SCALAR_RE,
+    _extract_mil_name,
+    _iter_mil_scalar_vals,
+    _strip_leading_type,
     decode_milblob_tensor,
     index_milblob_v2,
     mil_arg_vars,
     mil_blob_args,
     parse_mil_float,
+    parse_mil_func_header,
+    parse_mil_func_return,
     parse_mil_functions,
     verify_milblob_binding,
 )
@@ -73,12 +73,77 @@ from ane_weights.safetensors_io import (
     sha256_file,
 )
 
-_MIL_PARAM_RE = re.compile(r"tensor<(?P<dtype>\w+),\s*\[(?P<shape>[^\]]*)\]>\s+(?P<name>\w+)")
-_MIL_MULTI_OUT_STMT_RE = re.compile(
-    r"^\s*\(?(?P<lhs>(?:(?:tensor<[^>]+>|\w+)\s+\w+\s*,\s*)+(?:tensor<[^>]+>|\w+)\s+\w+)\)?\s*=\s*"
-    r"(?P<op>\w+)\((?P<args>.*)\)\[(?P<attrs>.*)\];\s*$"
-)
-_MIL_LHS_VAR_RE = re.compile(r"(?:tensor<[^>]+>|\w+)\s+(?P<var>\w+)")
+
+def _parse_mil_params(params_str: str) -> dict[str, tuple[str, tuple[int, ...]]]:
+    params: dict[str, tuple[str, tuple[int, ...]]] = {}
+    start = 0
+    while True:
+        pos = params_str.find("tensor<", start)
+        if pos < 0:
+            return params
+        close_gt = params_str.find(">", pos + 7)
+        if close_gt < 0:
+            return params
+        inner = params_str[pos + 7 : close_gt]
+        dt_part, sep, sh_part = inner.partition(",")
+        dtype = dt_part.strip()
+        sh_s = sh_part.strip()
+        if sep and sh_s.startswith("[") and sh_s.endswith("]"):
+            shape_txt = sh_s[1:-1].strip()
+            shape = tuple(int(s.strip()) for s in shape_txt.split(",") if s.strip()) if shape_txt else ()
+            rest = params_str[close_gt + 1 :].lstrip()
+            j = 0
+            while j < len(rest) and ((rest[j].isascii() and rest[j].isalnum()) or rest[j] == "_"):
+                j += 1
+            if j > 0:
+                params[rest[:j]] = (dtype, shape)
+        start = close_gt + 1
+
+
+def _parse_multi_out_stmt(line: str) -> tuple[list[str], str, str, str] | None:
+    stripped = line.strip()
+    if not stripped.endswith("];"):
+        return None
+    eq_idx = stripped.find("=")
+    if eq_idx < 0:
+        return None
+    lhs = stripped[:eq_idx].strip()
+    if lhs.startswith("(") and lhs.endswith(")"):
+        lhs = lhs[1:-1].strip()
+    if "," not in lhs:
+        return None
+    # Split LHS by top-level commas (outside `tensor<...>`).
+    items: list[str] = []
+    depth = 0
+    seg_start = 0
+    for idx, ch in enumerate(lhs):
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            items.append(lhs[seg_start:idx].strip())
+            seg_start = idx + 1
+    items.append(lhs[seg_start:].strip())
+    if len(items) < 2:
+        return None
+    out_vars: list[str] = []
+    for item in items:
+        var = _strip_leading_type(item)
+        if not var or not all((c.isascii() and c.isalnum()) or c == "_" for c in var):
+            return None
+        out_vars.append(var)
+    rhs = stripped[eq_idx + 1 :].lstrip()
+    paren_idx = rhs.find("(")
+    if paren_idx <= 0:
+        return None
+    op = rhs[:paren_idx].strip()
+    if not op or not all((c.isascii() and c.isalnum()) or c == "_" for c in op):
+        return None
+    close_paren = rhs.rfind(")[")
+    if close_paren < paren_idx:
+        return None
+    return (out_vars, op, rhs[paren_idx + 1 : close_paren], rhs[close_paren + 2 : -2])
 
 
 def augment_multi_output_mil_statements(
@@ -92,36 +157,61 @@ def augment_multi_output_mil_statements(
     with mil_path.open("r", encoding="utf-8") as fh:
         for raw_line in fh:
             line = raw_line.rstrip("\r\n")
-            if "func" in line and (hm := MIL_FUNC_HEADER_RE.match(line)) is not None:
-                cur_name = hm.group("name")
+            if "func" in line and (hm := parse_mil_func_header(line)) is not None:
+                cur_name = hm[0]
                 continue
-            if "->" in line and MIL_FUNC_RETURN_RE.match(line) is not None:
+            if "->" in line and parse_mil_func_return(line) is not None:
                 cur_name = None
                 continue
             if cur_name is None or "=" not in line or "," not in line:
                 continue
-            mm = _MIL_MULTI_OUT_STMT_RE.match(line)
+            mm = _parse_multi_out_stmt(line)
             if mm is None:
                 continue
-            out_vars = [vm.group("var") for vm in _MIL_LHS_VAR_RE.finditer(mm.group("lhs"))]
-            if len(out_vars) < 2:
-                continue
-            op, args, attrs = mm.group("op", "args", "attrs")
-            nm = MIL_NAME_RE.search(attrs) if "name" in attrs else None
-            op_name = nm.group(1) if nm is not None else out_vars[0]
+            out_vars, op, args, attrs = mm
+            nm = _extract_mil_name(attrs) if "name" in attrs else None
+            op_name = nm if nm is not None else out_vars[0]
             _, ops_by_name, vars_by_name, _ = functions[cur_name]
             if op_name in ops_by_name or any(v in vars_by_name for v in out_vars):
                 raise ValueError(f"{mil_path}: duplicate multi-output MIL definition {op_name!r} in func {cur_name!r}")
             ops_by_name[op_name] = (op, out_vars[0], args, attrs)
             for v in out_vars:
                 vars_by_name[v] = (op, op_name, args, attrs)
-_SINGLE_STAGE_ENC_RE = re.compile(r"^encoder_t(?P<cap>\d+)\.mlmodelc$")
-_MULTI_STAGE_ENC_RE = re.compile(r"^encoder_s(?P<stage>\d+)_t(?P<cap>\d+)\.mlmodelc$")
-_MULTIFUNC_SINGLE_ENC_RE = re.compile(r"^encoder\.mlmodelc$")
-_MULTIFUNC_MULTI_ENC_RE = re.compile(r"^encoder_s(?P<stage>\d+)\.mlmodelc$")
-_MIL_FUNC_BUCKET_RE = re.compile(r"^t(?P<cap>\d+)$")
+
+
+def _parse_uint_token(s: str) -> int | None:
+    return int(s) if (s and s.isascii() and s.isdigit()) else None
+
+
+def _parse_stage_dir_name(name: str) -> tuple[str, int | None, int | None] | None:
+    if name == "encoder.mlmodelc":
+        return ("mf_single", None, None)
+    if not name.endswith(".mlmodelc"):
+        return None
+    stem = name[: -len(".mlmodelc")]
+    if stem.startswith("encoder_t"):
+        cap = _parse_uint_token(stem[len("encoder_t") :])
+        return ("single", None, cap) if cap is not None else None
+    if stem.startswith("encoder_s"):
+        body = stem[len("encoder_s") :]
+        if "_t" in body:
+            s_str, _, t_str = body.partition("_t")
+            s_idx, cap = _parse_uint_token(s_str), _parse_uint_token(t_str)
+            return ("multi", s_idx, cap) if (s_idx is not None and cap is not None) else None
+        s_idx = _parse_uint_token(body)
+        return ("mf_multi", s_idx, None) if s_idx is not None else None
+    return None
+
+
+def _parse_byte_piece(piece: str) -> int | None:
+    if len(piece) == 6 and piece.startswith("<0x") and piece.endswith(">"):
+        hx = piece[3:5]
+        if all(ch in "0123456789ABCDEFabcdef" for ch in hx):
+            return int(hx, 16)
+    return None
+
+
 _COHERE_MIL_RMSNORM_SITES: tuple[str, ...] = ("n1", "na", "nc", "n2")
-_BYTE_PIECE_RE = re.compile(r"^<0x([0-9A-Fa-f]{2})>$")
 _STANDALONE_MAX_WER_PCT: float = 25.0
 
 
@@ -655,10 +745,7 @@ def audit_cohere_mlmodelc_stage(
     if function_name not in functions:
         raise ValueError(f"{stage_label}: missing `func {function_name}(...)` signature in model.mil")
     params_str, ops_by_name, vars_by_name, ret_var = functions[function_name]
-    params: dict[str, tuple[str, tuple[int, ...]]] = {}
-    for pm in _MIL_PARAM_RE.finditer(params_str):
-        shape = tuple(int(s.strip()) for s in pm.group("shape").split(",") if s.strip())
-        params[pm.group("name")] = (pm.group("dtype"), shape)
+    params = _parse_mil_params(params_str)
     expected_params = {
         "x": ("fp16", (1, cfg.enc_hidden, 1, t_cap)),
         "attn_mask": ("fp16", (1, 1, 1, t_cap)),
@@ -708,11 +795,11 @@ def audit_cohere_mlmodelc_stage(
             if var_name not in vars_by_name or vars_by_name[var_name][0] != "const":
                 raise ValueError(f"{mlmodelc_dir.name}: {what} missing scalar const")
             c_attrs = vars_by_name[var_name][3]
-            sm = MIL_SCALAR_RE.search(c_attrs)
-            if sm is not None:
-                val = parse_mil_float(sm.group("val"))
+            scalars = _iter_mil_scalar_vals(c_attrs)
+            if scalars:
+                val = parse_mil_float(scalars[0][1])
                 if not math.isfinite(val):
-                    raise ValueError(f"{mlmodelc_dir.name}: {what} has non-finite scalar {sm.group('val')!r}")
+                    raise ValueError(f"{mlmodelc_dir.name}: {what} has non-finite scalar {scalars[0][1]!r}")
                 return val
             c_blobs = mil_blob_args(c_attrs)
             if "val" in c_blobs:
@@ -1074,43 +1161,48 @@ def discover_cohere_bundle_stages(
     for entry in sorted(bundle_dir.iterdir()):
         if not entry.is_dir() or not entry.name.endswith(".mlmodelc"):
             continue
-        m_single = _SINGLE_STAGE_ENC_RE.match(entry.name)
-        m_multi = _MULTI_STAGE_ENC_RE.match(entry.name)
-        m_mf_single = _MULTIFUNC_SINGLE_ENC_RE.match(entry.name)
-        m_mf_multi = _MULTIFUNC_MULTI_ENC_RE.match(entry.name)
-        if m_single is not None:
+        parsed_dir = _parse_stage_dir_name(entry.name)
+        if parsed_dir is None:
+            continue
+        kind, s_parsed, cap_parsed = parsed_dir
+        if kind == "single":
             if n_stages != 1:
                 raise ValueError(
                     f"{bundle_dir}: found single-stage {entry.name} but config requires {n_stages} stages"
                 )
             has_single_fn = True
-            cap = int(m_single.group("cap"))
-            found.setdefault(cap, {})[0] = (entry, "main")
-        elif m_multi is not None:
+            if cap_parsed is None:
+                raise ValueError(f"{bundle_dir}: invalid single-stage name {entry.name}")
+            found.setdefault(cap_parsed, {})[0] = (entry, "main")
+        elif kind == "multi":
             if n_stages == 1:
                 raise ValueError(
                     f"{bundle_dir}: found multi-stage {entry.name} but config requires 1 stage"
                 )
             has_single_fn = True
-            s_idx = int(m_multi.group("stage"))
-            cap = int(m_multi.group("cap"))
-            found.setdefault(cap, {})[s_idx] = (entry, "main")
-        elif m_mf_single is not None or m_mf_multi is not None:
-            if m_mf_single is not None and n_stages != 1:
+            if s_parsed is None or cap_parsed is None:
+                raise ValueError(f"{bundle_dir}: invalid multi-stage name {entry.name}")
+            found.setdefault(cap_parsed, {})[s_parsed] = (entry, "main")
+        elif kind in ("mf_single", "mf_multi"):
+            if kind == "mf_single" and n_stages != 1:
                 raise ValueError(
                     f"{bundle_dir}: found single-stage {entry.name} but config requires {n_stages} stages"
                 )
-            if m_mf_multi is not None and n_stages == 1:
+            if kind == "mf_multi" and n_stages == 1:
                 raise ValueError(
                     f"{bundle_dir}: found multi-stage {entry.name} but config requires 1 stage"
                 )
             has_multi_fn = True
-            s_idx = 0 if m_mf_single is not None else int(m_mf_multi.group("stage"))
+            s_idx = 0 if kind == "mf_single" else int(s_parsed or 0)
             mil_path = entry / "model.mil"
             if not mil_path.is_file():
                 raise FileNotFoundError(f"Missing {mil_path}")
             fn_names = sorted(parse_mil_functions(mil_path))
-            bucket_fns = [(int(m.group("cap")), fn) for fn in fn_names if (m := _MIL_FUNC_BUCKET_RE.match(fn))]
+            bucket_fns = [
+                (int(fn[1:]), fn)
+                for fn in fn_names
+                if fn.startswith("t") and fn[1:].isascii() and fn[1:].isdigit()
+            ]
             if not bucket_fns:
                 raise ValueError(f"{entry}: MultiFunction model.mil defines no t<N> functions (found {fn_names})")
             for cap, fn in bucket_fns:
@@ -1278,12 +1370,11 @@ def validate_cohere_vocab(
     byte_pieces: dict[int, int] = {}
     for tid, piece in enumerate(pieces):
         if piece.startswith("<0x") and piece.endswith(">"):
-            m_hex = _BYTE_PIECE_RE.match(piece)
-            if m_hex is None:
+            bval = _parse_byte_piece(piece)
+            if bval is None:
                 raise ValueError(f"{vocab_path}: malformed <0xHH> byte piece {piece!r} at id {tid}")
             if tid in special_id_set:
                 raise ValueError(f"{vocab_path}: byte piece {piece!r} (id {tid}) must not be in special_ids")
-            bval = int(m_hex.group(1), 16)
             if bval in byte_pieces:
                 raise ValueError(
                     f"{vocab_path}: duplicate <0xHH> byte piece for 0x{bval:02X} at ids {byte_pieces[bval]} and {tid}"

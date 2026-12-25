@@ -260,8 +260,8 @@ def test_offline_corpus_generation_and_closed_loop_scoring(tmp_path: Path) -> No
     numbers = summary["categories"]["numbers_dates_currency"]
     assert 0.0 < numbers["tech_recall_pct"] < 100.0 and numbers["cer_pct"] > numbers["norm_cer_pct"] == 0.0
     assert summary["categories"]["technical_dictation"]["tech_recall_pct"] == 100.0
-    assert summary["categories"]["technical_dictation"]["punct_f1_pct"] == 100.0
-    assert summary["categories"]["conversational_pauses"]["punct_f1_pct"] < 100.0
+    assert summary["categories"]["technical_dictation"]["aligned_punct_f1_pct"] == 100.0
+    assert summary["categories"]["conversational_pauses"]["aligned_punct_f1_pct"] < 100.0
     assert summary["mean_commit_lag_ms"] == summary["p90_commit_lag_ms"] == 500.0
     assert 0.0 < summary["ece"] < 0.2  # 0.9 confident on words that are nearly all right
     assert summary["wall_ms"] == 20.0 * len(items)

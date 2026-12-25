@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import re
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +22,6 @@ from ane_weights import asr_metrics as am
 from ane_weights import statistics as st
 
 CLI_DESCRIPTION = "Paired non-parametric statistical comparison, BH-FDR slice audit & power analysis across eval JSONs"
-_SNR_CAT_RE = re.compile(r"^snr_(?P<minus>m)?(?P<db>\d+)db$")
 _PROTECTED_SLICE_NAMES: frozenset[str] = frozenset(
     {"quiet_dropoff", "noisy_snr12_dc", "reverb_rt60_450ms", "clause_pauses_breaths", "severe_noise"}
 )
@@ -106,10 +104,14 @@ def _clip_lags_ms(row: dict[str, Any], clip_key: str, side: str) -> list[float] 
 
 
 def _is_severe_noise_category(cat: str) -> bool:
-    m = _SNR_CAT_RE.match(cat)
-    if m is None:
+    if not (cat.startswith("snr_") and cat.endswith("db")):
         return False
-    db = -int(m.group("db")) if m.group("minus") else int(m.group("db"))
+    body = cat[4:-2]
+    neg = body.startswith("m")
+    digits = body[1:] if neg else body
+    if not digits or not digits.isascii() or not digits.isdigit():
+        return False
+    db = -int(digits) if neg else int(digits)
     return db <= 0
 
 
@@ -147,9 +149,6 @@ _REFRESHED_SCORE_KEYS: tuple[str, ...] = (
     "norm_char_errors",
     "tech_ref",
     "tech_hit",
-    "punct_ref",
-    "punct_hyp",
-    "punct_tp",
     "aligned_punct_ref",
     "aligned_punct_hyp",
     "aligned_punct_tp",
@@ -505,13 +504,6 @@ def compare_scored_items(
             _arr(sp_b, "tech_hit"),
             _arr(sp_b, "tech_ref"),
             30,
-        ),
-        "punct_f1_pct": _boot(
-            2.0 * _arr(sp_a, "punct_tp"),
-            _arr(sp_a, "punct_ref") + _arr(sp_a, "punct_hyp"),
-            2.0 * _arr(sp_b, "punct_tp"),
-            _arr(sp_b, "punct_ref") + _arr(sp_b, "punct_hyp"),
-            40,
         ),
         "aligned_punct_f1_pct": _boot(
             2.0 * _arr(sp_a, "aligned_punct_tp"),
@@ -1032,7 +1024,6 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         ("open_asr_wer_pct", "OpenASR WER %", "%"),
         ("norm_cer_pct", "Norm CER %", "%"),
         ("tech_recall_pct", "Tech Recall %", "%"),
-        ("punct_f1_pct", "Bag PunctF1 (diag)", ""),
         ("aligned_punct_f1_pct", "Aligned PunctF1", ""),
         ("question_f1_pct", "Question '?' F1", ""),
     )

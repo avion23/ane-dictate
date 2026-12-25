@@ -93,7 +93,6 @@ def test_multilingual_detect_and_invalid_language_rejection() -> None:
 def test_positional_aligned_punct_catches_misplaced_marks_and_tracks_questions() -> None:
     ref = "One, two three. Really? Yes!"
     misplaced_comma = "One two, three. Really? Yes!"
-    assert am.punct_f1_counts("One, two three.", "One two, three.") == (2, 2, 2)
     aligned = am.aligned_punct_counts(ref, misplaced_comma)
     assert aligned[","] == (0, 1, 1)
     assert aligned["."] == (1, 1, 1)
