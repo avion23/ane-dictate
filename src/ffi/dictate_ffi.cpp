@@ -602,7 +602,7 @@ struct alignas(128) dictate_engine_c {
                 append_committed(step.typed, src, step.typed_word_begin, step.typed_word_end);
             }
             if (stream.offset() > offset_before_step) {
-                if (stream.agreement().committed.empty()) {
+                if (stream.agreement().committed.empty() && !stream.has_cut_echo_guard()) {
                     reconcile_byte_offset = session_committed.size();
                     reconcile_conf_offset = session_committed_confs.size();
                     can_reconcile_current_window = true;
@@ -1377,39 +1377,43 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
                 engine->reconcile_byte_offset <= engine->session_committed.size() &&
                 engine->reconcile_conf_offset <= engine->session_committed_confs.size()) {
                 const size_t tail_conf_count = engine->session_committed_confs.size() - engine->reconcile_conf_offset;
-                if (full_words.size() + 1 >= tail_conf_count) {
+                const std::string full_joined = join_words(full_words);
+                const auto full_tokens = split_words(full_joined);
+                if (full_tokens.size() + 1 >= tail_conf_count) {
                     std::string_view tail_view_str =
                         std::string_view(engine->session_committed).substr(engine->reconcile_byte_offset);
                     while (!tail_view_str.empty() && tail_view_str.front() == ' ')
                         tail_view_str.remove_prefix(1);
                     const auto prev_words = split_words(tail_view_str);
-                    const std::string full_joined = join_words(full_words);
                     // Conservation guard: never replace a non-empty committed transcript with one dropping > 25% of
                     // the committed word count (e.g. a mid-sentence code-switch pass that dropped L1 or L2).
-                    const bool shrinks_severely = !prev_words.empty() && full_words.size() * 4 < prev_words.size() * 3;
+                    const bool shrinks_severely = !prev_words.empty() && full_tokens.size() * 4 < prev_words.size() * 3;
                     if (!shrinks_severely) {
                         if (full_joined != tail_view_str) {
-                            const size_t min_n = std::min(prev_words.size(), full_words.size());
+                            const size_t min_n = std::min(prev_words.size(), full_tokens.size());
                             size_t pref = 0;
-                            while (pref < min_n && prev_words[pref] == full_words[pref].text)
+                            while (pref < min_n && prev_words[pref] == full_tokens[pref])
                                 ++pref;
                             size_t suff = 0;
                             while (suff < (min_n - pref) &&
                                    prev_words[prev_words.size() - 1 - suff] ==
-                                       full_words[full_words.size() - 1 - suff].text)
+                                       full_tokens[full_tokens.size() - 1 - suff])
                                 ++suff;
                             engine->metrics.stop_reconciled_words =
-                                uint64_t(std::max(prev_words.size() - pref - suff, full_words.size() - pref - suff));
+                                uint64_t(std::max(prev_words.size() - pref - suff, full_tokens.size() - pref - suff));
                             std::string rebuilt = engine->session_committed.substr(0, engine->reconcile_byte_offset);
                             if (!rebuilt.empty() && rebuilt.back() != ' ' && !full_joined.empty())
                                 rebuilt.push_back(' ');
                             rebuilt.append(full_joined);
                             engine->session_committed = std::move(rebuilt);
                         }
-                        engine->session_committed_confs.resize(engine->reconcile_conf_offset + full_words.size());
-                        for (size_t i = 0; i < full_words.size(); ++i) {
-                            engine->session_committed_confs[engine->reconcile_conf_offset + i] =
-                                std::clamp(full_words[i].confidence, 0.f, 1.f);
+                        engine->session_committed_confs.resize(engine->reconcile_conf_offset);
+                        engine->session_committed_confs.reserve(engine->reconcile_conf_offset + full_tokens.size());
+                        for (const auto &w : full_words) {
+                            const float conf = std::clamp(w.confidence, 0.f, 1.f);
+                            const size_t n_tok = split_words(w.text).size();
+                            for (size_t k = 0; k < n_tok; ++k)
+                                engine->session_committed_confs.push_back(conf);
                         }
                     }
                 }

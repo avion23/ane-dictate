@@ -390,6 +390,8 @@ constexpr bool did_chain_fall_back_to_cpu(size_t initial_e5, size_t final_e5, si
                                           uint64_t final_fp, bool any_stage_fp_jump) noexcept {
     if (final_e5 == 0)
         return true;
+    if (initial_e5 < stage_count && final_e5 < stage_count)
+        return true;
     if (any_stage_fp_jump && (final_e5 < initial_e5 || (final_e5 - initial_e5) < stage_count))
         return true;
     return did_stage_fall_back_to_cpu(initial_e5, final_e5, initial_fp, final_fp);
@@ -397,6 +399,8 @@ constexpr bool did_chain_fall_back_to_cpu(size_t initial_e5, size_t final_e5, si
 
 static_assert(did_chain_fall_back_to_cpu(0, 0, 3, 100ULL << 20, 110ULL << 20, false));
 static_assert(did_chain_fall_back_to_cpu(0, 2, 3, 100ULL << 20, 900ULL << 20, true));
+static_assert(did_chain_fall_back_to_cpu(0, 5, 6, 100ULL << 20, 250ULL << 20, false));
+static_assert(!did_chain_fall_back_to_cpu(0, 6, 6, 100ULL << 20, 250ULL << 20, false));
 static_assert(!did_chain_fall_back_to_cpu(0, 3, 3, 100ULL << 20, 900ULL << 20, true));
 static_assert(!did_chain_fall_back_to_cpu(3, 3, 3, 100ULL << 20, 160ULL << 20, false));
 static_assert(did_chain_fall_back_to_cpu(3, 3, 3, 100ULL << 20, 500ULL << 20, false));

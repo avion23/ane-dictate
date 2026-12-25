@@ -208,6 +208,7 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
             });
         }
 #if !TARGET_OS_SIMULATOR
+        const size_t stage_before_e5 = !fast_warm ? count_compiled_e5_bundles(os_ver) : 0;
         const uint64_t stage_before_fp = darwin_phys_footprint_bytes();
 #endif
 #endif
@@ -284,18 +285,22 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
         if (opts.progress)
             opts.progress->stage_finished(was_warm);
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+        const size_t stage_after_e5 = !fast_warm ? count_compiled_e5_bundles(os_ver) : 0;
         const uint64_t stage_loaded_fp = darwin_phys_footprint_bytes();
-        if (stage_before_fp > 0 && stage_loaded_fp > stage_before_fp + e5rt::kCpuFallbackFootprintDeltaBytes) {
+        const bool stage_fp_jumped =
+            stage_before_fp > 0 && stage_loaded_fp > stage_before_fp + e5rt::kCpuFallbackFootprintDeltaBytes;
+        if (stage_fp_jumped) {
             any_stage_fp_jump = true;
-            if (!fast_warm) {
-                @autoreleasepool {
-                    chain.stages.clear();
-                    release_chain_io(chain);
-                }
-                malloc_zone_pressure_relief(nullptr, 0);
-                sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/false, os_ver, vault_root);
-                throw_ane_cpu_fallback_error();
+        }
+        if (!fast_warm &&
+            e5rt::did_stage_fall_back_to_cpu(stage_before_e5, stage_after_e5, stage_before_fp, stage_loaded_fp)) {
+            @autoreleasepool {
+                chain.stages.clear();
+                release_chain_io(chain);
             }
+            malloc_zone_pressure_relief(nullptr, 0);
+            sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/false, os_ver, vault_root);
+            throw_ane_cpu_fallback_error();
         }
 #endif
         ++k;

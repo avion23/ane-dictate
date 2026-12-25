@@ -425,6 +425,8 @@ class LiveStream {
     std::vector<float> conditioned_window(const float *window, size_t window_len) const;
     // Releases reusable conditioned-window scratch capacity when a session goes idle.
     void trim_scratch() noexcept { std::vector<float>().swap(conditioned_buf_); }
+    // True while cut-boundary echo suppression is active after a mid-speech window cut.
+    bool has_cut_echo_guard() const noexcept { return cut_echo_count_ > 0; }
 
     // Inspects `window` (= recorded samples from `offset()` up to current sample count `offset_ + window_len`).
     // May advance `offset()` when discarding leading silence or a settled pause, and types what the cached transcript

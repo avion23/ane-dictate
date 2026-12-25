@@ -2313,6 +2313,126 @@ int main() {
         dictate_poll_snapshot_free(&fin);
         dictate_engine_destroy(eng);
     }
+    // P1-6a: Stop-time reconciliation with multi-word Word.text (e.g. hotword replacement "New York")
+    // MUST keep committed_confidence_count equal to whitespace-split token count of committed_text.
+    {
+        class MultiWordReconcileMock final : public dictate::Transcriber {
+            int calls_ = 0;
+          public:
+            const char *encoder_device() const override { return "MultiWordReconcileMock"; }
+          protected:
+            std::string transcribe(const float *, size_t, dictate::Language) override { return ""; }
+            std::vector<dictate::Word> transcribe_words(const float *, size_t n, dictate::Language) override {
+                ++calls_;
+                if (n < 16000 && calls_ < 4) {
+                    return {
+                        {"visit", 0, 3200, 0.96f, 0.9f},
+                        {"new", 3200, 6400, 0.92f, 0.8f},
+                        {"york", 6400, 9600, 0.91f, 0.8f},
+                    };
+                }
+                return {
+                    {"visit", 0, 3200, 0.98f, 0.95f},
+                    {"New York", 3200, 9600, 0.88f, 0.85f},
+                    {"today.", 9600, 12800, 0.97f, 0.92f},
+                };
+            }
+        };
+        auto tr = std::make_unique<MultiWordReconcileMock>();
+        dictate_engine_c *eng = dictate_engine_create();
+        dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+        char err[256]{};
+        dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0,
+              "start stream for multi-word reconcile confidence parity");
+        std::vector<float> voiced(1600);
+        for (size_t i = 0; i < voiced.size(); ++i)
+            voiced[i] = (i & 1u) ? 0.2f : -0.2f;
+        for (size_t t = 0; t < 12; ++t) {
+            dictate_engine_push_audio(eng, voiced.data(), voiced.size(), 0.2f);
+            dictate_poll_snapshot_c snap{};
+            dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
+            dictate_poll_snapshot_free(&snap);
+        }
+        dictate_poll_snapshot_c fin{};
+        dictate_engine_stop_stream(eng, &fin);
+        const std::string text = fin.committed_text ? fin.committed_text : "";
+        size_t ws_tokens = 0;
+        bool in_tok = false;
+        for (char c : text) {
+            const bool ws = (c == ' ' || c == '\t' || c == '\n' || c == '\r');
+            if (!ws && !in_tok) {
+                ++ws_tokens;
+                in_tok = true;
+            } else if (ws) {
+                in_tok = false;
+            }
+        }
+        check(text == "visit New York today." && fin.committed_confidence_count == ws_tokens &&
+                  fin.committed_confidence_count == 4u &&
+                  fin.committed_confidences &&
+                  std::fabs(fin.committed_confidences[1] - 0.88f) < 1e-5f &&
+                  std::fabs(fin.committed_confidences[2] - 0.88f) < 1e-5f,
+              "stop_stream reconciliation expands multi-word Word.text confidences per whitespace token");
+        dictate_poll_snapshot_free(&fin);
+        dictate_engine_destroy(eng);
+    }
+    // P1-6b: Mid-speech code-switch prefix-drop cut activates cut_echo_guard and clears agreement().committed;
+    // stop_stream MUST disable reconciliation across that cut so seam echo words are not duplicated.
+    {
+        class CutEchoNoReconcileMock final : public dictate::Transcriber {
+            bool saw_after_cut_ = false;
+          public:
+            const char *encoder_device() const override { return "CutEchoMock"; }
+          protected:
+            std::string transcribe(const float *, size_t, dictate::Language) override { return ""; }
+            std::vector<dictate::Word> transcribe_words(const float *, size_t n, dictate::Language) override {
+                if (!saw_after_cut_ && n <= 48000) {
+                    return {
+                        {"hello", 1600, 12000, 0.96f, 0.9f},
+                        {"world", 12000, 22400, 0.96f, 0.9f},
+                    };
+                }
+                if (!saw_after_cut_ && n > 48000) {
+                    // Two consecutive ticks starting well after frontier=22400 trigger code-switch prefix-drop cut
+                    // (clearing agreement_.committed and arming cut_echo_count_ > 0).
+                    return {
+                        {"next", 30000, 38000, 0.96f, 0.9f},
+                        {"phrase", 38000, 46000, 0.96f, 0.9f},
+                    };
+                }
+                saw_after_cut_ = true;
+                return {
+                    {"world", 1000, 6000, 0.98f, 0.9f},
+                    {"next", 6000, 12000, 0.98f, 0.9f},
+                    {"phrase", 12000, 18000, 0.98f, 0.9f},
+                };
+            }
+        };
+        auto tr = std::make_unique<CutEchoNoReconcileMock>();
+        dictate_engine_c *eng = dictate_engine_create();
+        dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+        char err[256]{};
+        dictate_model_destroy(exchange_raw(eng, model, err, sizeof(err)));
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0,
+              "start stream for cut-echo non-reconcile guard");
+        std::vector<float> voiced(1600);
+        for (size_t i = 0; i < voiced.size(); ++i)
+            voiced[i] = (i & 1u) ? 0.2f : -0.2f;
+        for (size_t t = 0; t < 38; ++t) {
+            dictate_engine_push_audio(eng, voiced.data(), voiced.size(), 0.2f);
+            dictate_poll_snapshot_c snap{};
+            dictate_engine_poll_stream(eng, 0u, nullptr, &snap);
+            dictate_poll_snapshot_free(&snap);
+        }
+        dictate_poll_snapshot_c fin{};
+        dictate_engine_stop_stream(eng, &fin);
+        const std::string text = fin.committed_text ? fin.committed_text : "";
+        check(fin.stop_reconciled_words == 0u && text.find("world world") == std::string::npos,
+              "stop_stream disables reconciliation when cut_echo_guard is active (zero seam echo duplication)");
+        dictate_poll_snapshot_free(&fin);
+        dictate_engine_destroy(eng);
+    }
     {
         class DraftTelemetryMockTranscriber final : public dictate::Transcriber {
             uint64_t call_idx_ = 0;
