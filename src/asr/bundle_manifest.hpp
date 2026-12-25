@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -10,6 +11,24 @@
 namespace dictate {
 
 enum class ModelFamily : uint8_t { cohere };
+
+enum class ManifestErrorKind : uint8_t {
+    invalid,
+    unsafe_path,
+    missing_precision,
+    missing_files,
+    retired_precision,
+};
+
+class ManifestParseError final : public std::runtime_error {
+  public:
+    ManifestParseError(ManifestErrorKind kind, const std::string &msg)
+        : std::runtime_error(msg), kind_(kind) {}
+    ManifestErrorKind kind() const noexcept { return kind_; }
+
+  private:
+    ManifestErrorKind kind_;
+};
 
 enum class EncoderLayout : uint8_t {
     single_bucket,     // encoder_t112.mlmodelc alone

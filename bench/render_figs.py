@@ -6,8 +6,8 @@
 
 Usage, from the repository root::
 
-    uv run bench/render_figs.py          # regenerate assets/perf-{latency,accuracy}-{light,dark}.svg
-    uv run bench/render_figs.py --check  # exit 1 when a committed SVG differs from a fresh render
+    python3.13 bench/render_figs.py          # regenerate assets/perf-{latency,accuracy}-{light,dark}.svg
+    python3.13 bench/render_figs.py --check  # exit 1 when a committed SVG differs from a fresh render
 
 Output is byte-reproducible: text is written as glyph paths (``svg.fonttype = "path"``) in
 matplotlib's bundled DejaVu Sans, clip-path ids are salted (``svg.hashsalt``) and the ``Date``
@@ -843,7 +843,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.check and stale:
         names = ", ".join(str(path) for path in stale)
         print(f"\n{len(stale)} of {len(rendered)} SVGs differ from {RESULTS_JSON.relative_to(ROOT)}: {names}")
-        print("Run: uv run bench/render_figs.py")
+        print("Run: python3.13 bench/render_figs.py")
         return 1
     if args.check:
         print(f"\nAll {len(rendered)} SVGs match {RESULTS_JSON.relative_to(ROOT)} exactly.")

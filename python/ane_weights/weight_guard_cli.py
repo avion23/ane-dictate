@@ -31,6 +31,7 @@ from ane_weights.safetensors_io import (
     STOCK_SAFETENSORS_NAME,
     read_safetensors_header,
     read_safetensors_metadata,
+    rewrite_safetensors_preserving_bytes,
     sha256_file,
 )
 
@@ -1154,36 +1155,19 @@ def _save_safetensors_preserving_untouched(
     dst_path: Path,
     updated_f32: Mapping[str, np.ndarray],
 ) -> None:
-    header, data_offset = read_safetensors_header(src_path)
+    header, _data_offset = read_safetensors_header(src_path)
     meta = read_safetensors_metadata(src_path)
-    raw = src_path.read_bytes()
-    entries = {k: v for k, v in header.items() if k != "__metadata__"}
-
-    new_header: dict[str, Any] = {}
-    if meta:
-        new_header["__metadata__"] = {k: meta[k] for k in sorted(meta)}
-    chunks: list[bytes] = []
-    cursor = 0
-    for name in entries:
-        spec = entries[name]
-        dtype = str(spec["dtype"])
-        shape = [int(d) for d in spec["shape"]]
-        if name in updated_f32:
-            payload = _encode_st_tensor_bytes(updated_f32[name], dtype)
-        else:
-            lo, hi = (int(x) for x in spec["data_offsets"])
-            payload = raw[data_offset + lo : data_offset + hi]
-        end = cursor + len(payload)
-        new_header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [cursor, end]}
-        chunks.append(payload)
-        cursor = end
-
-    hdr_bytes = json.dumps(new_header, separators=(",", ":")).encode("utf-8")
-    pad = (8 - (len(hdr_bytes) % 8)) % 8
-    if pad:
-        hdr_bytes += b" " * pad
-    full = struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + b"".join(chunks)
-    _atomic_write_bytes(dst_path, full)
+    replaced = {
+        name: _encode_st_tensor_bytes(arr, str(header[name]["dtype"]))
+        for name, arr in updated_f32.items()
+    }
+    rewrite_safetensors_preserving_bytes(
+        src_path,
+        dst_path,
+        metadata=meta or None,
+        updated_tensors=replaced,
+        pad_header_to_8=True,
+    )
 
 
 def heal_weight_artifact(

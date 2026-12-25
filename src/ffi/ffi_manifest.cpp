@@ -75,62 +75,86 @@ void populate_parsed_manifest(dictate_bundle_manifest_c &out, const BundleManife
 }
 
 
-// Populates full file/SHA-256 metadata when bundle_manifest.json exists; returns DICTATE_MANIFEST_OK when absent
-// or valid, DICTATE_MANIFEST_ERR_UNSAFE_PATH on traversal, and DICTATE_MANIFEST_ERR_INVALID when present but unreadable
-// or malformed.
-int try_populate_manifest_json(const fs::path &bundle_dir, dictate_bundle_manifest_c &out, char *err_buf,
-                               size_t err_cap) {
+enum class ManifestLoadStatus : uint8_t {
+    ok,
+    retired_precision,
+    unsafe_path,
+    invalid,
+};
+
+// Populates full file/SHA-256 metadata when bundle_manifest.json exists; returns ManifestLoadStatus::ok when absent
+// or valid, retired_precision for legacy q8 manifests, unsafe_path on traversal, and invalid when unreadable/malformed.
+ManifestLoadStatus try_populate_manifest_json(const fs::path &bundle_dir, dictate_bundle_manifest_c &out, char *err_buf,
+                                              size_t err_cap) {
     constexpr uintmax_t kMaxManifestBytes = 4u * 1024u * 1024u;
     std::error_code ec;
     const fs::path manifest_path = bundle_dir / "bundle_manifest.json";
     if (!fs::exists(manifest_path, ec)) {
         if (ec) {
             write_str(err_buf, err_cap, "cannot stat bundle_manifest.json: " + ec.message());
-            return DICTATE_MANIFEST_ERR_INVALID;
+            return ManifestLoadStatus::invalid;
         }
-        return DICTATE_MANIFEST_OK;
+        return ManifestLoadStatus::ok;
     }
     if (!fs::is_regular_file(manifest_path, ec) || ec) {
         write_str(err_buf, err_cap, "bundle_manifest.json is not a regular file");
-        return DICTATE_MANIFEST_ERR_INVALID;
+        return ManifestLoadStatus::invalid;
     }
     const uintmax_t file_size = fs::file_size(manifest_path, ec);
     if (ec || file_size > kMaxManifestBytes) {
         write_str(err_buf, err_cap,
                   ec ? ("cannot read bundle_manifest.json size: " + ec.message())
                      : "bundle_manifest.json exceeds 4 MiB limit");
-        return DICTATE_MANIFEST_ERR_INVALID;
+        return ManifestLoadStatus::invalid;
     }
     std::ifstream f(manifest_path, std::ios::binary);
     if (!f) {
         write_str(err_buf, err_cap, "cannot open bundle_manifest.json");
-        return DICTATE_MANIFEST_ERR_INVALID;
+        return ManifestLoadStatus::invalid;
     }
     std::string json_text(static_cast<size_t>(file_size), '\0');
     if (file_size > 0 && !f.read(json_text.data(), static_cast<std::streamsize>(file_size))) {
         write_str(err_buf, err_cap, "failed reading bundle_manifest.json");
-        return DICTATE_MANIFEST_ERR_INVALID;
+        return ManifestLoadStatus::invalid;
     }
     try {
         populate_parsed_manifest(out, parse_bundle_manifest(json_text));
-    } catch (const std::exception &e) {
-        const std::string_view msg(e.what());
-        if (msg.find("unsafe file path") != std::string_view::npos) {
-            write_str(err_buf, err_cap, msg);
-            return DICTATE_MANIFEST_ERR_UNSAFE_PATH;
-        }
+    } catch (const ManifestParseError &e) {
+        switch (e.kind()) {
+        case ManifestErrorKind::unsafe_path:
+            write_str(err_buf, err_cap, e.what());
+            return ManifestLoadStatus::unsafe_path;
         // Lightweight pre-v1 manifests omit 'precision' or 'files' and still expose has_bundle_info.
-        if (msg.find("missing 'precision'") != std::string_view::npos ||
-            msg.find("missing or empty 'files' table") != std::string_view::npos) {
-            return DICTATE_MANIFEST_OK;
+        case ManifestErrorKind::missing_precision:
+        case ManifestErrorKind::missing_files:
+            return ManifestLoadStatus::ok;
+        case ManifestErrorKind::retired_precision:
+            write_str(err_buf, err_cap, e.what());
+            return ManifestLoadStatus::retired_precision;
+        case ManifestErrorKind::invalid:
+            write_str(err_buf, err_cap, e.what());
+            return ManifestLoadStatus::invalid;
         }
-        write_str(err_buf, err_cap, msg);
-        return DICTATE_MANIFEST_ERR_INVALID;
+    } catch (const std::exception &e) {
+        write_str(err_buf, err_cap, e.what());
+        return ManifestLoadStatus::invalid;
     } catch (...) {
         write_str(err_buf, err_cap, "unknown error parsing bundle_manifest.json");
+        return ManifestLoadStatus::invalid;
+    }
+    return ManifestLoadStatus::ok;
+}
+
+constexpr dictate_manifest_err_c to_manifest_err(ManifestLoadStatus status) noexcept {
+    switch (status) {
+    case ManifestLoadStatus::ok:
+        return DICTATE_MANIFEST_OK;
+    case ManifestLoadStatus::unsafe_path:
+        return DICTATE_MANIFEST_ERR_UNSAFE_PATH;
+    case ManifestLoadStatus::retired_precision:
+    case ManifestLoadStatus::invalid:
         return DICTATE_MANIFEST_ERR_INVALID;
     }
-    return DICTATE_MANIFEST_OK;
 }
 
 
@@ -206,12 +230,21 @@ dictate_manifest_err_c dictate_parse_bundle_manifest(const char *json_utf8, size
         populate_parsed_manifest(*guard, parsed);
         *out_manifest = guard.release();
         return DICTATE_MANIFEST_OK;
+    } catch (const ManifestParseError &e) {
+        dictate_bundle_manifest_free(out_manifest);
+        write_str(err_buf, err_cap, e.what());
+        switch (e.kind()) {
+        case ManifestErrorKind::unsafe_path:
+            return DICTATE_MANIFEST_ERR_UNSAFE_PATH;
+        case ManifestErrorKind::invalid:
+        case ManifestErrorKind::missing_precision:
+        case ManifestErrorKind::missing_files:
+        case ManifestErrorKind::retired_precision:
+            return DICTATE_MANIFEST_ERR_INVALID;
+        }
     } catch (const std::exception &e) {
         dictate_bundle_manifest_free(out_manifest);
-        const std::string_view msg(e.what());
-        write_str(err_buf, err_cap, msg);
-        if (msg.find("unsafe file path") != std::string_view::npos)
-            return DICTATE_MANIFEST_ERR_UNSAFE_PATH;
+        write_str(err_buf, err_cap, e.what());
         return DICTATE_MANIFEST_ERR_INVALID;
     } catch (...) {
         dictate_bundle_manifest_free(out_manifest);
@@ -247,15 +280,16 @@ dictate_manifest_err_c dictate_inspect_bundle_manifest(const char *dir_path, int
             for (const fs::path &candidate : {root, root / "coreml_q4"}) {
                 std::error_code mf_ec;
                 if (fs::exists(candidate / "bundle_manifest.json", mf_ec)) {
-                    const int mf_rc = try_populate_manifest_json(candidate, *guard, err_buf, err_cap);
-                    if (mf_rc != DICTATE_MANIFEST_OK) {
+                    const ManifestLoadStatus status =
+                        try_populate_manifest_json(candidate, *guard, err_buf, err_cap);
+                    if (status == ManifestLoadStatus::retired_precision) {
                         // Retired q8 manifests report NOT_FOUND rather than INVALID for legacy compatibility.
-                        if (err_buf && std::strstr(err_buf, "unknown precision 'q8'") != nullptr) {
+                        if (err_buf && err_cap > 0)
                             err_buf[0] = '\0';
-                            continue;
-                        }
-                        return mf_rc;
+                        continue;
                     }
+                    if (status != ManifestLoadStatus::ok)
+                        return int(to_manifest_err(status));
                 }
             }
             if (prec_opt.has_value() && dir_contains_uncompiled_mlpackage(dir_path, *prec_opt)) {
@@ -279,10 +313,10 @@ dictate_manifest_err_c dictate_inspect_bundle_manifest(const char *dir_path, int
         guard->stage_count = inspected->stage_count;
         guard->from_manifest = inspected->from_manifest;
 
-        const int manifest_rc =
+        const ManifestLoadStatus manifest_status =
             try_populate_manifest_json(fs::path(inspected->bundle_dir), *guard, err_buf, err_cap);
-        if (manifest_rc != DICTATE_MANIFEST_OK)
-            return manifest_rc;
+        if (manifest_status != ManifestLoadStatus::ok)
+            return int(to_manifest_err(manifest_status));
 
         *out_manifest = guard.release();
         return int(DICTATE_MANIFEST_OK);

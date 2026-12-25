@@ -46,6 +46,7 @@ from ane_weights.safetensors_io import (
     STAGE_META_KEY,
     open_lazy_safetensors_f32,
     read_safetensors_header,
+    save_safetensors_numpy,
     sha256_file,
 )
 from ane_weights.weight_guard_cli import run_canonical_weight_guard_gate
@@ -65,7 +66,6 @@ def export_cpu_head_and_vocab(
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Writes `cpu_head.safetensors` (v2, v3, v3_hybrid, or v4_w1a5 + Matrix8 lm_head + FP32 special embeds)
     and `cohere_vocab.json`."""
-    from safetensors.numpy import save_file
 
     if not (np.isfinite(decoder_swiglu_gauge) and decoder_swiglu_gauge > 0.0):
         raise ValueError(f"decoder_swiglu_gauge must be finite and > 0, got {decoder_swiglu_gauge}")
@@ -200,9 +200,6 @@ def export_cpu_head_and_vocab(
             f"{schema_version} dead-tensor allowlist gate FAILED: extra={extra[:5]}, missing={missing[:5]}"
         )
 
-    for key, tensor in cpu_tensors.items():
-        if np.issubdtype(tensor.dtype, np.floating) and not np.isfinite(tensor).all():
-            raise ValueError(f"Non-finite exported CPU tensor {key}")
     head_path = out_dir / "cpu_head.safetensors"
     head_meta: dict[str, str] = {
         "model_family": "cohere_asr_v2",
@@ -218,28 +215,12 @@ def export_cpu_head_and_vocab(
             head_meta[SOURCE_SHA_META_KEY] = str(effective_meta[SOURCE_SHA_META_KEY])
         if STAGE_META_KEY in effective_meta:
             head_meta[STAGE_META_KEY] = str(effective_meta[STAGE_META_KEY])
-    out_dir.mkdir(parents=True, exist_ok=True)
-    tmp_head: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=out_dir,
-            prefix=".cpu_head.",
-            suffix=".safetensors",
-            delete=False,
-        ) as handle:
-            tmp_head = Path(handle.name)
-        save_file(
-            cpu_tensors,
-            str(tmp_head),
-            metadata=head_meta,
-        )
-        run_canonical_weight_guard_gate(tmp_head, ane_fp16=True, emit_receipt=False)
-        os.chmod(tmp_head, 0o644)
-        os.replace(tmp_head, head_path)
-    except BaseException:
-        if tmp_head is not None and tmp_head.exists():
-            tmp_head.unlink(missing_ok=True)
-        raise
+    save_safetensors_numpy(
+        head_path,
+        cpu_tensors,
+        metadata=head_meta,
+        validate=lambda tmp: run_canonical_weight_guard_gate(tmp, ane_fp16=True, emit_receipt=False),
+    )
 
     vocab_payload = {
         "model_type": "cohere_asr_v2",

@@ -836,7 +836,6 @@ CohereResolvedPaths resolve_cohere_paths(const std::string &model_dir, Precision
                 multifunction};
     }
 
-    const char *tag = precision_name(precision);
     const fs::path root(model_dir);
     const fs::path sub = root / coreml_subdir_name(precision);
 
@@ -862,9 +861,8 @@ CohereResolvedPaths resolve_cohere_paths(const std::string &model_dir, Precision
             } else {
                 throw std::runtime_error(
                     "cohere-coreml: missing " + (sub / "encoder_t112.mlmodelc").string() +
-                    " (or encoder_s0_t112.mlmodelc / encoder_s0.mlmodelc); export with: uv run --script "
-                    "export/cohere_coreml.py --precision " +
-                    tag + " --buckets 112 --model \"" + model_dir + "\"");
+                    " (or encoder_s0_t112.mlmodelc / encoder_s0.mlmodelc); export with: "
+                    "ane-weights cohere-pipeline --model \"" + model_dir + "\" --out <dir>");
             }
         }
     }

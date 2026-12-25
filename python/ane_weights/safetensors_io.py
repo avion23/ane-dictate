@@ -8,7 +8,7 @@ import math
 import os
 import struct
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -234,6 +234,8 @@ def save_safetensors_numpy(
     path: str | Path,
     tensors: dict[str, np.ndarray],
     metadata: dict[str, str] | None = None,
+    *,
+    validate: Callable[[Path], None] | None = None,
 ) -> str:
     """Saves NumPy tensors to a safetensors file and returns its deterministic SHA-256 hex digest."""
     out_path = Path(path)
@@ -248,7 +250,7 @@ def save_safetensors_numpy(
         with tempfile.NamedTemporaryFile(
             dir=out_path.parent,
             prefix=f".{out_path.name}.",
-            suffix=".tmp",
+            suffix=f".tmp{out_path.suffix}",
             delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
@@ -257,6 +259,8 @@ def save_safetensors_numpy(
             _canonicalize_safetensors_header_in_place(tmp_path)
         with open(tmp_path, "r+b") as fh:
             os.fsync(fh.fileno())
+        if validate is not None:
+            validate(tmp_path)
         os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, out_path)
     except BaseException:
@@ -264,6 +268,109 @@ def save_safetensors_numpy(
             tmp_path.unlink(missing_ok=True)
         raise
     return sha256_file(out_path)
+
+
+def rewrite_safetensors_preserving_bytes(
+    src_path: str | Path,
+    dst_path: str | Path,
+    *,
+    metadata: Mapping[str, str] | None = None,
+    updated_tensors: Mapping[str, bytes] | None = None,
+    transform_tensor: Callable[[str, Mapping[str, Any], bytes], bytes] | None = None,
+    sort_keys: bool = False,
+    pad_header_to_8: bool = True,
+    chunk_size: int = 8 << 20,
+) -> str:
+    """Streams a safetensors file to `dst_path`, preserving untouched tensor bytes atomically and durably.
+
+    Modified tensors come from `updated_tensors` (pre-encoded raw bytes) or `transform_tensor(key, info, raw_bytes)`.
+    Untouched tensors are copied in bounded `chunk_size` chunks without loading the whole checkpoint into RAM.
+    Returns the lowercase SHA-256 hex digest of `dst_path`.
+    """
+    src = Path(src_path)
+    dst = Path(dst_path)
+    header, data_offset = read_safetensors_header(src)
+    tensor_keys = [k for k in header if k != "__metadata__"]
+    if sort_keys:
+        tensor_keys.sort()
+
+    new_header: dict[str, Any] = {}
+    if metadata:
+        new_header["__metadata__"] = {str(k): str(v) for k, v in sorted(metadata.items())}
+
+    replaced = updated_tensors or {}
+    planned_sizes: dict[str, int] = {}
+    cursor = 0
+    for key in tensor_keys:
+        info = header[key]
+        src_s, src_e = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+        src_nbytes = src_e - src_s
+        if src_nbytes < 0:
+            raise ValueError(f"Corrupt safetensors offsets for {key!r}: [{src_s}, {src_e}]")
+        nbytes = len(replaced[key]) if key in replaced else src_nbytes
+        planned_sizes[key] = nbytes
+        new_header[key] = {
+            "dtype": str(info["dtype"]),
+            "shape": [int(d) for d in info["shape"]],
+            "data_offsets": [cursor, cursor + nbytes],
+        }
+        cursor += nbytes
+
+    header_bytes = json.dumps(new_header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if pad_header_to_8:
+        pad = (8 - (len(header_bytes) % 8)) % 8
+        if pad:
+            header_bytes += b" " * pad
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=dst.parent,
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+        with open(src, "rb") as src_f, open(tmp_path, "wb") as dst_f:
+            dst_f.write(struct.pack("<Q", len(header_bytes)))
+            dst_f.write(header_bytes)
+            for key in tensor_keys:
+                info = header[key]
+                if key in replaced:
+                    dst_f.write(replaced[key])
+                    continue
+                src_s, src_e = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+                src_nbytes = src_e - src_s
+                src_f.seek(data_offset + src_s)
+                if transform_tensor is not None:
+                    raw_buf = src_f.read(src_nbytes)
+                    if len(raw_buf) != src_nbytes:
+                        raise ValueError(f"Unexpected EOF reading tensor {key!r} from {src}")
+                    out_bytes = transform_tensor(key, info, raw_buf)
+                    if len(out_bytes) != planned_sizes[key]:
+                        raise ValueError(
+                            f"Encoded byte length mismatch for {key!r}: "
+                            f"expected {planned_sizes[key]}, got {len(out_bytes)}"
+                        )
+                    dst_f.write(out_bytes)
+                    continue
+                remaining = src_nbytes
+                while remaining > 0:
+                    chunk = src_f.read(min(chunk_size, remaining))
+                    if not chunk:
+                        raise ValueError(f"Unexpected EOF streaming untouched tensor {key!r} from {src}")
+                    dst_f.write(chunk)
+                    remaining -= len(chunk)
+            dst_f.flush()
+            os.fsync(dst_f.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return sha256_file(dst)
 
 
 __all__ = [
@@ -281,6 +388,7 @@ __all__ = [
     "read_safetensors_metadata",
     "resolve_safetensors_path",
     "resolve_stock_safetensors_path",
+    "rewrite_safetensors_preserving_bytes",
     "save_safetensors_numpy",
     "sha256_file",
 ]

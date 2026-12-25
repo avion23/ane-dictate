@@ -292,7 +292,7 @@ def _audit_coreml_bundle_mil(model_dir: Path, backend: str, precision: str) -> d
     `cpu_head.safetensors`. Never fabricates runtime M2 sticky-Inf counts (`sticky_inf_count` remains None).
     Raises `FileNotFoundError` loudly if the required CoreML bundle is missing and `ValueError` for non-CoreML backends.
     """
-    if backend in ("cohere-coreml", "parakeet-coreml"):
+    if backend == "cohere-coreml":
         sub = model_dir / f"coreml_{precision}"
         bundle_dir = sub if sub.is_dir() else model_dir
         return audit_coreml_bundle_mil(bundle_dir)
@@ -312,8 +312,7 @@ def run_live_health_gates(
 ) -> dict[str, Any]:
     """Synthesizes multi-condition probes, executes C++ runtime binaries, and evaluates all 5 health gates."""
     rng = np.random.default_rng(seed)
-    voices_table = subprocess.run(["/usr/bin/say", "-v", "?"], check=True, capture_output=True, text=True).stdout
-    picked_voices = ml_eval.select_voices_by_language(ml_eval.parse_say_voice_table(voices_table))
+    picked_voices = ml_eval.probe_say_voices(languages=tuple(GATE_MULTILINGUAL_SENTENCES))
 
     missing = [lang for lang in GATE_MULTILINGUAL_SENTENCES if not picked_voices.get(lang)]
     if missing:

@@ -482,11 +482,8 @@ def test_quality_cannot_claim_significance_from_copies_of_one_source() -> None:
 def test_health_probes_do_not_reward_self_babble_dropped_tail_or_stray_question(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from types import SimpleNamespace
-
     voices = {lang: lang for lang in hg.GATE_MULTILINGUAL_SENTENCES}
-    monkeypatch.setattr(hg.subprocess, 'run', lambda *a, **kw: SimpleNamespace(stdout=''))
-    monkeypatch.setattr(hg.ml_eval, 'select_voices_by_language', lambda table: voices)
+    monkeypatch.setattr(hg.ml_eval, 'probe_say_voices', lambda languages=(): voices)
     clips = {}
     def synth(text, path, voice, rate_wpm):
         clips[path.stem] = np.full(2 * RATE, .01 * (len(clips) + 1), dtype=np.float32)

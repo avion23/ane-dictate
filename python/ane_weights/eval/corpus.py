@@ -166,7 +166,7 @@ def _pyarrow_parquet() -> Any:
     except ImportError as error:
         raise RuntimeError(
             "ane-weights eval corpus reads Parquet with pyarrow: install it with "
-            "`uv sync` (dev group) or `pip install 'ane-weights[corpus]'`"
+            "`pip install 'ane-weights[corpus]'`"
         ) from error
     return pq
 

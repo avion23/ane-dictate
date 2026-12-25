@@ -5,7 +5,7 @@ distillation corpus and writes ``manifest.json``. The held-out test prompts are 
 check that keeps every split disjoint from the training prompts, ``ane_weights.eval.quality`` and
 ``librispeech_human``; the benchmark built from them is ``ane_weights.eval.closed_loop``.
 
-Kokoro needs the optional ``kokoro-onnx`` package (``uv run --with kokoro-onnx ane-weights tts-corpus``); without
+Kokoro needs the optional ``kokoro-onnx`` package (``pip install kokoro-onnx`` then ``ane-weights tts-corpus``); without
 it ``--tts-backend auto`` falls back to piper or macOS ``say`` and says so on stderr.
 """
 

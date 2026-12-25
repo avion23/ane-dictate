@@ -284,9 +284,11 @@ void apply_and_validate_config(Args &a, const Spec &spec) {
         throw Usage("--lang expects auto or comma-separated supported ISO 639-1 language codes");
 }
 
+constexpr std::string_view kBackendUsageErr = "--backend expects cohere-coreml (alias: cohere)";
+
 void apply_download_preset(Args &a, const CohereDownloadPreset &preset) {
     if (!a.backend_name.empty() && !dictate::parse_backend(a.backend_name))
-        throw Usage("--backend expects cohere-coreml (alias: cohere)");
+        throw Usage(std::string(kBackendUsageErr));
     a.backend = dictate::Backend::cohere_coreml;
     if (!a.precision_name.empty()) {
         const auto parsed_prec = dictate::parse_precision(a.precision_name);
@@ -322,12 +324,12 @@ void resolve_backend_and_precision(Args &a, const Spec &spec) {
     if (!a.backend_name.empty()) {
         const auto backend_choice = dictate::parse_backend(a.backend_name);
         if (!backend_choice)
-            throw Usage("--backend expects cohere-coreml (alias: cohere)");
+            throw Usage(std::string(kBackendUsageErr));
         a.backend = *backend_choice;
     } else if (!env_backend.empty()) {
         const auto backend_choice = dictate::parse_backend(env_backend);
         if (!backend_choice)
-            throw Usage("--backend expects cohere-coreml (alias: cohere)");
+            throw Usage(std::string(kBackendUsageErr));
         a.backend = *backend_choice;
     } else if (a.config.backend) {
         const auto backend_choice = dictate::parse_backend(*a.config.backend);

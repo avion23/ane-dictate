@@ -222,7 +222,7 @@ def test_audit_coreml_bundle_mil_dispatches_cleanly_and_fails_loudly_when_missin
     empty.mkdir()
     with pytest.raises(FileNotFoundError):
         hg_mod._audit_coreml_bundle_mil(empty, "cohere-coreml", "q4")
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(ValueError, match="unsupported for backend"):
         hg_mod._audit_coreml_bundle_mil(empty, "parakeet-coreml", "q4")
     with pytest.raises(ValueError, match="unsupported for backend"):
         hg_mod._audit_coreml_bundle_mil(empty, "cohere-cpu", "q4")
@@ -247,10 +247,9 @@ def test_audit_coreml_bundle_mil_dispatches_cleanly_and_fails_loudly_when_missin
         lambda bdir: seen_bundle.append(Path(bdir)) or stub_audit,
     )
     res_cohere = hg_mod._audit_coreml_bundle_mil(empty, "cohere-coreml", "q4")
-    res_pk = hg_mod._audit_coreml_bundle_mil(empty, "parakeet-coreml", "q4")
     assert res_cohere["sticky_inf_count"] is None and res_cohere["blob_records"] == 42
-    assert res_pk["models_audited"] == ["encoder_t112.mlmodelc"]
-    assert seen_bundle == [coreml_dir, coreml_dir]
+    assert res_cohere["models_audited"] == ["encoder_t112.mlmodelc"]
+    assert seen_bundle == [coreml_dir]
 
     # Gate 5 accepts static mil_audit cleanly while keeping sticky_inf_events=None, and rejects empty mil_audit.
     ok_g5 = evaluate_gate_metrics(

@@ -13,15 +13,13 @@ import pytest
 
 from ane_weights import asr_metrics as am
 from ane_weights import cli
+from ane_weights import latency as bench
 from ane_weights import tts_corpus as tc
 from ane_weights.audio import read_wav_pcm16, write_wav_f32
 from ane_weights.eval import closed_loop as cl
 from ane_weights.eval import quality as eq
 from ane_weights.gptq import CALIBRATION_PROMPTS
 from ane_weights.types import RATE
-
-# bench/latency.py is a standard-library script outside the package; the CLI loads it by path and so does this test.
-bench = cli._bench_latency()
 
 
 class _DummySynthesizer:

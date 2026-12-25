@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import struct
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -22,6 +21,7 @@ from ane_weights.safetensors_io import (
     derived_safetensors_metadata,
     read_safetensors_header,
     resolve_stock_safetensors_path,
+    rewrite_safetensors_preserving_bytes,
     sha256_file,
 )
 
@@ -213,86 +213,42 @@ def export_edited_checkpoint(
         {str(k): str(v) for k, v in raw_stock_meta.items()} if isinstance(raw_stock_meta, dict) else {}
     )
     merged_meta.update(derived_safetensors_metadata(stage, source_sha256))
-    ordered_meta = {k: merged_meta[k] for k in sorted(merged_meta)}
 
-    tensor_keys = sorted(k for k in stock_header if k != "__metadata__")
-    new_header: dict[str, Any] = {"__metadata__": ordered_meta}
-    cur_offset = 0
-    for key in tensor_keys:
-        info = stock_header[key]
-        src_s, src_e = int(info["data_offsets"][0]), int(info["data_offsets"][1])
-        nbytes = src_e - src_s
-        if nbytes < 0:
-            raise ValueError(f"Corrupt safetensors offsets for {key!r}: [{src_s}, {src_e}]")
-        new_header[key] = {
-            "dtype": str(info["dtype"]),
-            "shape": [int(d) for d in info["shape"]],
-            "data_offsets": [cur_offset, cur_offset + nbytes],
-        }
-        cur_offset += nbytes
-
-    header_bytes = json.dumps(new_header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-
-    out_base.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_base / ".model.safetensors.tmp"
     per_tensor_stats: dict[str, dict[str, Any]] = {}
-    committed = False
-    try:
-        with open(stock_path, "rb") as src_f, open(tmp_path, "wb") as dst_f:
-            dst_f.write(struct.pack("<Q", len(header_bytes)))
-            dst_f.write(header_bytes)
-            for key in tensor_keys:
-                info = stock_header[key]
-                src_s, src_e = int(info["data_offsets"][0]), int(info["data_offsets"][1])
-                nbytes = src_e - src_s
-                src_f.seek(stock_data_offset + src_s)
 
-                if key not in validated_deltas:
-                    remaining = nbytes
-                    while remaining > 0:
-                        chunk = src_f.read(min(_STREAM_COPY_CHUNK_BYTES, remaining))
-                        if not chunk:
-                            raise ValueError(f"Unexpected EOF streaming untouched tensor {key!r} from {stock_path}")
-                        dst_f.write(chunk)
-                        remaining -= len(chunk)
-                    continue
+    def _apply_delta(key: str, info: Mapping[str, Any], raw_buf: bytes) -> bytes:
+        if key not in validated_deltas:
+            return raw_buf
+        dtype = str(info["dtype"])
+        shape = tuple(int(d) for d in info["shape"])
+        w_stock = decode_safetensors_f32_bytes(raw_buf, dtype, shape, key=key).astype(np.float64)
+        dw = validated_deltas[key]
+        w_target = w_stock + dw
+        out_bytes, w_encoded = _encode_tensor_bytes(w_target, dtype, key=key)
+        stock_frob = float(np.linalg.norm(w_stock))
+        req_delta_frob = float(np.linalg.norm(dw))
+        applied_diff = w_encoded - w_stock
+        applied_delta_frob = float(np.linalg.norm(applied_diff))
+        per_tensor_stats[key] = {
+            "dtype": dtype,
+            "shape": list(shape),
+            "stock_frob_norm": stock_frob,
+            "requested_delta_frob_norm": req_delta_frob,
+            "applied_delta_frob_norm": applied_delta_frob,
+            "rel_frob_norm": 0.0 if applied_delta_frob == 0.0 else applied_delta_frob / max(stock_frob, 1e-30),
+            "max_abs_applied_delta": float(np.max(np.abs(applied_diff))) if applied_diff.size else 0.0,
+        }
+        return out_bytes
 
-                raw_buf = src_f.read(nbytes)
-                if len(raw_buf) != nbytes:
-                    raise ValueError(f"Unexpected EOF reading tensor {key!r} from {stock_path}")
-                dtype = str(info["dtype"])
-                shape = tuple(int(d) for d in info["shape"])
-                w_stock = decode_safetensors_f32_bytes(raw_buf, dtype, shape, key=key).astype(np.float64)
-                dw = validated_deltas[key]
-                w_target = w_stock + dw
-                out_bytes, w_encoded = _encode_tensor_bytes(w_target, dtype, key=key)
-                if len(out_bytes) != nbytes:
-                    raise ValueError(
-                        f"Encoded byte length mismatch for {key!r}: expected {nbytes}, got {len(out_bytes)}"
-                    )
-                dst_f.write(out_bytes)
-
-                stock_frob = float(np.linalg.norm(w_stock))
-                req_delta_frob = float(np.linalg.norm(dw))
-                applied_diff = w_encoded - w_stock
-                applied_delta_frob = float(np.linalg.norm(applied_diff))
-                per_tensor_stats[key] = {
-                    "dtype": dtype,
-                    "shape": list(shape),
-                    "stock_frob_norm": stock_frob,
-                    "requested_delta_frob_norm": req_delta_frob,
-                    "applied_delta_frob_norm": applied_delta_frob,
-                    "rel_frob_norm": 0.0 if applied_delta_frob == 0.0 else applied_delta_frob / max(stock_frob, 1e-30),
-                    "max_abs_applied_delta": float(np.max(np.abs(applied_diff))) if applied_diff.size else 0.0,
-                }
-            dst_f.flush()
-            os.fsync(dst_f.fileno())
-        os.chmod(tmp_path, 0o644)
-        os.replace(tmp_path, out_path)
-        committed = True
-    finally:
-        if not committed and tmp_path.exists():
-            tmp_path.unlink()
+    output_sha256 = rewrite_safetensors_preserving_bytes(
+        stock_path,
+        out_path,
+        metadata=merged_meta,
+        transform_tensor=_apply_delta,
+        sort_keys=True,
+        pad_header_to_8=False,
+        chunk_size=_STREAM_COPY_CHUNK_BYTES,
+    )
 
     copied_companions: list[str] = []
     if src_base.resolve() != out_base.resolve():
@@ -306,8 +262,6 @@ def export_edited_checkpoint(
             if src_sub.is_dir():
                 shutil.copytree(src_sub, out_base / dname, dirs_exist_ok=True)
                 copied_companions.append(f"{dname}/")
-
-    output_sha256 = sha256_file(out_path)
     manifest: dict[str, Any] = {
         "schema": str(schema),
         "stage": str(stage),
@@ -316,7 +270,7 @@ def export_edited_checkpoint(
         "output_checkpoint": _portable_path_str(out_path, out_base),
         "output_sha256": output_sha256,
         "edited_tensor_count": len(per_tensor_stats),
-        "total_tensor_count": len(tensor_keys),
+        "total_tensor_count": sum(1 for k in stock_header if k != "__metadata__"),
         "copied_companions": copied_companions,
         "tensors": per_tensor_stats,
     }

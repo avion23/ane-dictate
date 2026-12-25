@@ -339,3 +339,42 @@ def test_cohere_exporter_unifies_manifest_writing_onto_hf_bundle() -> None:
     assert "write_cohere_bundle_manifest(out_dir, precision=precision)" in export_src
     assert "verify_cohere_bundle_manifest(out_dir, expected_precision=precision)" in export_src
     assert '"bundle_manifest.json"' not in export_src
+
+
+def test_save_safetensors_numpy_validate_hook_atomic(tmp_path: Path) -> None:
+    out_path = tmp_path / "head.safetensors"
+    seen_tmp: list[Path] = []
+
+    def fail_validate(tmp: Path) -> None:
+        seen_tmp.append(tmp)
+        assert tmp.is_file() and tmp != out_path
+        raise ValueError("synthetic weight guard failure")
+
+    with pytest.raises(ValueError, match="synthetic weight guard failure"):
+        save_safetensors_numpy(
+            out_path,
+            {"w": np.array([1.0, 2.0], dtype=np.float32)},
+            metadata={"b": "2", "a": "1"},
+            validate=fail_validate,
+        )
+    assert len(seen_tmp) == 1
+    assert not out_path.exists()
+    assert not seen_tmp[0].exists()
+    assert list(tmp_path.iterdir()) == []
+
+    # Passing validate publishes atomically with mode 0o644 and sorted metadata.
+    published: list[Path] = []
+    digest = save_safetensors_numpy(
+        out_path,
+        {"w": np.array([3.0, 4.0], dtype=np.float32)},
+        metadata={"b": "2", "a": "1"},
+        validate=published.append,
+    )
+    assert len(published) == 1
+    assert out_path.is_file()
+    assert (out_path.stat().st_mode & 0o777) == 0o644
+    assert len(digest) == 64
+    raw = out_path.read_bytes()
+    header_len = int.from_bytes(raw[:8], "little")
+    header = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
+    assert list(header["__metadata__"].keys()) == ["a", "b"]

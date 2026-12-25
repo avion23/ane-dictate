@@ -3,18 +3,12 @@
 from __future__ import annotations
 
 import argparse
-from types import ModuleType
 
 from ane_weights import corpus_audit, latency, tts_corpus, vocab_learn, weight_guard_cli
 from ane_weights.cohere import pipeline as cohere_pipeline
 from ane_weights.cohere import trace_cli as cohere_trace_cli
 from ane_weights.eval import closed_loop, compare, corpus, health_gates, multilingual, quality
 from ane_weights.types import Command, EvalCommand
-
-
-def _bench_latency() -> ModuleType:
-    """Returns the packaged `ane_weights.latency` module."""
-    return latency
 
 
 def build_parser() -> argparse.ArgumentParser:

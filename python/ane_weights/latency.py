@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import wave
 
 CLIPS = [
     ("short_en", "The quick brown fox jumps over the lazy dog. Speech recognition on Apple silicon is fast."),
@@ -126,28 +127,25 @@ def find_say_voices():
 def synth_wav(path, text, voice=None):
     if not path:
         raise ValueError("synth_wav requires a non-empty output path (audible speaker output is forbidden)")
-    aiff = path + ".aiff"
     safe_text = f" {text}" if text.startswith("-") else text
-    cmd = ["/usr/bin/say", "-o", aiff]
+    cmd = ["/usr/bin/say", "-o", path, "--data-format=LEI16@16000"]
     if voice:
         cmd += ["-v", voice]
     cmd.append(safe_text)
     if "-o" not in cmd:
         raise RuntimeError("audible /usr/bin/say invocation without -o is forbidden")
     subprocess.run(cmd, check=True)
-    subprocess.run(["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff, path], check=True)
-    os.remove(aiff)
 
 
 def write_noise_wav(path, seconds=2.0, rms=0.005):
     rng = random.Random(42)
     pcm = [max(-32768, min(32767, int(rng.gauss(0.0, rms) * 32767))) for _ in range(int(16000 * seconds))]
     data = struct.pack(f"<{len(pcm)}h", *pcm)
-    fmt = struct.pack("<HHIIHH", 1, 1, 16000, 32000, 2, 16)
-    with open(path, "wb") as f:
-        f.write(b"RIFF" + struct.pack("<I", 4 + 8 + len(fmt) + 8 + len(data)) + b"WAVE")
-        f.write(b"fmt " + struct.pack("<I", len(fmt)) + fmt)
-        f.write(b"data" + struct.pack("<I", len(data)) + data)
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(data)
 
 
 def ask(sock, line):

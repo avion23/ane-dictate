@@ -394,7 +394,8 @@ class ManifestJsonParser {
 
     ManifestFileEntry parse_file_entry(std::string rel_path) {
         if (!is_safe_manifest_rel_path(rel_path))
-            throw std::runtime_error("bundle_manifest.json: unsafe file path '" + rel_path + "'");
+            throw ManifestParseError(ManifestErrorKind::unsafe_path,
+                                     "bundle_manifest.json: unsafe file path '" + rel_path + "'");
         bool has_bytes = false;
         bool has_sha = false;
         ManifestFileEntry entry{};
@@ -461,8 +462,11 @@ class ManifestJsonParser {
                     mark_unique_key(has_precision, "'precision' key");
                     const std::string prec = jr_.read_string();
                     const auto parsed_prec = parse_precision(prec);
-                    if (!parsed_prec)
-                        throw std::runtime_error("bundle_manifest.json: unknown precision '" + prec + "'");
+                    if (!parsed_prec) {
+                        const ManifestErrorKind kind =
+                            (prec == "q8") ? ManifestErrorKind::retired_precision : ManifestErrorKind::invalid;
+                        throw ManifestParseError(kind, "bundle_manifest.json: unknown precision '" + prec + "'");
+                    }
                     manifest.precision = *parsed_prec;
                 } else if (key == "encoder_layout") {
                     manifest.encoder_layout = jr_.read_string();
@@ -494,9 +498,11 @@ class ManifestJsonParser {
         if (!has_family)
             throw std::runtime_error("bundle_manifest.json: missing 'model_family'");
         if (!has_precision)
-            throw std::runtime_error("bundle_manifest.json: missing 'precision'");
+            throw ManifestParseError(ManifestErrorKind::missing_precision,
+                                     "bundle_manifest.json: missing 'precision'");
         if (!has_files || manifest.files.empty())
-            throw std::runtime_error("bundle_manifest.json: missing or empty 'files' table");
+            throw ManifestParseError(ManifestErrorKind::missing_files,
+                                     "bundle_manifest.json: missing or empty 'files' table");
 
         std::sort(manifest.files.begin(), manifest.files.end(),
                   [](const ManifestFileEntry &a, const ManifestFileEntry &b) { return a.rel_path < b.rel_path; });

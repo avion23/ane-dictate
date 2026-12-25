@@ -331,16 +331,33 @@ else()
   message(WARNING "Python3 >= 3.11 not found: coding_rules and Python-driven integration CTests are not registered")
 endif()
 
-# The pytest suite of the offline tooling (python/ane_weights, export/, bench/), in the project environment uv
-# builds from pyproject.toml. Its real-model cases skip themselves without a downloaded model.
-find_program(UV_EXECUTABLE uv)
-if(UV_EXECUTABLE)
+# The pytest suite of the offline tooling (python/ane_weights, export/, bench/) using the global Python interpreter.
+# Its real-model cases skip themselves without a downloaded model.
+set(ANE_PYTEST_PYTHON "")
+foreach(_cand python3.13 python3.12 python3)
+  find_program(_ane_py_bin "${_cand}")
+  if(_ane_py_bin)
+    execute_process(COMMAND "${_ane_py_bin}" -c "import pytest" RESULT_VARIABLE _ane_pytest_rc OUTPUT_QUIET ERROR_QUIET)
+    if(_ane_pytest_rc EQUAL 0)
+      set(ANE_PYTEST_PYTHON "${_ane_py_bin}")
+      break()
+    endif()
+    unset(_ane_py_bin CACHE)
+  endif()
+endforeach()
+if(NOT ANE_PYTEST_PYTHON AND Python3_Interpreter_FOUND)
+  execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import pytest" RESULT_VARIABLE _ane_pytest_rc OUTPUT_QUIET ERROR_QUIET)
+  if(_ane_pytest_rc EQUAL 0)
+    set(ANE_PYTEST_PYTHON "${Python3_EXECUTABLE}")
+  endif()
+endif()
+if(ANE_PYTEST_PYTHON)
   add_test(NAME pytest
-    COMMAND ${UV_EXECUTABLE} run pytest -q tests/python
+    COMMAND ${ANE_PYTEST_PYTHON} -m pytest -q tests/python
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(pytest PROPERTIES LABELS "python" TIMEOUT 1800)
 else()
-  message(STATUS "uv not found: the pytest suite (ctest -L python) is not registered")
+  message(STATUS "pytest not found in global Python: the pytest suite (ctest -L python) is not registered")
 endif()
 
 # The share tree keeps the source layout, so python/ane_weights finds export/cohere_coreml.py and bench/latency.py
