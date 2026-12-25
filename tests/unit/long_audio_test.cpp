@@ -663,6 +663,36 @@ int main() {
             check(texts(sb) == "end. Next",
                   "stitch: preserves genuine '.' across >=400ms pause seam");
         }
+        // Proper noun / capitalized interior match ('Plata.' vs 'Plata,' before lowercase 'une'): reproduces 001219_fr.
+        {
+            std::vector<Word> pn_a = {
+                {"à", 119040, 121600, 0.61f, 0.50f},
+                {"La", 121600, 122240, 0.99f, 0.90f},
+                {"Plata.", 121600, 128000, 0.99f, 0.90f},
+            };
+            const std::vector<Word> pn_b = {
+                {"à", 117974, 123094, 0.67f, 0.50f},
+                {"La", 123094, 124374, 0.99f, 0.90f},
+                {"Plata,", 124374, 134614, 0.99f, 0.90f},
+                {"une", 134614, 135894, 0.99f, 0.90f},
+            };
+            merge_overlap_words(pn_a, pn_b, 117974, 133974);
+            check(texts(pn_a) == "à La Plata, une",
+                  "merge: replaces capitalized chunk-end period with interior comma hearing before lowercase continuation");
+        }
+        // Non-overlapping pause seam ('spiagge.' + 'che'): reproduces 002070_it.
+        {
+            Word prev{"spiagge.", 84480, 92160, 0.99f, 0.90f};
+            Word next{"che", 100374, 106774, 0.64f, 0.50f};
+            strip_synthetic_period_before_lower(prev, next);
+            check(prev.text == "spiagge",
+                  "seam: strips synthetic boundary period before lowercase word even across non-overlapping pause");
+            Word real_end{"werken.", 71680, 76800, 0.99f, 0.90f};
+            Word next_upper{"Terwijl", 77867, 89387, 0.99f, 0.90f};
+            strip_synthetic_period_before_lower(real_end, next_upper);
+            check(real_end.text == "werken.",
+                  "seam: preserves boundary period before uppercase word across non-overlapping pause");
+        }
     }
 
     {

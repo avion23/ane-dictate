@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -81,6 +82,8 @@ struct LongAudioPipeline {
         size_t base = 0;
         bool ended = false;
         Seam seam; // the words of a piece cut through speech that wait for the next piece: under a second of them
+        std::optional<Word> deferred_tail;
+        size_t deferred_tail_base = 0;
         double running_speech_trimmed = 0.0;
         std::array<InFlightPiece, 2> queue{};
         static_assert(std::tuple_size<decltype(queue)>::value == 2, "queue bitmask assumes 2-slot double buffer");
@@ -137,9 +140,33 @@ struct LongAudioPipeline {
                 }
                 if (stitch_piece(seam, words, meta.base + meta.size, meta.overlaps_next, has_model_ts))
                     ++result.overlap_merges;
+                if (deferred_tail.has_value()) {
+                    if (!words.empty()) {
+                        strip_synthetic_period_before_lower(*deferred_tail, words.front());
+                        words.insert(words.begin(), std::move(*deferred_tail));
+                        deferred_tail.reset();
+                    } else if (silent || meta.silent) {
+                        std::vector<Word> flush_one;
+                        flush_one.push_back(std::move(*deferred_tail));
+                        deferred_tail.reset();
+                        on_piece(std::move(flush_one), deferred_tail_base);
+                    }
+                }
+                if (!meta.overlaps_next && !words.empty() && has_synthetic_boundary_period(words.back().text)) {
+                    deferred_tail = std::move(words.back());
+                    deferred_tail_base = meta.next_base;
+                    words.pop_back();
+                }
                 ++result.pieces;
                 on_piece(std::move(words), meta.next_base);
             });
+
+        if (deferred_tail.has_value()) {
+            std::vector<Word> flush_one;
+            flush_one.push_back(std::move(*deferred_tail));
+            deferred_tail.reset();
+            on_piece(std::move(flush_one), deferred_tail_base);
+        }
 
         if (q_count != 0)
             throw std::logic_error("transcribe_long: unemitted in-flight piece");

@@ -69,13 +69,13 @@ All Cohere re-exports run through [`ane-weights cohere-pipeline`](../python/ane_
 ane-dictate download --model cohere        # 2.0B Q4 (unified macOS & iOS bundle; alias: cohere-q4)
 
 # Fast audit only (1–6 s, no CoreML compile):
-uv run ane-weights cohere-pipeline --model <source-cohere-dir> --dry-run
+ane-weights cohere-pipeline --model <source-cohere-dir> --dry-run
 
 # Direct MIL + MILBlob v2 + SHA-256 verification of an exported bundle (v2 or v3 MultiFunction):
-uv run ane-weights cohere-pipeline verify --bundle <path/to/coreml_q4>
+ane-weights cohere-pipeline verify --bundle <path/to/coreml_q4>
 
 # Full streamlined gated rebuild (GPTQ-W4 + shared MultiFunction t32+t112 + v3 Q4_b64 decoder):
-uv run --extra coreml ane-weights cohere-pipeline \
+ane-weights cohere-pipeline \
   --model <source-cohere-dir> \
   --buckets 32,112 --multifunction --decoder-q4 \
   --gptq-w4 --calib-dir <calib-wav-dir> --gptq-block-cols 128 --gptq-skip-rtn-diag \
@@ -173,13 +173,13 @@ Any encoder-decoder or autoregressive ASR model integrates via `AsrDecoderAdapte
 
 ```sh
 # Fast 16-probe Hutchinson spectral sketch (13.9 s on 2.0B):
-uv run ane-weights cohere-trace fit-lens --model-dir <cohere-dir> --audio-dir <wav-dir> --sketch-probes 16 --out sketch.json
+ane-weights cohere-trace fit-lens --model-dir <cohere-dir> --audio-dir <wav-dir> --sketch-probes 16 --out sketch.json
 
 # Exact sub-block J-DLA + FFT mel-band occlusion + HTML/Markdown report:
-uv run ane-weights cohere-trace trace --model-dir <cohere-dir> --wav <clip.wav> --exact-subblock-jdla --mel-occlusion-bands 8 --report-md trace.md --report-html trace.html
+ane-weights cohere-trace trace --model-dir <cohere-dir> --wav <clip.wav> --exact-subblock-jdla --mel-occlusion-bands 8 --report-md trace.md --report-html trace.html
 
 # v2 sequential exact-VJP weight-space repair on L5–L7 ffn.down_proj:
-uv run ane-weights cohere-trace edit-weights --model-dir <cohere-dir> --speech-dir <speech-dir> --nonspeech-dir <nonspeech-dir> \
+ane-weights cohere-trace edit-weights --model-dir <cohere-dir> --speech-dir <speech-dir> --nonspeech-dir <nonspeech-dir> \
   --solver sequential-vjp --layers 5,6,7 --lambda-preserve 500 --max-rel-frob 0.08 \
   --multi-prompt --sim-quant bf16_matrix8 --trailing-silence --augment-speech-cov --out-dir <repaired-dir>
 ```

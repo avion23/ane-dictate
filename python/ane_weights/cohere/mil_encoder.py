@@ -130,6 +130,8 @@ def build_stage_mil_program(
     pw2_weight_scale = conv_res_scale * float(PW2_DOWN_GAUGE)
     cos_tbl, sin_tbl = rope_cos_sin_tables(t_frames, cfg.enc_head_dim, cfg.rope_theta)
     half_d = cfg.enc_head_dim // 2
+    cos_c = None
+    sin_c = None
 
     use_peak_guard = cohere_uses_rmsnorm_peak_guard(cfg)
     valid_ops = expected_encoder_linear_ops(cfg)
@@ -245,8 +247,12 @@ def build_stage_mil_program(
             q2 = mb.slice_by_index(
                 x=qh, begin=[0, 0, half_d, 0], end=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames], name=f"{prefix}_2"
             )
-        r1 = mb.sub(x=mb.mul(x=q1, y=cos_tbl), y=mb.mul(x=q2, y=sin_tbl), name=f"{prefix}_r1")
-        r2 = mb.add(x=mb.mul(x=q2, y=cos_tbl), y=mb.mul(x=q1, y=sin_tbl), name=f"{prefix}_r2")
+        nonlocal cos_c, sin_c
+        if cos_c is None:
+            cos_c = mb.const(val=cos_tbl, name="rope_cos")
+            sin_c = mb.const(val=sin_tbl, name="rope_sin")
+        r1 = mb.sub(x=mb.mul(x=q1, y=cos_c), y=mb.mul(x=q2, y=sin_c), name=f"{prefix}_r1")
+        r2 = mb.add(x=mb.mul(x=q2, y=cos_c), y=mb.mul(x=q1, y=sin_c), name=f"{prefix}_r2")
         return mb.concat(values=[r1, r2], axis=2, name=f"{prefix}_rot")
 
     def build_swiglu_block(h, l_idx: int, ff_tag: str, norm_tag: str, norm_key: str, ff_key: str, out_name: str):
@@ -503,7 +509,13 @@ def audit_compressed_encoder_mil(
         names_to_check = [n for n in (op.name, *(v.name for v in out_vars)) if n]
         for nm in names_to_check:
             lower = nm.lower()
-            if "cos_tbl" in lower or "sin_tbl" in lower or (lower.startswith("mul_") and "_y" in lower):
+            if (
+                "cos_tbl" in lower
+                or "sin_tbl" in lower
+                or "rope_cos" in lower
+                or "rope_sin" in lower
+                or (lower.startswith("mul_") and "_y" in lower)
+            ):
                 violations.append(
                     f"non-layer constant {nm!r} quantized via {op.op_type}"
                 )

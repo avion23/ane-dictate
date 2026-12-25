@@ -331,7 +331,7 @@ Because ANE firmware arbitrates requests across system-wide clients using 8 hard
 Runs deterministic verification of `SWIGLU_DOWN_GAUGE = 16.0` (including the real M4 ANE `CPU_AND_NE` `|x_j| >= 4,096` overflow & `K = 16` fix test), exact FP16 RoPE hygiene, explicit unprofiled `fp8_scales` tracking, MIL/MILBlob v2 auditing, and the gated Cohere export pipeline:
 
 ```sh
-uv run pytest \
+pytest \
   tests/python/test_ane_q8_swiglu_gauge.py \
   tests/python/test_cohere_q8_hygiene.py \
   tests/python/test_cohere_pipeline.py \
@@ -346,10 +346,10 @@ Audits a stock checkpoint against all ANE hardware laws (`SWIGLU_DOWN_GAUGE = 16
 
 ```sh
 # Fast dry-run audit on a stock Cohere checkpoint (1–6 s, no CoreML compile):
-uv run ane-weights cohere-pipeline --model <path/to/cohere-stock-dir> --dry-run
+ane-weights cohere-pipeline --model <path/to/cohere-stock-dir> --dry-run
 
 # Direct MIL + MILBlob v2 + SHA-256 verification of an exported unified Q4 bundle:
-uv run ane-weights cohere-pipeline verify --bundle <path/to/coreml_q4>
+ane-weights cohere-pipeline verify --bundle <path/to/coreml_q4>
 ```
 
 ### 6.3 CoreML ANE Bundle Export & `MLComputePlan` Inspection
@@ -357,7 +357,7 @@ uv run ane-weights cohere-pipeline verify --bundle <path/to/coreml_q4>
 For **Cohere Transcribe 2.0** (`2.0B`, `48L`, `3 × 16L` stages, unified `coreml_q4` bundle across macOS and iOS), internal op-level `Q8_CHANNEL` INT8 linear quantization (`34` protected ops inside `coreml_q4`) enforces three distinct hardware laws: the `|x_j| < 4,096.0` (`2^12`, `16×` input pre-scale — §3.3 Cliff 3b) per-element cliff, the `×127` pre-scale inside the ANE MAC accumulator (`±32,768` sequential M2 bound; `|q @ x| = 2,096,128 = 65,504 × 32` measured M4 Max INT8 ceiling; `fp8_scale < 150` law, peaking at `22,644` on `2.0B L45.ff1.down`), and exact FP16 RoPE constant preservation (`global_config=None`), whereas FP16-centroid `W4_LUT` and dense `FP16` avoid the INT8 cliffs. [`ane-weights cohere-pipeline`](../python/ane_weights/cohere/pipeline.py) and [`export/cohere_coreml.py`](../export/cohere_coreml.py) enforce `SWIGLU_DOWN_GAUGE = 16.0` on SwiGLU `down_proj`, `PW2_DOWN_GAUGE = 4.0` on unprofiled Conformer `pw2`, exact FP16 RoPE tables, 3-tier `FP16`/`Q8_CHANNEL`/`W4_LUT` placement, and `res_scale = 2.0` + peak-guarded `RMSNorm` on `48L` `2.0B` (`5,583 / 5,583` `100%` ANE ops in `MLComputePlan`; see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md)).
 
 ```sh
-uv run --python 3.12 --script export/cohere_coreml.py \
+python3 export/cohere_coreml.py \
   --model <path/to/cohere-stock-dir> \
   --precision q4 --buckets 112 --out <path/to/out/coreml_q4>
 ```

@@ -192,6 +192,9 @@ struct Seam {
     size_t prev_tail_end = 0;
 };
 
+// Strips a synthetic chunk-boundary '.' from `prev` when `next` begins with a Unicode lowercase letter.
+void strip_synthetic_period_before_lower(Word &prev, const Word &next) noexcept;
+
 // Passes the words of the piece that ends at `piece_end` (timestamps in the recording) through `seam`: merges the
 // pending words of the piece before into them via merge_overlap_words(), then, if this piece is cut through speech
 // (`overlaps_next`), holds back its words that end in its last Transcriber::piece_overlap samples. `words` is left

@@ -235,23 +235,23 @@ The fix is structural: register all `AVAudioEngine` lifecycle observers with **`
 python3 tests/python/test_coding_rules.py
 
 # 2. Verify ANE Q8 SwiGLU K=16 gauge (real ANE), FP16 RoPE hygiene, GPTQ & statistical gates
-uv run pytest \
+pytest \
   tests/python/test_ane_q8_swiglu_gauge.py \
   tests/python/test_cohere_q8_hygiene.py \
   tests/python/test_cohere_export_gptq.py \
   tests/python/test_stats_eval_mil_eternal_laws.py
 
 # 3. Verify macOS live final-word flush under CoreAudio +-2 LSB warmup + -40 dBFS room noise
-uv run pytest tests/python/test_live_final_word_gate.py -v
+pytest tests/python/test_live_final_word_gate.py -v
 
 # 4. Run Cohere 2.0B Q4 latency & 67-clip SNR-sweep benchmarks on M4 Max
 python3 bench/latency.py --backend cohere-coreml --precision q4
-uv run ane-weights eval quality --snr-sweep \
+ane-weights eval quality --snr-sweep \
   --model "$HOME/Library/Application Support/ane-dictate/cohere" \
   --configs cohere-coreml:q4:batch cohere-coreml:q4:live
 
 # 5. Fast audit of a stock Cohere checkpoint against all ANE hardware & vitality laws (1-6 s)
-uv run ane-weights cohere-pipeline --model <path/to/cohere-stock-dir> --dry-run
+ane-weights cohere-pipeline --model <path/to/cohere-stock-dir> --dry-run
 ```
 
 ---

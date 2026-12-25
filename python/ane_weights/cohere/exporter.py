@@ -1,7 +1,7 @@
 """CoreML ANE exporter implementation for `CohereLabs/cohere-transcribe-2.0` (`2.0B`).
 
-For `2.0B` (48 layers, d=1280), `plan_runtime_ane_stages` splits the encoder into `3 × 16L` zero-copy stages
-(`encoder_s0`, `encoder_s1`, `encoder_s2`) for `T=32` and `T=112` buckets.
+For `2.0B` (48 layers, d=1280), `plan_runtime_ane_stages` splits the encoder into `6 × 8L` zero-copy stages
+(`encoder_s0` .. `encoder_s5`) for `T=32` and `T=112` buckets.
 
 General body matrices (`L1..L_{N-3}`) are W4 group-32 LUT palettized, while boundary layers (`L0, L_{N-2}, L_{N-1}`)
 are Q8 per-channel quantized and `RMSNorm` scales, BN-folded depthwise convs, and heads remain in FP16/FP32.

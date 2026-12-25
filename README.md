@@ -75,8 +75,8 @@ Measured on Apple M4 Max with weight-repaired `v2` bundles (100% ANE encoder pla
 ```sh
 python3 bench/latency.py --backend cohere-coreml --precision q4
 python3 bench/latency.py --backend cohere-coreml --precision q4 --json base.json --baseline base.json --max-regression-pct 10
-uv run ane-weights eval quality --snr-sweep --model "$HOME/Library/Application Support/ane-dictate/cohere" --configs cohere-coreml:q4:batch cohere-coreml:q4:live
-uv run bench/render_figs.py --check
+ane-weights eval quality --snr-sweep --model "$HOME/Library/Application Support/ane-dictate/cohere" --configs cohere-coreml:q4:batch cohere-coreml:q4:live
+python3 bench/render_figs.py --check
 ```
 </details>
 
@@ -131,8 +131,8 @@ CLI: `ane-dictate download|serve|doctor|start|stop|abort|status|reload-vocab|tra
 ```sh
 cmake --preset default && cmake --build --preset default -j && ctest --preset default --output-on-failure
 cmake --preset tsan && cmake --build --preset tsan -j && ctest --preset tsan -L unit --output-on-failure
-uv run ane-weights cohere-pipeline --help
-uv run ane-weights cohere-trace --help
+ane-weights cohere-pipeline --help
+ane-weights cohere-trace --help
 ```
 Requires Apple silicon macOS, Xcode CLT, and CMake ≥ 3.28 (zero external C++ dependencies, zero private ANE frameworks, zero MLX runtime dependency).
 </details>

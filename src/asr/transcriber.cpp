@@ -265,14 +265,19 @@ bool same_word_concat(std::string_view s0, std::string_view s1, std::string_view
     return same_word(heap, target);
 }
 
+bool starts_unicode_lower(std::string_view text) noexcept {
+    if (text.empty())
+        return false;
+    size_t first_len = 0;
+    const uint32_t first_cp = decode_utf8_advance(text, first_len);
+    return detail::is_unicode_lower_cp(first_cp);
+}
+
 void strip_if_continuous_seam_period(Word &prev, const Word &next) noexcept {
     constexpr size_t kContinuousSeamGap = sample_rate * 4 / 10; // 400 ms
     if (!has_synthetic_boundary_period(prev.text))
         return;
-    size_t first_len = 0;
-    const uint32_t first_cp = next.text.empty() ? 0u : decode_utf8_advance(next.text, first_len);
-    const bool next_starts_lower = !next.text.empty() && detail::is_unicode_lower_cp(first_cp);
-    if (next_starts_lower || next.start_sample <= prev.end_sample + kContinuousSeamGap)
+    if (starts_unicode_lower(next.text) || next.start_sample <= prev.end_sample + kContinuousSeamGap)
         (void)strip_synthetic_boundary_period(prev.text);
 }
 
@@ -549,7 +554,9 @@ void merge_overlap_words_impl(std::vector<Word> &tail_a, const std::vector<Word>
                  next_word->text.front() >= 'a' && next_word->text.front() <= 'z');
             if (prefer_a && a_at_seam_edge && has_continuation && ends_with_sentence_terminator(chosen.text) &&
                 !ends_with_sentence_terminator(head_b[j].text)) {
-                if (!starts_ascii_upper(head_b[j].text)) {
+                if (!starts_ascii_upper(head_b[j].text) ||
+                    (starts_ascii_upper(chosen.text) && next_word != nullptr &&
+                     starts_unicode_lower(next_word->text))) {
                     chosen.text = head_b[j].text;
                 } else if (j == 0 && !starts_ascii_upper(chosen.text)) {
                     (void)strip_synthetic_boundary_period(chosen.text);
@@ -620,6 +627,11 @@ void merge_overlap_words_impl(std::vector<Word> &tail_a, const std::vector<Word>
         merged[k].end_sample = std::max(merged[k].end_sample, merged[k].start_sample);
     }
     tail_a = std::move(merged);
+}
+
+void strip_synthetic_period_before_lower(Word &prev, const Word &next) noexcept {
+    if (has_synthetic_boundary_period(prev.text) && starts_unicode_lower(next.text))
+        (void)strip_synthetic_boundary_period(prev.text);
 }
 
 void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &head_b, size_t overlap_start,
@@ -846,6 +858,8 @@ std::vector<Word> Transcriber::words(const float *samples, size_t n, Language la
         finalize_piece_timestamps(piece, p.at, p.size, v);
         if (plan.size() > 1)
             stitch_piece(seam, piece, p.at + p.size, p.overlaps_next, has_model_ts);
+        if (!out.empty() && !piece.empty())
+            strip_synthetic_period_before_lower(out.back(), piece.front());
         out.insert(out.end(), std::make_move_iterator(piece.begin()), std::make_move_iterator(piece.end()));
     }
     timing_.chunks = plan.size();
