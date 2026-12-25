@@ -661,7 +661,7 @@ dictate_load_info_c make_load_info(const BundleInfo &inspected, Precision prec, 
     info_tmp.e5_hk_ms = lt.e5_hk_ms;
     info_tmp.rdadvise_ms = lt.rdadvise_ms;
     info_tmp.t112_ms = lt.t112_ms;
-    const size_t n_stages = std::min<size_t>(4u, lt.stage_ms_count);
+    const size_t n_stages = std::min<size_t>(DICTATE_MAX_LOAD_STAGES, lt.stage_ms_count);
     info_tmp.stage_ms_count = n_stages;
     for (size_t i = 0; i < n_stages; ++i)
         info_tmp.stage_ms[i] = lt.stage_ms[i];

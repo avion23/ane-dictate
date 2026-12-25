@@ -33,19 +33,35 @@ constexpr size_t expected_stage_count_or_zero(int enc_layers) noexcept {
     constexpr int max_layers_per_stage = 24;
     if (enc_layers <= max_layers_per_stage)
         return 1;
-    const int step = enc_layers >= 40 ? 16 : max_layers_per_stage;
+    const int step = enc_layers >= 40 ? 8 : max_layers_per_stage;
     return size_t((enc_layers + step - 1) / step);
 }
 
+constexpr bool is_valid_stage_count(int enc_layers, size_t n_stages) noexcept {
+    if (enc_layers <= 0 || n_stages == 0 || n_stages > Transcriber::LoadTiming::kMaxStageTimingCount)
+        return false;
+    if (enc_layers <= 24)
+        return n_stages == 1;
+    if (enc_layers >= 40) {
+        if (n_stages == expected_stage_count_or_zero(enc_layers))
+            return true;
+        return n_stages >= 3 && (enc_layers % static_cast<int>(n_stages)) == 0;
+    }
+    return n_stages == expected_stage_count_or_zero(enc_layers);
+}
+
 static_assert(expected_stage_count_or_zero(0) == 0 && expected_stage_count_or_zero(24) == 1 &&
-              expected_stage_count_or_zero(36) == 2 && expected_stage_count_or_zero(42) == 3 &&
-              expected_stage_count_or_zero(44) == 3 && expected_stage_count_or_zero(48) == 3);
+              expected_stage_count_or_zero(36) == 2 && expected_stage_count_or_zero(42) == 6 &&
+              expected_stage_count_or_zero(44) == 6 && expected_stage_count_or_zero(48) == 6);
+static_assert(is_valid_stage_count(48, 3) && is_valid_stage_count(48, 6) && is_valid_stage_count(48, 12));
+static_assert(!is_valid_stage_count(48, 0) && !is_valid_stage_count(48, 2) && !is_valid_stage_count(48, 5) &&
+              !is_valid_stage_count(48, 13));
 
 size_t expected_stage_count(int enc_layers);
 std::vector<std::filesystem::path> find_stage_dirs(const std::filesystem::path &dir, int cap);
 std::vector<std::filesystem::path> find_multifunc_stage_dirs(const std::filesystem::path &dir);
 void validate_stage_dirs(const std::vector<std::filesystem::path> &stages, int enc_layers, int cap,
-                         bool multifunction = false);
+                         bool multifunction = false, size_t manifest_stage_count = 0);
 
 struct PeekedEncoderDims {
     int enc_hidden = 0;

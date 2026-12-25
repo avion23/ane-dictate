@@ -679,7 +679,7 @@ void test_decoder_bounds_rep_cjk_nan_and_validation() {
         } catch (const std::runtime_error &e) {
             err = e.what();
         }
-        check(err.find("expected 3 encoder stage") != std::string::npos,
+        check(err.find("invalid encoder stage count 2 for 48 layers") != std::string::npos,
               "P2 partial 3-stage bundle: 2 of 3 stages for 48L fails loudly");
 
         // Also reject 2 stages when enc_layers == 24 (expected 1 single-stage encoder_t112.mlmodelc).
@@ -693,7 +693,7 @@ void test_decoder_bounds_rep_cjk_nan_and_validation() {
         } catch (const std::runtime_error &e) {
             err = e.what();
         }
-        check(err.find("expected 1 encoder stage") != std::string::npos,
+        check(err.find("invalid encoder stage count 2 for 24 layers") != std::string::npos,
               "P2 stage mismatch: 2 stages for 24L fails loudly");
 
         // Reordered JSON where "pieces" precedes "enc_hidden"/"enc_layers" still falls back cleanly from
@@ -708,7 +708,7 @@ void test_decoder_bounds_rep_cjk_nan_and_validation() {
         } catch (const std::runtime_error &e) {
             err = e.what();
         }
-        check(err.find("expected 3 encoder stage") != std::string::npos,
+        check(err.find("invalid encoder stage count 2 for 48 layers") != std::string::npos,
               "reordered cohere_vocab.json falls back cleanly and rejects partial stages");
         fs::remove_all(root);
     }

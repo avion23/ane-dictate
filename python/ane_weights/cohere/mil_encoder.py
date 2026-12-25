@@ -223,8 +223,7 @@ def build_stage_mil_program(
             xs = x
         x2 = mb.mul(x=xs, y=xs, name=f"{prefix}_x2")
         ms = mb.reduce_mean(x=x2, axes=[1], keep_dims=True, name=f"{prefix}_ms")
-        ms_eps = mb.add(x=ms, y=eps_f16, name=f"{prefix}_eps")
-        inv = mb.rsqrt(x=ms_eps, name=f"{prefix}_rsqrt")
+        inv = mb.rsqrt(x=ms, epsilon=eps_f16, name=f"{prefix}_rsqrt")
         g = checked_f16(gamma_1d, prefix).reshape(1, -1, 1, 1)
         normed = mb.mul(x=xs, y=inv, name=f"{prefix}_norm")
         return mb.mul(x=normed, y=g, name=f"{prefix}_out")
@@ -232,7 +231,7 @@ def build_stage_mil_program(
     def mil_head_rmsnorm(qh, gamma_hd: np.ndarray, prefix: str):
         q2 = mb.mul(x=qh, y=qh, name=f"{prefix}_q2")
         ms = mb.reduce_mean(x=q2, axes=[2], keep_dims=True, name=f"{prefix}_ms")
-        inv = mb.rsqrt(x=mb.add(x=ms, y=eps_f16), name=f"{prefix}_rsqrt")
+        inv = mb.rsqrt(x=ms, epsilon=eps_f16, name=f"{prefix}_rsqrt")
         g = checked_f16(gamma_hd, prefix).reshape(1, 1, cfg.enc_head_dim, 1)
         return mb.mul(x=mb.mul(x=qh, y=inv), y=g, name=f"{prefix}_out")
 

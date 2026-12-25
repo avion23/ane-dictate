@@ -398,7 +398,7 @@ def test_cohere_eternal_laws_vitality_tiering_qk_lift_and_jetsam_budget() -> Non
     cfg_2b = CohereConfig.cohere_2b()
     cfg_small = CohereConfig(enc_layers=8)
     assert plan_runtime_ane_stages(cfg_small) == [(0, 8)]
-    assert plan_runtime_ane_stages(cfg_2b) == [(0, 16), (16, 32), (32, 48)]
+    assert plan_runtime_ane_stages(cfg_2b) == [(0, 8), (8, 16), (16, 24), (24, 32), (32, 40), (40, 48)]
     assert cohere_ane_residual_scale(cfg_2b) == 2.0 and cohere_ane_residual_scale(cfg_small) == 64.0
 
     # Q/K subnormal lift is capped strictly at 16x (never 32x) and preserves RMSNorm up to FP32 rounding.

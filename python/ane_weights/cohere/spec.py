@@ -609,10 +609,10 @@ def qk_subnormal_lift_scale(w_q: np.ndarray, w_k: np.ndarray, *, max_lift: float
 
 
 def plan_runtime_ane_stages(cfg: CohereConfig, *, max_layers_per_stage: int = 24) -> list[tuple[int, int]]:
-    """Single-source-of-truth ANE stage ranges (3x<=16L for 40..48L 2.0B; 1-stage when <= max_layers_per_stage)."""
+    """Single-source-of-truth ANE stage ranges (6x<=8L for 40..48L 2.0B; 1-stage when <= max_layers_per_stage)."""
     if cfg.enc_layers <= max_layers_per_stage:
         return [(0, cfg.enc_layers)]
-    step = 16 if cfg.enc_layers >= 40 else max_layers_per_stage
+    step = 8 if cfg.enc_layers >= 40 else max_layers_per_stage
     return [(s, min(cfg.enc_layers, s + step)) for s in range(0, cfg.enc_layers, step)]
 
 

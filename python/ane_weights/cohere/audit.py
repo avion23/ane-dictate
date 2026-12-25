@@ -821,10 +821,13 @@ def audit_cohere_mlmodelc_stage(
             total_rms_norms += 1
             x2_name = f"{prefix}_x2"
             eps_name = f"{prefix}_eps"
+            rsqrt_name = f"{prefix}_rsqrt"
             out_name = f"{prefix}_out"
-            for req in (x2_name, eps_name, out_name):
+            for req in (x2_name, out_name):
                 if req not in ops_by_name:
                     raise ValueError(f"{mlmodelc_dir.name}: missing RMSNorm op {req}")
+            if eps_name not in ops_by_name and rsqrt_name not in ops_by_name:
+                raise ValueError(f"{mlmodelc_dir.name}: missing RMSNorm op {eps_name} or {rsqrt_name}")
             scaled_name = f"{prefix}_scaled"
             guard_name = f"{prefix}_guard"
             has_dyn_guard = (
@@ -859,11 +862,19 @@ def audit_cohere_mlmodelc_stage(
                     f"missing peak-guard ({guard_name}/{scaled_name})"
                 )
 
-            eps_args = mil_arg_vars(ops_by_name[eps_name][2])
-            eps_val = check_scalar_const(eps_args.get("y"), f"{eps_name} epsilon")
+            if eps_name in ops_by_name:
+                eps_args = mil_arg_vars(ops_by_name[eps_name][2])
+                eps_val = check_scalar_const(eps_args.get("y"), f"{eps_name} epsilon")
+            else:
+                if ops_by_name[rsqrt_name][0] != "rsqrt":
+                    got_op = ops_by_name[rsqrt_name][0]
+                    raise ValueError(f"{mlmodelc_dir.name}: {rsqrt_name} op={got_op}, expected rsqrt")
+                rsqrt_args = mil_arg_vars(ops_by_name[rsqrt_name][2])
+                eps_val = check_scalar_const(rsqrt_args.get("epsilon"), f"{rsqrt_name} epsilon")
             if not math.isfinite(eps_val) or abs(eps_val - expected_eps) > 1e-7:
+                eps_label = eps_name if eps_name in ops_by_name else rsqrt_name
                 raise ValueError(
-                    f"{mlmodelc_dir.name}: {eps_name} epsilon={eps_val:g}, expected {expected_eps:g}"
+                    f"{mlmodelc_dir.name}: {eps_label} epsilon={eps_val:g}, expected {expected_eps:g}"
                 )
 
             out_args = mil_arg_vars(ops_by_name[out_name][2])

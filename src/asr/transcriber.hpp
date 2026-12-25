@@ -53,6 +53,7 @@ class Transcriber {
     };
 
     struct LoadTiming {
+        static constexpr size_t kMaxStageTimingCount = 12;
         char mode[24]{};
         bool e5_warm = false;
         bool head_overlapped = false;
@@ -60,7 +61,7 @@ class Transcriber {
         double e5_hk_ms = 0.0;
         double rdadvise_ms = 0.0;
         double t112_ms = 0.0;
-        double stage_ms[4]{};
+        double stage_ms[kMaxStageTimingCount]{};
         size_t stage_ms_count = 0;
         double t32_ms = 0.0;
         double head_ms = 0.0;

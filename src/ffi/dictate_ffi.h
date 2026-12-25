@@ -57,7 +57,9 @@ typedef struct dictate_load_info_c {
     double e5_hk_ms;
     double rdadvise_ms;
     double t112_ms;
-    double stage_ms[4];
+#define DICTATE_MAX_LOAD_STAGES 12u
+
+    double stage_ms[DICTATE_MAX_LOAD_STAGES];
     size_t stage_ms_count;
     double t32_ms;
     double cpu_head_ms;

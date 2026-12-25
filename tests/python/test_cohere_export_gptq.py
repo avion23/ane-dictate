@@ -764,7 +764,14 @@ def test_print_plan_describes_runtime_chain() -> None:
     result = subprocess.run([sys.executable, exp.__file__, '--variant', '2b', '--print-plan'],
                             check=True, capture_output=True, text=True)
     stages = json.loads(result.stdout)['stages']
-    assert [(s['layer_start'], s['layer_end']) for s in stages] == [(0, 16), (16, 32), (32, 48)]
+    assert [(s['layer_start'], s['layer_end']) for s in stages] == [
+        (0, 8),
+        (8, 16),
+        (16, 24),
+        (24, 32),
+        (32, 40),
+        (40, 48),
+    ]
     assert all(s['outputs'] == ['enc_final'] for s in stages)
 
 
@@ -1635,7 +1642,7 @@ def test_remapped_weights_stages_and_residual_scale_42_44() -> None:
             wb_kernel=3,
         )
         stages = plan_runtime_ane_stages(cfg)
-        assert len(stages) == 3
+        assert len(stages) == 6
         assert all((end - start) <= 16 for start, end in stages)
         assert stages[0][0] == 0 and stages[-1][1] == n_layers
         assert cohere_ane_residual_scale(cfg) == 2.0

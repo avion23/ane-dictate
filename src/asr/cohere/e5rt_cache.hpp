@@ -23,24 +23,30 @@ inline constexpr size_t kDefaultMaxE5Entries = 128;
 static_assert(kDefaultMaxE5Entries >= 128);
 inline constexpr uint64_t kIosDualBucketMinAvailBytes = (512ULL << 20);
 inline constexpr uint64_t kSpeechWorkerPrewarmStageTransientPeakBytes = (24ULL << 20);
+inline constexpr uint64_t kSpeechWorkerPrewarmCompactStageTransientPeakBytes = (14ULL << 20);
 inline constexpr uint64_t kSpeechWorkerPrewarmRetainedPerStageBytes = (6ULL << 20);
+inline constexpr uint64_t kSpeechWorkerPrewarmCompactRetainedPerStageBytes = (4ULL << 20);
 inline constexpr uint64_t kSpeechWorkerPrewarmSafetyMarginBytes = (4ULL << 20);
 inline constexpr uint64_t kWarmStageLoadProjectedDeltaBytes = (12ULL << 20);
 inline constexpr size_t kDefaultMaxPlanCacheFiles = 8;
 inline constexpr size_t kDefaultMaxWarmStampFiles = 8;
 
 // Projected-peak yield gate for low-RAM SpeechWorker cold prewarm: yields after persisting a newly compiled stage
-// when remaining available memory cannot cover max(observed_delta, 24 MiB) + 6 MiB retained + 4 MiB safety margin.
+// when remaining available memory cannot cover max(observed_delta, floor) + retained + 4 MiB safety margin.
+// For stage_count >= 6 (<= 8L stages, measured peakMiB 10.6..15.8 MiB vs 35 MiB Jetsam), uses a compact 14 MiB
+// floor and 4 MiB retained estimate so multiple stages compile per spawn without O(K^2) warm re-loads.
 constexpr bool should_yield_after_cold_prewarm_stage(bool did_cold_compile, size_t next_stage_index, size_t stage_count,
                                                      uint64_t avail_bytes,
                                                      uint64_t observed_stage_live_delta_bytes) noexcept {
     if (!did_cold_compile || next_stage_index >= stage_count)
         return false;
-    const uint64_t base_peak = observed_stage_live_delta_bytes > kSpeechWorkerPrewarmStageTransientPeakBytes
-                                   ? observed_stage_live_delta_bytes
-                                   : kSpeechWorkerPrewarmStageTransientPeakBytes;
-    const uint64_t projected_next_peak =
-        base_peak + kSpeechWorkerPrewarmRetainedPerStageBytes + kSpeechWorkerPrewarmSafetyMarginBytes;
+    const bool compact_stages = stage_count >= 6;
+    const uint64_t floor_peak = compact_stages ? kSpeechWorkerPrewarmCompactStageTransientPeakBytes
+                                               : kSpeechWorkerPrewarmStageTransientPeakBytes;
+    const uint64_t retained = compact_stages ? kSpeechWorkerPrewarmCompactRetainedPerStageBytes
+                                             : kSpeechWorkerPrewarmRetainedPerStageBytes;
+    const uint64_t base_peak = observed_stage_live_delta_bytes > floor_peak ? observed_stage_live_delta_bytes : floor_peak;
+    const uint64_t projected_next_peak = base_peak + retained + kSpeechWorkerPrewarmSafetyMarginBytes;
     return avail_bytes < projected_next_peak;
 }
 
@@ -51,6 +57,10 @@ static_assert(should_yield_after_cold_prewarm_stage(true, 1, 3, (34ULL << 20) - 
 static_assert(!should_yield_after_cold_prewarm_stage(true, 1, 3, 34ULL << 20, 0));
 static_assert(should_yield_after_cold_prewarm_stage(true, 1, 3, 36ULL << 20, 30ULL << 20));
 static_assert(!should_yield_after_cold_prewarm_stage(true, 1, 3, 40ULL << 20, 30ULL << 20));
+static_assert(should_yield_after_cold_prewarm_stage(true, 1, 6, (22ULL << 20) - 1, 0));
+static_assert(!should_yield_after_cold_prewarm_stage(true, 1, 6, 22ULL << 20, 0));
+static_assert(should_yield_after_cold_prewarm_stage(true, 1, 6, 27ULL << 20, 20ULL << 20));
+static_assert(!should_yield_after_cold_prewarm_stage(true, 1, 6, 28ULL << 20, 20ULL << 20));
 
 // Forces serial cold load path when the large bucket E5 cache is cold or available memory is below projected delta.
 constexpr bool should_force_serial_cold_load(bool large_e5_warm, uint64_t avail_bytes,

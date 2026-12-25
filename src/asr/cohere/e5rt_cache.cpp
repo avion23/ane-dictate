@@ -10,6 +10,7 @@
 #include <fstream>
 #include <limits>
 #include <pthread.h>
+#include <csignal>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -850,6 +851,50 @@ bool snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, const std::
     fs::create_directories(vault_parent, mk_ec);
     if (mk_ec)
         return false;
+
+    // Reap orphaned .vault_snap_*.staging / .vault_tmp_*.staging directories left by killed/aborted snapshots.
+    {
+        const auto now_ft = fs::file_time_type::clock::now();
+        const pid_t self_pid = ::getpid();
+        std::error_code reap_ec;
+        for (fs::directory_iterator it(vault_parent, reap_ec), end; !reap_ec && it != end; it.increment(reap_ec)) {
+            const std::string name = it->path().filename().string();
+            const bool is_vault_staging =
+                (starts_with(name, ".vault_snap_") || starts_with(name, ".vault_tmp_")) &&
+                has_nonempty_stem_ext(name, ".staging");
+            if (!is_vault_staging)
+                continue;
+            bool stale = false;
+            const std::string_view stem(name.data(), name.size() - 8); // strip ".staging"
+            const size_t u3 = stem.rfind('_');
+            const size_t u2 = (u3 != std::string_view::npos && u3 > 0) ? stem.rfind('_', u3 - 1) : std::string_view::npos;
+            const size_t u1 = (u2 != std::string_view::npos && u2 > 0) ? stem.rfind('_', u2 - 1) : std::string_view::npos;
+            if (u1 != std::string_view::npos && u2 != std::string_view::npos && u2 > u1 + 1) {
+                const std::string_view pid_sv = stem.substr(u1 + 1, u2 - u1 - 1);
+                char pid_buf[24];
+                if (pid_sv.size() < sizeof(pid_buf)) {
+                    std::memcpy(pid_buf, pid_sv.data(), pid_sv.size());
+                    pid_buf[pid_sv.size()] = '\0';
+                    char *endp = nullptr;
+                    const long parsed = std::strtol(pid_buf, &endp, 10);
+                    if (endp == pid_buf + pid_sv.size() && parsed > 0 && static_cast<pid_t>(parsed) != self_pid) {
+                        if (::kill(static_cast<pid_t>(parsed), 0) != 0 && errno == ESRCH)
+                            stale = true;
+                    }
+                }
+            }
+            if (!stale) {
+                std::error_code mt_ec;
+                const auto mtime = fs::last_write_time(it->path(), mt_ec);
+                if (!mt_ec && (now_ft - mtime) >= std::chrono::seconds(600))
+                    stale = true;
+            }
+            if (stale) {
+                std::error_code rm_stale_ec;
+                fs::remove_all(it->path(), rm_stale_ec);
+            }
+        }
+    }
 
     const fs::path stage_os = create_unique_staging_dir(vault_parent, ".vault_snap_" + vault_os.filename().string());
     if (stage_os.empty())
