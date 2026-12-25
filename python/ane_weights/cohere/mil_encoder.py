@@ -688,6 +688,79 @@ def inject_post_conv_row_scales(mlmodel, row_scales: Mapping[str, np.ndarray]):
     return rebuilt
 
 
+def inject_cached_w4_linear_weights(
+    mlmodel,
+    cached_w4_linear: Mapping[str, tuple[np.ndarray, np.ndarray]],
+):
+    """Replaces listed `conv` op weights with exact symmetric per-channel `int4` `constexpr_blockwise_shift_scale`.
+
+    Re-serializes via `ct.convert(..., pass_pipeline=ct.PassPipeline.EMPTY)` so coremltools persists the mutated
+    MIL program without re-quantizing or dropping inserted `constexpr_blockwise_shift_scale` ops.
+    """
+    import coremltools as ct
+    from coremltools.converters.mil import Builder as mb
+    from coremltools.converters.mil.mil import types
+
+    if not cached_w4_linear:
+        return mlmodel
+    block = mlmodel._mil_program.functions["main"]
+    ops_by_name = {op.name: op for op in block.operations if op.name}
+    expected_q_names: list[str] = []
+    for op_name, (q_i8_raw, sc_f16_raw) in cached_w4_linear.items():
+        if op_name not in ops_by_name or ops_by_name[op_name].op_type != "conv":
+            raise ValueError(f"inject_cached_w4_linear_weights: missing conv op {op_name!r}")
+        conv_op = ops_by_name[op_name]
+        old_w_var = conv_op.weight
+        if len(old_w_var.shape) != 4 or old_w_var.shape[2] != 1 or old_w_var.shape[3] != 1:
+            raise ValueError(
+                f"inject_cached_w4_linear_weights: expected 1x1 conv for {op_name!r}, got {old_w_var.shape}"
+            )
+        if len(old_w_var.child_ops) != 1 or old_w_var.child_ops[0] is not conv_op:
+            raise ValueError(f"inject_cached_w4_linear_weights: weight var for {op_name!r} is shared")
+        out_c, in_c = int(old_w_var.shape[0]), int(old_w_var.shape[1])
+        q_i8 = np.asarray(q_i8_raw, dtype=np.int8).reshape(out_c, in_c)
+        if int(np.min(q_i8)) < -7 or int(np.max(q_i8)) > 7:
+            raise ValueError(
+                f"inject_cached_w4_linear_weights: {op_name!r} codes out of [-7, +7]: "
+                f"[{int(np.min(q_i8))}, {int(np.max(q_i8))}]"
+            )
+        sc_f16 = np.asarray(sc_f16_raw, dtype=np.float16).reshape(out_c)
+        if not np.all(np.isfinite(sc_f16)) or np.any(sc_f16 < np.float16(0.0)):
+            raise ValueError(f"inject_cached_w4_linear_weights: invalid scale_f16 for {op_name!r}")
+        if np.any(sc_f16 == np.float16(0.0)) and np.any(q_i8[sc_f16 == np.float16(0.0)] != 0):
+            raise ValueError(f"inject_cached_w4_linear_weights: non-zero int4 codes under zero scale for {op_name!r}")
+        q_i4_4d = np.ascontiguousarray(q_i8.reshape(out_c, in_c, 1, 1).astype(types.np_int4_dtype))
+        sc_4d = np.ascontiguousarray(sc_f16.reshape(out_c, 1, 1, 1).astype(np.float16))
+        q_name = f"{op_name}_weight_0_quantized"
+        with block:
+            wq_var = mb.constexpr_blockwise_shift_scale(
+                data=q_i4_4d,
+                scale=sc_4d,
+                before_op=conv_op,
+                name=q_name,
+            )
+            block.replace_uses_of_var_after_op(anchor_op=wq_var.op, old_var=old_w_var, new_var=wq_var)
+            if old_w_var.op is not None and not old_w_var.child_ops:
+                block.remove_ops([old_w_var.op])
+        expected_q_names.append(q_name)
+
+    rebuilt = ct.convert(
+        mlmodel._mil_program,
+        convert_to="mlprogram",
+        compute_precision=ct.precision.FLOAT16,
+        minimum_deployment_target=ct.target.iOS18,
+        skip_model_load=True,
+        pass_pipeline=ct.PassPipeline.EMPTY,
+    )
+    rebuilt_ops = {op.name: op.op_type for op in rebuilt._mil_program.functions["main"].operations if op.name}
+    missing = [nm for nm in expected_q_names if rebuilt_ops.get(nm) != "constexpr_blockwise_shift_scale"]
+    if missing:
+        raise RuntimeError(
+            f"inject_cached_w4_linear_weights: missing constexpr_blockwise_shift_scale op(s): {missing[:5]}"
+        )
+    return rebuilt
+
+
 def compress_cohere_encoder(
     mlmodel,
     cfg: CohereConfig,
@@ -706,6 +779,7 @@ def compress_cohere_encoder(
     cached_q4_luts: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
     w4_row_scales: Mapping[str, np.ndarray] | None = None,
     w4_linear_int4: bool = False,
+    cached_w4_linear: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
 ):
     """Applies W4 group-32 palettization to general body ops, Q8 to low-activation protected ops, and FP16 to
     high-activation ops (`fp8_scale >= 150`) so ANE INT8 convs obey both the `|x_j| < 4096.0` (`2^12`, 16x
@@ -778,6 +852,15 @@ def compress_cohere_encoder(
             unknown_ops = sorted((fp16_ops | q8_ops_raw) - valid_all_linear_ops)
             if unknown_ops:
                 raise ValueError(f"Protected ops contain unknown Cohere linear op(s): {unknown_ops[:5]}")
+            cached_w4_stage = (
+                {
+                    op_name: cached_w4_linear[op_name]
+                    for op_name in stage_linear_ops
+                    if op_name in cached_w4_linear and op_name not in fp16_ops and op_name not in q8_ops
+                }
+                if cached_w4_linear
+                else {}
+            )
             int4_cfg = ct.optimize.coreml.OpLinearQuantizerConfig(
                 mode="linear_symmetric",
                 dtype="int4",
@@ -787,7 +870,7 @@ def compress_cohere_encoder(
             q4_configs: dict[str, object] = {
                 op_name: int4_cfg
                 for op_name in stage_linear_ops
-                if op_name not in fp16_ops and op_name not in q8_ops
+                if op_name not in fp16_ops and op_name not in q8_ops and op_name not in cached_w4_stage
             }
             compressed = (
                 ct.optimize.coreml.linear_quantize_weights(
@@ -812,6 +895,8 @@ def compress_cohere_encoder(
                     compressed,
                     config=ct.optimize.coreml.OptimizationConfig(global_config=None, op_name_configs=q8_promote),
                 )
+            if cached_w4_stage:
+                compressed = inject_cached_w4_linear_weights(compressed, cached_w4_stage)
             audit_compressed_encoder_mil(compressed, cfg, layer_start=layer_start, layer_end=hi)
             return compressed
         if pre_pal_ops:

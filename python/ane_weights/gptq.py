@@ -2158,6 +2158,324 @@ def oas_uncentered_moment(
     return 0.5 * (s_out + s_out.T)
 
 
+def _safe_w4_linear_scale_f16(scale_f64: np.ndarray, active_mask: np.ndarray) -> np.ndarray:
+    """Casts candidate per-row W4 linear scales to finite non-negative FP16 (0.0 for inactive zero rows)."""
+    s_clean = np.where(active_mask & np.isfinite(scale_f64) & (scale_f64 > 0.0), scale_f64, 0.0)
+    s_clamped = np.where(active_mask, np.clip(s_clean, 6e-8, FP16_MAX), 0.0)
+    return np.ascontiguousarray(s_clamped.astype(np.float16), dtype=np.float16)
+
+
+def _eval_w4_linear_hess_row_loss(
+    w_orig: np.ndarray,
+    w_cand: np.ndarray,
+    *,
+    use_r_eval: bool,
+    r_scaled_f32: np.ndarray | None,
+    damp_scaled: float,
+    h_eval: np.ndarray | None,
+) -> np.ndarray:
+    """Exact per-row quadratic Hessian loss `(w_i - q_i) H (w_i - q_i)^T` scaled by 1/h_scale."""
+    diff = (w_orig - w_cand).astype(np.float32 if use_r_eval else np.float64, copy=False)
+    if use_r_eval:
+        if r_scaled_f32 is None:
+            raise RuntimeError("use_r_eval requires non-null r_scaled_f32")
+        dr = diff @ r_scaled_f32
+        loss = np.einsum("ij,ij->i", dr, dr, dtype=np.float64)
+        if damp_scaled != 0.0:
+            loss -= damp_scaled * np.einsum("ij,ij->i", diff, diff, dtype=np.float64)
+        return loss
+    if h_eval is None:
+        raise RuntimeError("non-Cholesky eval requires non-null h_eval")
+    dh = diff @ h_eval
+    return np.einsum("ij,ij->i", dh, diff, dtype=np.float64)
+
+
+def _refit_w4_linear_scales(
+    w_orig: np.ndarray,
+    q_i8: np.ndarray,
+    fallback_scale_f16: np.ndarray,
+    active_mask: np.ndarray,
+    *,
+    use_r_eval: bool,
+    r_scaled_f32: np.ndarray | None,
+    damp_scaled: float,
+    h_eval: np.ndarray | None,
+) -> np.ndarray:
+    """Closed-form full-Hessian optimal per-row scale `s_i* = (q_i H . w_i) / (q_i H . q_i)` cast to FP16."""
+    if use_r_eval:
+        if r_scaled_f32 is None:
+            raise RuntimeError("use_r_eval requires non-null r_scaled_f32")
+        qf = q_i8.astype(np.float32, copy=False)
+        wf = w_orig.astype(np.float32, copy=False)
+        qr = qf @ r_scaled_f32
+        wr = wf @ r_scaled_f32
+        num = np.einsum("ij,ij->i", qr, wr, dtype=np.float64)
+        den = np.einsum("ij,ij->i", qr, qr, dtype=np.float64)
+        if damp_scaled != 0.0:
+            num -= damp_scaled * np.einsum("ij,ij->i", qf, wf, dtype=np.float64)
+            den -= damp_scaled * np.einsum("ij,ij->i", qf, qf, dtype=np.float64)
+    else:
+        if h_eval is None:
+            raise RuntimeError("non-Cholesky eval requires non-null h_eval")
+        q64 = q_i8.astype(np.float64, copy=False)
+        qh = q64 @ h_eval
+        num = np.einsum("ij,ij->i", qh, w_orig, dtype=np.float64)
+        den = np.einsum("ij,ij->i", qh, q64, dtype=np.float64)
+    valid = active_mask & (den > 1e-30) & (num > 0.0) & np.isfinite(num) & np.isfinite(den)
+    raw = np.where(valid, num / np.maximum(den, 1e-30), fallback_scale_f16.astype(np.float64))
+    return _safe_w4_linear_scale_f16(raw, active_mask)
+
+
+def solve_w4_linear_gptq_matrix(
+    w_f32: np.ndarray,
+    hessian: np.ndarray,
+    *,
+    damp_frac: float = 0.01,
+    blocksize: int = 64,
+    clip_grid_steps: int = 19,
+    min_clip_frac: float = 0.55,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Hessian-optimal symmetric per-channel signed INT4 (`[-7, +7]`) GPTQ solver matching CoreML `int4`.
+
+    Evaluates `{absmax_rtn, clipped_rtn, gptq_pass1, refit1, gptq_pass2, refit2}` under exact quadratic
+    Hessian loss and selects the per-row argmin `(q_best_i8, scale_best_f16)` so every single row is
+    guaranteed `MSE <= absmax RTN`. Returns `(w_q_f32, q_int8, scale_f16)` with exact reconstruction
+    `w_q_f32 == q_int8.astype(float32) * scale_f16.astype(float32)[:, None]`.
+    """
+    if blocksize < 1:
+        raise ValueError(f"blocksize must be >= 1, got {blocksize}")
+    if clip_grid_steps < 2:
+        raise ValueError(f"clip_grid_steps must be >= 2, got {clip_grid_steps}")
+    if not (math.isfinite(min_clip_frac) and 0.1 <= min_clip_frac <= 1.0):
+        raise ValueError(f"min_clip_frac must be in [0.1, 1.0], got {min_clip_frac}")
+
+    orig_shape = w_f32.shape
+    w_in = np.asarray(w_f32)
+    if w_in.ndim < 2:
+        raise ValueError(f"Expected >=2D weight matrix, got shape {orig_shape}")
+    w_orig = np.asarray(w_in, dtype=np.float64).reshape(orig_shape[0], -1)
+    if not np.all(np.isfinite(w_orig)):
+        raise ValueError("Weight matrix contains non-finite entries")
+    out_c, in_c = w_orig.shape
+    if out_c == 0 or in_c == 0:
+        return (
+            np.zeros(orig_shape, dtype=np.float32),
+            np.zeros((out_c, in_c), dtype=np.int8),
+            np.zeros((out_c,), dtype=np.float16),
+        )
+    if hessian.shape != (in_c, in_c):
+        raise ValueError(f"Expected Hessian shape {(in_c, in_c)}, got {hessian.shape}")
+
+    chol_info: dict[str, Any] = {}
+    u_inv_raw, r_reg, chol_info = _cholesky_hessian_inv_and_factor(
+        hessian, damp_frac=damp_frac, diagnostics=chol_info, need_factor=True
+    )
+    h_diag = np.maximum(np.diag(hessian).astype(np.float64), 0.0)
+    h_scale = max(float(np.max(np.abs(h_diag))), 1e-300)
+    use_r_eval = (
+        r_reg is not None
+        and chol_info["dead_diagonal_count"] == 0
+        and chol_info["method"] in ("cholesky", "cholesky_escalated")
+    )
+    if use_r_eval and r_reg is not None:
+        r_sc = r_reg * (1.0 / math.sqrt(h_scale))
+        r_scaled_f32: np.ndarray | None = np.ascontiguousarray(r_sc, dtype=np.float32)
+        damp_scaled = float(chol_info["damp_used"]) / h_scale
+        h_eval: np.ndarray | None = None
+    else:
+        r_scaled_f32 = None
+        damp_scaled = 0.0
+        h_eval = (0.5 * (hessian + hessian.T)) / h_scale
+
+    u_diag = np.diag(u_inv_raw)
+    dk_floor = max(float(np.max(u_diag)) * 1e-12 if u_diag.size else 0.0, 1e-300)
+
+    # Candidate 0: exact CoreML symmetric absmax / 7 RTN baseline.
+    absmax = np.max(np.abs(w_orig), axis=1)
+    active = absmax > 0.0
+    s0_f16 = _safe_w4_linear_scale_f16(absmax / 7.0, active)
+
+    def _quant_rtn_i8(scale_f16: np.ndarray) -> np.ndarray:
+        s64 = scale_f16.astype(np.float64)
+        inv_s = np.where(active & (s64 > 0.0), 1.0 / np.maximum(s64, 1e-30), 0.0)
+        q = np.clip(np.rint(w_orig * inv_s[:, None]), -7.0, 7.0).astype(np.int8)
+        q[~active] = 0
+        return q
+
+    q0_i8 = _quant_rtn_i8(s0_f16)
+
+    # Candidate 1: vectorized diagonal-Hessian optimal clipping grid search (row-chunked for bounded RAM).
+    h_w = h_diag / h_scale
+    s1_f16 = s0_f16.copy()
+    q1_i8 = q0_i8.copy()
+    alphas = np.linspace(min_clip_frac, 1.0, clip_grid_steps, dtype=np.float64)
+    chunk_r = max(32, min(out_c, (4 * 1024 * 1024) // max(1, in_c * 8)))
+    for r0 in range(0, out_c, chunk_r):
+        r1 = min(out_c, r0 + chunk_r)
+        wc = w_orig[r0:r1]
+        ac = active[r0:r1]
+        amc = absmax[r0:r1]
+        best_err = np.full(r1 - r0, np.inf, dtype=np.float64)
+        best_s = s0_f16[r0:r1].copy()
+        for alpha in alphas:
+            sa_f16 = _safe_w4_linear_scale_f16((alpha * amc) / 7.0, ac)
+            sa = sa_f16.astype(np.float64)
+            inv_sa = np.where(ac & (sa > 0.0), 1.0 / np.maximum(sa, 1e-30), 0.0)
+            qa = np.clip(np.rint(wc * inv_sa[:, None]), -7.0, 7.0)
+            diff = wc - qa * sa[:, None]
+            err = (diff * diff) @ h_w
+            better = ac & (err < best_err)
+            best_err = np.where(better, err, best_err)
+            best_s = np.where(better, sa_f16, best_s)
+        s1_f16[r0:r1] = best_s
+        s1_64 = best_s.astype(np.float64)
+        inv_s1 = np.where(ac & (s1_64 > 0.0), 1.0 / np.maximum(s1_64, 1e-30), 0.0)
+        q_chunk = np.clip(np.rint(wc * inv_s1[:, None]), -7.0, 7.0).astype(np.int8)
+        q_chunk[~ac] = 0
+        q1_i8[r0:r1] = q_chunk
+
+    def _run_gptq_int4_pass(scale_f16: np.ndarray) -> np.ndarray:
+        w_work = w_orig.copy()
+        s64 = scale_f16.astype(np.float64)
+        inv_s = np.where(active & (s64 > 0.0), 1.0 / np.maximum(s64, 1e-30), 0.0)
+        q_codes = np.zeros((out_c, in_c), dtype=np.int8)
+        for i1 in range(0, in_c, blocksize):
+            i2 = min(i1 + blocksize, in_c)
+            cnt = i2 - i1
+            w1 = w_work[:, i1:i2].copy()
+            err1 = np.empty_like(w1)
+            u1 = u_inv_raw[i1:i2, i1:i2]
+            for k in range(cnt):
+                col = w1[:, k]
+                d = max(float(u1[k, k]), dk_floor)
+                qk = np.clip(np.rint(col * inv_s), -7.0, 7.0)
+                qk[~active] = 0.0
+                q_codes[:, i1 + k] = qk.astype(np.int8)
+                q_col = qk * s64
+                err_k = (col - q_col) / d
+                err1[:, k] = err_k
+                if k + 1 < cnt:
+                    w1[:, k + 1 :] -= err_k[:, None] * u1[k, k + 1 :][None, :]
+            if i2 < in_c:
+                w_work[:, i2:] -= err1 @ u_inv_raw[i1:i2, i2:]
+        q_codes[~active] = 0
+        return q_codes
+
+    q_p1_i8 = _run_gptq_int4_pass(s1_f16)
+    s_ref1_f16 = _refit_w4_linear_scales(
+        w_orig, q_p1_i8, s1_f16, active,
+        use_r_eval=use_r_eval, r_scaled_f32=r_scaled_f32, damp_scaled=damp_scaled, h_eval=h_eval,
+    )
+    q_p2_i8 = _run_gptq_int4_pass(s_ref1_f16)
+    s_ref2_f16 = _refit_w4_linear_scales(
+        w_orig, q_p2_i8, s_ref1_f16, active,
+        use_r_eval=use_r_eval, r_scaled_f32=r_scaled_f32, damp_scaled=damp_scaled, h_eval=h_eval,
+    )
+
+    candidates = (
+        (q0_i8, s0_f16),
+        (q1_i8, s1_f16),
+        (q_p1_i8, s1_f16),
+        (q_p1_i8, s_ref1_f16),
+        (q_p2_i8, s_ref1_f16),
+        (q_p2_i8, s_ref2_f16),
+    )
+    best_q = q0_i8.copy()
+    best_s = s0_f16.copy()
+    best_loss = _eval_w4_linear_hess_row_loss(
+        w_orig,
+        q0_i8.astype(np.float64) * s0_f16.astype(np.float64)[:, None],
+        use_r_eval=use_r_eval, r_scaled_f32=r_scaled_f32, damp_scaled=damp_scaled, h_eval=h_eval,
+    )
+    for qc, sc in candidates[1:]:
+        wc = qc.astype(np.float64) * sc.astype(np.float64)[:, None]
+        lc = _eval_w4_linear_hess_row_loss(
+            w_orig, wc,
+            use_r_eval=use_r_eval, r_scaled_f32=r_scaled_f32, damp_scaled=damp_scaled, h_eval=h_eval,
+        )
+        take = lc < best_loss
+        if np.any(take):
+            best_q[take] = qc[take]
+            best_s[take] = sc[take]
+            best_loss[take] = lc[take]
+
+    best_q[~active] = 0
+    best_s[~active] = np.float16(0.0)
+    w_q_f32 = (best_q.astype(np.float32) * best_s.astype(np.float32)[:, None]).reshape(orig_shape)
+    return (
+        np.ascontiguousarray(w_q_f32, dtype=np.float32),
+        np.ascontiguousarray(best_q, dtype=np.int8),
+        np.ascontiguousarray(best_s, dtype=np.float16),
+    )
+
+
+def quantize_w4_linear_clipped_rtn(
+    w_f32: np.ndarray,
+    *,
+    clip_grid_steps: int = 19,
+    min_clip_frac: float = 0.60,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Data-free L2-optimal per-row symmetric signed INT4 (`[-7, +7]`) clipping RTN (zero calibration)."""
+    if clip_grid_steps < 2:
+        raise ValueError(f"clip_grid_steps must be >= 2, got {clip_grid_steps}")
+    if not (math.isfinite(min_clip_frac) and 0.1 <= min_clip_frac <= 1.0):
+        raise ValueError(f"min_clip_frac must be in [0.1, 1.0], got {min_clip_frac}")
+
+    orig_shape = w_f32.shape
+    w_in = np.asarray(w_f32)
+    if w_in.ndim < 2:
+        raise ValueError(f"Expected >=2D weight matrix, got shape {orig_shape}")
+    w_orig = np.asarray(w_in, dtype=np.float32).reshape(orig_shape[0], -1)
+    if not np.all(np.isfinite(w_orig)):
+        raise ValueError("Weight matrix contains non-finite entries")
+    out_c, in_c = w_orig.shape
+    if out_c == 0 or in_c == 0:
+        return (
+            np.zeros(orig_shape, dtype=np.float32),
+            np.zeros((out_c, in_c), dtype=np.int8),
+            np.zeros((out_c,), dtype=np.float16),
+        )
+
+    absmax = np.max(np.abs(w_orig), axis=1).astype(np.float64)
+    active = absmax > 0.0
+    s0_f16 = _safe_w4_linear_scale_f16(absmax / 7.0, active)
+    best_s = s0_f16.copy()
+    alphas = np.linspace(min_clip_frac, 1.0, clip_grid_steps, dtype=np.float64)
+    chunk_r = max(32, min(out_c, (4 * 1024 * 1024) // max(1, in_c * 4)))
+    q_out = np.zeros((out_c, in_c), dtype=np.int8)
+    for r0 in range(0, out_c, chunk_r):
+        r1 = min(out_c, r0 + chunk_r)
+        wc = w_orig[r0:r1]
+        ac = active[r0:r1]
+        amc = absmax[r0:r1]
+        best_err = np.full(r1 - r0, np.inf, dtype=np.float64)
+        bs = s0_f16[r0:r1].copy()
+        for alpha in alphas:
+            sa_f16 = _safe_w4_linear_scale_f16((alpha * amc) / 7.0, ac)
+            sa = sa_f16.astype(np.float32)
+            inv_sa = np.where(ac & (sa > 0.0), 1.0 / np.maximum(sa, 1e-30), 0.0).astype(np.float32)
+            qa = np.clip(np.rint(wc * inv_sa[:, None]), -7.0, 7.0)
+            diff = wc - qa * sa[:, None]
+            err = np.einsum("ij,ij->i", diff, diff, dtype=np.float64)
+            better = ac & (err < best_err)
+            best_err = np.where(better, err, best_err)
+            bs = np.where(better, sa_f16, bs)
+        best_s[r0:r1] = bs
+        s32 = bs.astype(np.float32)
+        inv_s = np.where(ac & (s32 > 0.0), 1.0 / np.maximum(s32, 1e-30), 0.0).astype(np.float32)
+        qc = np.clip(np.rint(wc * inv_s[:, None]), -7.0, 7.0).astype(np.int8)
+        qc[~ac] = 0
+        q_out[r0:r1] = qc
+
+    best_s[~active] = np.float16(0.0)
+    w_q_f32 = (q_out.astype(np.float32) * best_s.astype(np.float32)[:, None]).reshape(orig_shape)
+    return (
+        np.ascontiguousarray(w_q_f32, dtype=np.float32),
+        np.ascontiguousarray(q_out, dtype=np.int8),
+        np.ascontiguousarray(best_s, dtype=np.float16),
+    )
+
+
 __all__ = [
     "CALIBRATION_LANGUAGES",
     "CALIBRATION_LOCALE_VOICES",
@@ -2176,7 +2494,9 @@ __all__ = [
     "load_calibration_clips",
     "manifest_rows",
     "oas_uncentered_moment",
+    "quantize_w4_linear_clipped_rtn",
     "read_audio_16k_f32",
     "resolve_manifest_wav_paths",
+    "solve_w4_linear_gptq_matrix",
     "weighted_kmeans_1d_fp16",
 ]

@@ -401,6 +401,159 @@ def solve_block_gptq_w4(
     )
 
 
+def solve_moment_gptq_w4_linear(
+    weight: np.ndarray,
+    moment: np.ndarray,
+    *,
+    damp_rel: float = 1e-2,
+    block_cols: int = 64,
+    actorder: bool = True,
+    compute_rtn_baseline: bool = True,
+    mean: np.ndarray | None = None,
+    covariance: np.ndarray | None = None,
+    n_eff: float | None = None,
+    oas_shrink: bool = False,
+    oas_iso_mix: float = 1.0,
+    oas_min_shrink: float = 0.04,
+    oas_base_ridge: float = 0.01,
+    covariance_is_psd: bool = False,
+    clip_grid_steps: int = 19,
+    min_clip_frac: float = 0.55,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
+    """Moment-native Cholesky GPTQ solver for symmetric per-channel signed INT4 (`[-7, +7]`).
+
+    Shares the PSD check, Centered-OAS Wiener shrinkage, and `actorder` permutation with
+    `solve_moment_gptq_w4`. Returns `(w_q_f32, q_int8, scale_f16, mse_gptq, mse_rtn)` where `mse_rtn`
+    scores exact CoreML `absmax / 7` symmetric RTN.
+    """
+    from ane_weights.gptq import solve_w4_linear_gptq_matrix
+
+    w = np.asarray(weight, dtype=np.float64)
+    m = np.asarray(moment, dtype=np.float64)
+    if w.ndim != 2 or w.shape[0] == 0 or w.shape[1] == 0:
+        raise ValueError(f"weight must be a non-empty 2D matrix, got shape {w.shape}")
+    out_c, in_c = w.shape
+    if m.ndim != 2 or m.shape != (in_c, in_c):
+        raise ValueError(f"moment must be square [{in_c}, {in_c}], got shape {m.shape}")
+    if not (np.all(np.isfinite(w)) and np.all(np.isfinite(m))):
+        raise ValueError("weight and moment must be finite")
+    m = 0.5 * (m + m.T)
+    trace = float(np.trace(m))
+    if not math.isfinite(trace) or trace <= 0.0:
+        raise ValueError(f"moment matrix has zero or non-positive trace: {trace}")
+
+    chol_l: np.ndarray | None = None
+    max_eig = _estimate_spectral_top_eig(m)
+    if not (covariance_is_psd and oas_shrink):
+        try:
+            chol_l = np.linalg.cholesky(m)
+        except np.linalg.LinAlgError:
+            psd_probe = 0.25 * 1e-10 * float(in_c) * max_eig
+            try:
+                if psd_probe > 0.0:
+                    np.linalg.cholesky(m + psd_probe * np.eye(in_c, dtype=np.float64))
+                    m = m + psd_probe * np.eye(in_c, dtype=np.float64)
+                else:
+                    raise np.linalg.LinAlgError("non-positive probe")
+            except np.linalg.LinAlgError:
+                eigvals = np.linalg.eigvalsh(m)
+                max_eig = float(eigvals[-1])
+                min_eig = float(eigvals[0])
+                if not (math.isfinite(max_eig) and math.isfinite(min_eig)):
+                    raise ValueError("moment matrix eigenvalues are non-finite") from None
+                if max_eig <= 0.0:
+                    raise ValueError(f"moment matrix has zero or non-positive max eigenvalue: {max_eig}") from None
+                psd_tol = 1e-10 * float(in_c) * max_eig
+                if min_eig < -psd_tol:
+                    raise ValueError(
+                        f"moment matrix is indefinite (min_eig={min_eig:.3e} < -{psd_tol:.3e}, max_eig={max_eig:.3e})"
+                    ) from None
+                if min_eig < 0.0:
+                    e_vals, e_vecs = np.linalg.eigh(m)
+                    e_vals = np.maximum(e_vals, 0.0)
+                    m = (e_vecs * e_vals) @ e_vecs.T
+                    m = 0.5 * (m + m.T)
+
+    if oas_shrink:
+        eff_n = float(in_c) if n_eff is None else float(n_eff)
+        mu_vec = np.zeros(in_c, dtype=np.float64) if mean is None else np.asarray(mean, dtype=np.float64)
+        m_solve = oas_uncentered_moment(
+            m,
+            mu_vec,
+            eff_n,
+            covariance=covariance,
+            assume_psd=covariance_is_psd,
+            iso_mix=oas_iso_mix,
+            min_shrink=oas_min_shrink,
+            base_ridge=oas_base_ridge,
+        )
+        eff_damp = min(float(damp_rel), 1e-4)
+    else:
+        m_solve = m
+        eff_damp = float(damp_rel)
+
+    if actorder:
+        perm = np.argsort(-np.diag(m_solve), kind="stable")
+        inv_perm = np.argsort(perm)
+        w_p = np.ascontiguousarray(w[:, perm], dtype=np.float32)
+        h_p = np.ascontiguousarray(m_solve[np.ix_(perm, perm)], dtype=np.float64)
+        h_p *= 2.0
+        w_q_p, q_i8_p, sc_f16 = solve_w4_linear_gptq_matrix(
+            w_p,
+            h_p,
+            damp_frac=eff_damp,
+            blocksize=block_cols,
+            clip_grid_steps=clip_grid_steps,
+            min_clip_frac=min_clip_frac,
+        )
+        del h_p, w_p
+        w_q = np.ascontiguousarray(w_q_p[:, inv_perm], dtype=np.float32)
+        q_i8 = np.ascontiguousarray(q_i8_p[:, inv_perm], dtype=np.int8)
+        del w_q_p, q_i8_p
+    else:
+        hess = m_solve * 2.0
+        w_q, q_i8, sc_f16 = solve_w4_linear_gptq_matrix(
+            w.astype(np.float32),
+            hess,
+            damp_frac=eff_damp,
+            blocksize=block_cols,
+            clip_grid_steps=clip_grid_steps,
+            min_clip_frac=min_clip_frac,
+        )
+        del hess
+
+    def _checked_quadratic_mse(diff: np.ndarray, label: str) -> float:
+        if chol_l is not None:
+            ql = diff @ chol_l
+            raw_mse = float(np.sum(ql * ql) / float(out_c))
+        else:
+            raw_mse = float(np.sum((diff @ m) * diff) / float(out_c))
+        if not math.isfinite(raw_mse):
+            raise ValueError(f"solve_moment_gptq_w4_linear produced non-finite {label} distortion: {raw_mse}")
+        frob2 = float(np.sum(diff * diff) / float(out_c))
+        neg_tol = max(1e-12, 1e-10 * float(in_c) * max_eig * max(frob2, 1.0))
+        if raw_mse < -neg_tol:
+            raise ValueError(
+                f"solve_moment_gptq_w4_linear produced materially negative {label} distortion "
+                f"({raw_mse:.3e} < -{neg_tol:.3e})"
+            )
+        return max(0.0, raw_mse)
+
+    mse_gptq = _checked_quadratic_mse(w - w_q.astype(np.float64), "GPTQ-W4L")
+    if compute_rtn_baseline:
+        absmax = np.max(np.abs(w), axis=1)
+        active = absmax > 0.0
+        s0_f16 = np.where(active, np.clip(absmax / 7.0, 6e-8, 65504.0), 0.0).astype(np.float16)
+        s0 = s0_f16.astype(np.float64)
+        inv_s0 = np.where(active & (s0 > 0.0), 1.0 / np.maximum(s0, 1e-30), 0.0)
+        q0 = np.clip(np.rint(w * inv_s0[:, None]), -7.0, 7.0)
+        q0[~active] = 0.0
+        mse_rtn = _checked_quadratic_mse(w - q0 * s0[:, None], "RTN-W4L")
+    else:
+        mse_rtn = float("nan")
+    return w_q, q_i8, sc_f16, mse_gptq, mse_rtn
+
+
 def teacher_student_kl_loss(
     teacher_logits: np.ndarray,
     student_logits: np.ndarray,

@@ -66,6 +66,7 @@ from ane_weights.cohere.model import conv2d_3x3_s2_pad1, fold_depthwise_bn  # no
 from ane_weights.cohere.quant_pack import (  # noqa: F401
     GptqMomentMode,
     PackedQ4Weights,
+    PackedW4LinearWeights,
     StreamingHessian,
     checked_f16,
     cohere_ane_rmsnorm,
@@ -200,6 +201,22 @@ def _initial_cached_q4_luts(
     return None
 
 
+def _initial_cached_w4_linear(
+    precision: str,
+    w4_linear_int4: bool,
+    override_linear_ops: Mapping[str, np.ndarray] | None,
+    l_lo: int,
+    l_hi: int,
+) -> dict[str, tuple[np.ndarray, np.ndarray]] | None:
+    if precision == "q4" and w4_linear_int4 and isinstance(override_linear_ops, PackedW4LinearWeights):
+        return {
+            op: override_linear_ops.unpack_int4_and_scales(op)
+            for op in override_linear_ops
+            if l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+        }
+    return None
+
+
 def _compile_mlpackages(pkg_paths: Sequence[Path], out_dir: Path) -> list[float]:
     def _compile_one(pkg_p: Path) -> float:
         tc = time.time()
@@ -322,6 +339,7 @@ def _build_and_compress_stage(
     w1_group_size: int = 1,
     static_rmsnorm: bool = False,
     w4_linear_int4: bool = False,
+    cached_w4_linear: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
     fuse_qk_norm_rope: bool = False,
     rope_rot_half: bool = False,
 ):
@@ -334,7 +352,7 @@ def _build_and_compress_stage(
         include_final_norm=is_last,
         include_attn_mask=True,
         single_output=True,
-        override_linear_ops=override_linear_ops,
+        override_linear_ops=None if w4_linear_int4 else override_linear_ops,
         override_biases=override_biases,
         w4_row_scales=stage_w4_row_scales,
         static_rmsnorm=static_rmsnorm,
@@ -354,10 +372,11 @@ def _build_and_compress_stage(
         w2_group_size=w2_group_size,
         w1_ops=stage_w1_ops,
         w1_group_size=w1_group_size,
-        pre_palettized_ops=stage_pre_pal_ops,
-        cached_q4_luts=cached_q4_luts,
+        pre_palettized_ops=None if w4_linear_int4 else stage_pre_pal_ops,
+        cached_q4_luts=None if w4_linear_int4 else cached_q4_luts,
         w4_row_scales=stage_w4_row_scales,
         w4_linear_int4=w4_linear_int4,
+        cached_w4_linear=cached_w4_linear,
     )
     del fp16_model
     return compressed
@@ -420,11 +439,13 @@ def export_cohere_bundle(
     gptq_wk_obc: bool = False,
     gptq_wk_use_col_weights: bool = False,
     gptq_gptaq_alpha: float = 0.15,
+    gptq_smooth_alpha: float = 0.0,
     decoder_q4: bool = False,
     decoder_q4_policy: DecoderQ4Policy | str | None = None,
     w4_per_tensor_row_scale: bool = False,
     static_rmsnorm: bool = False,
     w4_linear_int4: bool = False,
+    w4_linear_clip_only: bool = False,
     fuse_qk_norm_rope: bool = False,
     rope_rot_half: bool = False,
     multifunction: bool = False,
@@ -457,8 +478,10 @@ def export_cohere_bundle(
         raise ValueError(f"multifunction=True requires at least 2 distinct buckets, got {buckets!r}")
     if w4_per_tensor_row_scale and precision != "q4":
         raise ValueError(f"--w4-per-tensor-row-scale requires precision='q4', got {precision!r}")
-    if w4_linear_int4 and (precision != "q4" or w4_per_tensor_row_scale or gptq_w4):
-        raise ValueError("w4_linear_int4 requires precision='q4' without w4_per_tensor_row_scale or gptq_w4")
+    if w4_linear_int4 and (precision != "q4" or w4_per_tensor_row_scale):
+        raise ValueError("w4_linear_int4 requires precision='q4' without w4_per_tensor_row_scale")
+    if w4_linear_clip_only and (not w4_linear_int4 or gptq_w4):
+        raise ValueError("w4_linear_clip_only requires w4_linear_int4=True and gptq_w4=False")
 
     clean_calib_audio: list[np.ndarray] | None = None
     loaded_calib_audio: list[np.ndarray] | None = None
@@ -716,6 +739,58 @@ def export_cohere_bundle(
         override_linear_ops: Mapping[str, np.ndarray] | None = prepacked_linear_ops
         override_biases: dict[str, np.ndarray] | None = dict(prepacked_biases) if prepacked_biases else None
         gptq_report: dict[str, object] | None = None
+        if w4_linear_clip_only:
+            from ane_weights.gptq import quantize_w4_linear_clipped_rtn
+
+            res_scale_c, _ = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
+            ff_down_sc = float(cfg.ffn_residual_scale) * float(res_scale_c) * float(SWIGLU_DOWN_GAUGE)
+            pw2_sc = float(res_scale_c) * float(PW2_DOWN_GAUGE)
+            packed_clip = PackedW4LinearWeights()
+            for l_idx in range(cfg.enc_layers):
+                lp = f"encoder.layers.{l_idx}."
+                w_q_l = weights_view[lp + "self_attn.linear_q.weight"]
+                w_k_l = weights_view[lp + "self_attn.linear_k.weight"]
+                qk_lift = qk_subnormal_lift_scale(w_q_l, w_k_l)
+                mats = {
+                    f"l{l_idx}_ff1_gu": np.concatenate(
+                        [
+                            weights_view[lp + "feed_forward1.gate_proj.weight"],
+                            weights_view[lp + "feed_forward1.up_proj.weight"],
+                        ],
+                        axis=0,
+                    ),
+                    f"l{l_idx}_ff1_down": weights_view[lp + "feed_forward1.down_proj.weight"] * ff_down_sc,
+                    f"l{l_idx}_qkv": np.concatenate(
+                        [w_q_l * qk_lift, w_k_l * qk_lift, weights_view[lp + "self_attn.linear_v.weight"]],
+                        axis=0,
+                    ),
+                    f"l{l_idx}_att_out": weights_view[lp + "self_attn.linear_out.weight"] * float(res_scale_c),
+                    f"l{l_idx}_pw1": weights_view[lp + "conv.pointwise_conv1.weight"].reshape(
+                        2 * cfg.enc_hidden, cfg.enc_hidden
+                    ),
+                    f"l{l_idx}_pw2": weights_view[lp + "conv.pointwise_conv2.weight"].reshape(
+                        cfg.enc_hidden, cfg.enc_hidden
+                    )
+                    * pw2_sc,
+                    f"l{l_idx}_ff2_gu": np.concatenate(
+                        [
+                            weights_view[lp + "feed_forward2.gate_proj.weight"],
+                            weights_view[lp + "feed_forward2.up_proj.weight"],
+                        ],
+                        axis=0,
+                    ),
+                    f"l{l_idx}_ff2_down": weights_view[lp + "feed_forward2.down_proj.weight"] * ff_down_sc,
+                }
+                for op_nm, w_mat in mats.items():
+                    if op_nm in q4_plan_use and q4_plan_use[op_nm][0] is not PrecisionTier.W4_LINEAR:
+                        continue
+                    _, q_i8, sc_f16 = quantize_w4_linear_clipped_rtn(w_mat)
+                    packed_clip.set_packed(op_nm, q_i8, sc_f16)
+            override_linear_ops = packed_clip
+            print(
+                f"[cohere_coreml] Data-free clipped W4_LINEAR quantized {len(packed_clip)} ops",
+                flush=True,
+            )
         if gptq_w4:
             if loaded_calib_audio is None or clean_calib_audio is None:
                 raise RuntimeError("gptq_w4=True requires loaded clean and calibration audio clips")
@@ -772,6 +847,8 @@ def export_cohere_bundle(
                 "w2_group_rows": w2_group_size,
                 "w1_group_rows": w1_group_size,
                 "gptaq_alpha": gptq_gptaq_alpha,
+                "w4_linear_int4": bool(w4_linear_int4),
+                "smooth_alpha": float(gptq_smooth_alpha),
                 "progress": True,
             }
 
@@ -785,11 +862,14 @@ def export_cohere_bundle(
                 weights_view, cfg, q4_plan=q4_plan_use, fp8_scales=fp8_scales, **gptq_common_kw
             )
             _attach_gptq_meta(gptq_report)
+            raw_norm_overrides = gptq_report.pop("norm_overrides", None)
+            if isinstance(raw_norm_overrides, Mapping) and raw_norm_overrides:
+                weights_view = OverlayWeights(weights_view, dict(raw_norm_overrides))
             calib_pw2_fp8 = gptq_report.get("pw2_fp8_scales")
             calib_pw2_w4_err = gptq_report.get("pw2_w4_rel_act_errors")
             if isinstance(calib_pw2_fp8, Mapping) and calib_pw2_fp8:
                 eff_fp8 = {**fp8_scales, **{str(k): float(v) for k, v in calib_pw2_fp8.items()}}
-                if q4_plan is None and isinstance(calib_pw2_w4_err, Mapping):
+                if q4_plan is None and not w4_linear_int4 and isinstance(calib_pw2_w4_err, Mapping):
                     pw2_breach = any(
                         float(v) >= COHERE_Q8_MAX_SAFE_FP8_SCALE for v in calib_pw2_fp8.values()
                     ) or any(float(v) >= COHERE_W4_REL_ACT_ERR_THRESHOLD for v in calib_pw2_w4_err.values())
@@ -837,7 +917,7 @@ def export_cohere_bundle(
                     f"l{l_idx}_{suffix}": (
                         q4_plan_use[f"l{l_idx}_{suffix}"][0]
                         if f"l{l_idx}_{suffix}" in q4_plan_use
-                        else PrecisionTier.W4_LUT
+                        else (PrecisionTier.W4_LINEAR if w4_linear_int4 else PrecisionTier.W4_LUT)
                     )
                     for l_idx in range(cfg.enc_layers)
                     for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
@@ -961,6 +1041,7 @@ def export_cohere_bundle(
                     tmp_s = tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix=f"cohere_{stage_stem}_mf_"))
                     desc = ct.utils.MultiFunctionDescriptor()
                     cached_luts = _initial_cached_q4_luts(precision, stage_pre_pal_ops, override_linear_ops)
+                    cached_w4l = _initial_cached_w4_linear(precision, w4_linear_int4, override_linear_ops, l_lo, l_hi)
                     for b_idx, t_cap in enumerate(sorted_buckets):
                         print(
                             f"[cohere_coreml] Building shared-weight {stage_stem}:t{t_cap} L{l_lo}..L{l_hi - 1}...",
@@ -988,6 +1069,7 @@ def export_cohere_bundle(
                             w1_group_size=w1_group_size,
                             static_rmsnorm=static_rmsnorm,
                             w4_linear_int4=w4_linear_int4,
+                            cached_w4_linear=cached_w4l,
                             fuse_qk_norm_rope=fuse_qk_norm_rope,
                             rope_rot_half=rope_rot_half,
                         )
@@ -1083,6 +1165,9 @@ def export_cohere_bundle(
                             stage_cached_luts = _initial_cached_q4_luts(
                                 precision, stage_pre_pal_ops, override_linear_ops
                             )
+                        stage_cached_w4l = _initial_cached_w4_linear(
+                            precision, w4_linear_int4, override_linear_ops, l_lo, l_hi
+                        )
                         print(
                             f"[cohere_coreml] Compressing {stem} (precision={precision}, T={t_cap})...",
                             flush=True,
@@ -1109,6 +1194,7 @@ def export_cohere_bundle(
                             w1_group_size=w1_group_size,
                             static_rmsnorm=static_rmsnorm,
                             w4_linear_int4=w4_linear_int4,
+                            cached_w4_linear=stage_cached_w4l,
                             fuse_qk_norm_rope=fuse_qk_norm_rope,
                             rope_rot_half=rope_rot_half,
                         )

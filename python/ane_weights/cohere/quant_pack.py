@@ -438,6 +438,63 @@ class PackedQ4Weights(Mapping[str, np.ndarray]):
         return len(self._entries)
 
 
+class PackedW4LinearWeights(Mapping[str, np.ndarray]):
+    """Compact signed-INT4 + per-channel FP16 scale Mapping for `constexpr_blockwise_shift_scale` replay.
+
+    Stores 2 signed 4-bit two's-complement nibbles per byte (`q_int8 in [-7, +7]`) alongside per-row FP16
+    `scale_f16 [out_c]` (`0.0` only for exact zero rows with all-zero codes).
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[np.ndarray, np.ndarray, tuple[int, int]]] = {}
+
+    def set_packed(self, op_name: str, q_int8: np.ndarray, scale_f16: np.ndarray) -> None:
+        q = np.asarray(q_int8, dtype=np.int8)
+        if q.ndim != 2 or q.shape[0] == 0 or q.shape[1] == 0:
+            raise ValueError(f"{op_name}: expected non-empty 2D int8 codes, got {q.shape}")
+        if int(np.min(q)) < -7 or int(np.max(q)) > 7:
+            raise ValueError(
+                f"{op_name}: int4 codes must be in [-7, +7], got [{int(np.min(q))}, {int(np.max(q))}]"
+            )
+        out_c, in_c = q.shape
+        sc = np.asarray(scale_f16, dtype=np.float16).reshape(-1)
+        if sc.shape != (out_c,) or not np.all(np.isfinite(sc)) or np.any(sc < np.float16(0.0)):
+            raise ValueError(f"{op_name}: scale_f16 must be finite >= 0 shape {(out_c,)}, got {sc.shape}")
+        if np.any(sc == np.float16(0.0)) and np.any(q[sc == np.float16(0.0)] != 0):
+            raise ValueError(f"{op_name}: non-zero int4 codes under zero scale")
+        nibbles = (q.ravel().view(np.uint8)) & np.uint8(0x0F)
+        if nibbles.size & 1:
+            nibbles = np.concatenate([nibbles, np.zeros(1, dtype=np.uint8)])
+        packed_u4 = np.ascontiguousarray((nibbles[0::2] | (nibbles[1::2] << np.uint8(4))).astype(np.uint8))
+        self._entries[op_name] = (packed_u4, np.ascontiguousarray(sc, dtype=np.float16), (out_c, in_c))
+
+    def unpack_int4_and_scales(self, op_name: str) -> tuple[np.ndarray, np.ndarray]:
+        """Returns sign-extended `(q_int8 [out_c, in_c], scale_f16 [out_c])` bit-for-bit."""
+        packed_u4, sc_f16, (out_c, in_c) = self._entries[op_name]
+        n_elems = out_c * in_c
+        unpacked = np.empty(packed_u4.size * 2, dtype=np.uint8)
+        unpacked[0::2] = packed_u4 & np.uint8(0x0F)
+        unpacked[1::2] = packed_u4 >> np.uint8(4)
+        raw = unpacked[:n_elems].astype(np.int8)
+        q_i8 = np.where(raw >= 8, raw - 16, raw).astype(np.int8).reshape(out_c, in_c)
+        return np.ascontiguousarray(q_i8), sc_f16
+
+    def __getitem__(self, op_name: str) -> np.ndarray:
+        q_i8, sc_f16 = self.unpack_int4_and_scales(op_name)
+        return np.ascontiguousarray(
+            (q_i8.astype(np.float32) * sc_f16.astype(np.float32)[:, None]).astype(np.float16)
+        )
+
+    def __contains__(self, op_name: object) -> bool:
+        return op_name in self._entries
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
 class StreamingHessian:
     """Streaming FP64 weighted West/Chan-Golub-LeVeque covariance + Bartlett-Kish effective sample size."""
 
