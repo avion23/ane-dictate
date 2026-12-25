@@ -285,8 +285,18 @@ bool load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
             opts.progress->stage_finished(was_warm);
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
         const uint64_t stage_loaded_fp = darwin_phys_footprint_bytes();
-        if (stage_before_fp > 0 && stage_loaded_fp > stage_before_fp + e5rt::kCpuFallbackFootprintDeltaBytes)
+        if (stage_before_fp > 0 && stage_loaded_fp > stage_before_fp + e5rt::kCpuFallbackFootprintDeltaBytes) {
             any_stage_fp_jump = true;
+            if (!fast_warm) {
+                @autoreleasepool {
+                    chain.stages.clear();
+                    release_chain_io(chain);
+                }
+                malloc_zone_pressure_relief(nullptr, 0);
+                sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/false, os_ver, vault_root);
+                throw_ane_cpu_fallback_error();
+            }
+        }
 #endif
         ++k;
     }
